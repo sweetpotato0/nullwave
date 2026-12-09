@@ -1,0 +1,407 @@
+import SwiftUI
+import AppKit
+
+enum OneStyle {
+    fileprivate struct Scheme: Identifiable {
+        let name: String
+        let bg: Int
+        let side: Int
+        let swatches: [Int]
+        var id: String { name }
+    }
+    fileprivate static let schemes: [Scheme] = [
+        .init(name: "Catppuccin Mocha", bg: 0x1e1e2e, side: 0x1b1b29, swatches: [0xcba6f7, 0x89b4fa, 0xa6e3a1, 0xf9e2af, 0xf38ba8]),
+        .init(name: "Tokyo Night Night", bg: 0x1a1b26, side: 0x16161e, swatches: [0xbb9af7, 0x7aa2f7, 0x9ece6a, 0xe0af68, 0xf7768e]),
+        .init(name: "Dracula", bg: 0x282a36, side: 0x21222c, swatches: [0xbd93f9, 0x8be9fd, 0x50fa7b, 0xf1fa8c, 0xff79c6]),
+        .init(name: "Nord", bg: 0x2e3440, side: 0x292e39, swatches: [0xb48ead, 0x81a1c1, 0xa3be8c, 0xebcb8b, 0xbf616a]),
+        .init(name: "Gruvbox Dark", bg: 0x282828, side: 0x232323, swatches: [0xd3869b, 0x83a598, 0xb8bb26, 0xfabd2f, 0xfb4934]),
+        .init(name: "Rosé Pine", bg: 0x191724, side: 0x16141f, swatches: [0xc4a7e7, 0x9ccfd8, 0x31748f, 0xf6c177, 0xeb6f92]),
+        .init(name: "Kanagawa Wave", bg: 0x1f1f28, side: 0x191922, swatches: [0x957fb8, 0x7e9cd8, 0x98bb6c, 0xe6c384, 0xe46876]),
+    ]
+    static func ink(_ rgb: Int) -> Color {
+        Color(.sRGB, red: Double((rgb >> 16) & 255) / 255,
+              green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255, opacity: 1)
+    }
+    private static func scheme(_ name: String) -> Scheme {
+        schemes.first { $0.name == name } ?? schemes[0]
+    }
+    static func fileSwatches(_ theme: String) -> [Color] { scheme(theme).swatches.map(ink) }
+    static func background(_ theme: String) -> Color { ink(scheme(theme).bg) }
+    static func sidebar(_ theme: String) -> Color { ink(scheme(theme).side) }
+}
+
+private enum SettingsCategory: String, CaseIterable, Identifiable {
+    case appearance = "外观", general = "通用", agents = "Agents"
+    var id: Self { self }
+    var icon: String {
+        switch self { case .appearance: return "paintpalette"; case .general: return "slider.horizontal.3"; case .agents: return "square.stack.3d.up" }
+    }
+    var caption: String {
+        switch self {
+        case .appearance: return "深色主题、背景氛围与终端字体"
+        case .general: return "工作区与会话偏好"
+        case .agents: return "项目轮盘中的本机工具与可执行文件路径"
+        }
+    }
+}
+
+struct OneSettings: View {
+    let onClose: () -> Void
+    @AppStorage("oneTheme") private var theme = "Catppuccin Mocha"
+    @AppStorage("oneBackdrop") private var backdrop = "电影雷雨夜"
+    @AppStorage("oneStill") private var still = false
+    @AppStorage("oneRestore") private var restore = true
+    @AppStorage(ExternalTerminalApp.preferenceKey) private var terminalApp: ExternalTerminalApp = .iTerm2
+    @State private var category = SettingsCategory.appearance
+    @State private var previewTheme: String?
+    @State private var installedTools: [WorkbenchTool: String] = [:]
+    @State private var scanned = false
+    @State private var checking = false
+    private let subtle = OneStyle.ink(0x9da1b5)
+    private let accent = OneStyle.ink(0x94b4f9)
+
+    var body: some View {
+        GeometryReader { box in
+            let width = min(880, max(1, box.size.width - 28))
+            HStack(alignment: .top, spacing: 0) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("设置").font(.system(size: 11, weight: .medium)).foregroundColor(subtle).padding(.horizontal, 9).padding(.bottom, 8)
+                    ForEach(SettingsCategory.allCases) { tab in
+                        Button {
+                            category = tab
+                            if tab == .agents { detect() }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: tab == .appearance ? "sparkles" : tab.icon).frame(width: 14)
+                                Text(tab.rawValue).fontWeight(category == tab ? .semibold : .regular)
+                                Spacer()
+                                if tab == .agents && scanned {
+                                    Text("\(installedTools.count)/\(WorkbenchTool.allCases.count)")
+                                        .font(.system(size: 10, design: .monospaced)).foregroundColor(subtle)
+                                }
+                            }.padding(.horizontal, 12).frame(height: 36)
+                                .background(category == tab ? accent.opacity(0.11) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(category == tab ? accent.opacity(0.38) : .clear))
+                                .foregroundColor(category == tab ? OneStyle.ink(0xcdd6f4) : subtle)
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.right.2").foregroundColor(accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Codex Workbench").font(.system(size: 11, weight: .semibold)).lineLimit(1)
+                            Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"))
+                                .font(.system(size: 10, design: .monospaced)).foregroundColor(accent)
+                        }
+                        Spacer(minLength: 0)
+                    }.padding(9).background(accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
+                }.padding(.horizontal, 15).padding(.top, 19).padding(.bottom, 15)
+                    .frame(width: min(192, width * 0.25)).background(OneStyle.sidebar(previewTheme ?? theme))
+                Divider()
+                VStack(spacing: 0) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(category.rawValue).font(.system(size: 16, weight: .semibold))
+                            Text(category.caption).font(.system(size: 12)).foregroundColor(subtle)
+                        }
+                        Spacer()
+                        Button(action: onClose) { Image(systemName: "xmark").frame(width: 26, height: 26) }
+                            .buttonStyle(.plain).help("关闭设置").accessibilityLabel("关闭设置").keyboardShortcut(.cancelAction)
+                    }.padding(.horizontal, 24).frame(height: 80)
+                    Divider()
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            switch category {
+                            case .appearance: appearance
+                            case .general: general
+                            case .agents: agents
+                            }
+                        }.padding(.horizontal, 24).padding(.vertical, 18).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }.frame(maxWidth: .infinity)
+            }
+            .font(.system(size: 12)).foregroundColor(OneStyle.ink(0xd9dceb))
+            .background(OneStyle.background(previewTheme ?? theme).brightness(-0.017))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.13)))
+            .shadow(color: Color.black.opacity(0.40), radius: 24, y: 12)
+            .frame(width: width, height: min(634, max(1, box.size.height - 28)))
+            .position(x: box.size.width / 2, y: box.size.height / 2)
+            .preferredColorScheme(.dark)
+        }
+    }
+
+    private func title(_ name: String, hint: String? = nil) -> some View {
+        HStack {
+            Text(name).font(.system(size: 13, weight: .semibold))
+            Spacer()
+            if let hint { Text(hint).font(.system(size: 10)).foregroundColor(subtle) }
+        }
+    }
+
+    private func panel<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 19, content: content)
+            .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            .background(.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 11))
+            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(.white.opacity(0.083)))
+    }
+
+    private func themeCard(_ scheme: OneStyle.Scheme) -> some View {
+        Button { theme = scheme.name } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                Canvas { canvas, size in
+                    let c = scheme.swatches.map(OneStyle.ink)
+                    func mark(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ color: Color) {
+                        canvas.fill(Path(roundedRect: CGRect(x: x, y: y, width: width, height: 3), cornerRadius: 1.5), with: .color(color))
+                    }
+                    canvas.fill(Path(CGRect(x: 0, y: 0, width: 25, height: size.height)), with: .color(.black.opacity(0.2)))
+                    mark(4, 5, 15, c[1]); mark(4, 12, 11, c[1].opacity(0.45)); mark(4, 18, 13, c[1].opacity(0.35))
+                    mark(31, 6, 16, c[2]); mark(51, 6, 21, c[1])
+                    for i in 0..<3 { canvas.fill(Path(ellipseIn: CGRect(x: 31 + i * 9, y: 30, width: 5, height: 5)), with: .color(c[(i + 1) % c.count])) }
+                    mark(59, 31, 24, Color.gray)
+                }.frame(height: 41)
+                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.white.opacity(0.12)))
+                HStack(spacing: 2) {
+                    Text(scheme.name).font(.system(size: 11, weight: theme == scheme.name ? .semibold : .regular)).lineLimit(1)
+                    if theme == scheme.name { Image(systemName: "checkmark").font(.system(size: 9)).foregroundColor(accent) }
+                }
+            }.padding(8).frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
+                .background(OneStyle.ink(scheme.bg), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme == scheme.name || previewTheme == scheme.name ? accent : .white.opacity(0.09)))
+        }.buttonStyle(.plain).onHover { inside in
+            if inside { previewTheme = scheme.name } else if previewTheme == scheme.name { previewTheme = nil }
+        }
+    }
+
+    private var appearance: some View {
+        Group {
+            panel {
+                title("深色主题", hint: "悬停实时预览 · 点击锁定")
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 119, maximum: 138), spacing: 8, alignment: .leading)], alignment: .leading, spacing: 8) {
+                    ForEach(OneStyle.schemes) { themeCard($0) }
+                }
+            }
+            panel {
+                HStack {
+                    Text("Living Backdrop 应用氛围").fontWeight(.semibold)
+                    Spacer()
+                    Button("纯净深色 (0 fps)") { backdrop = "纯净深色" }.controlSize(.small)
+                }
+                let options = [("电影雷雨夜", "bolt", "斜雨 · 滑落水珠 · 分叉闪电", OneStyle.ink(0x89b4fa)),
+                               ("夏夜萤火", "sparkles", "有机慢游 · 微光尾迹", OneStyle.ink(0xf9e2af)),
+                               ("深空星雨", "globe", "三层星海 · 暗星云 · 流星", OneStyle.ink(0xf5c2e7)),
+                               ("午夜窗影", "eye", "周边散景 · 护眼留白 · 流光掠窗", OneStyle.ink(0xfab387))]
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(options, id: \.0) { name, icon, detail, tint in
+                        Button { backdrop = name } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Image(systemName: icon).foregroundColor(tint)
+                                    Spacer()
+                                    if backdrop == name { Text("已启用").font(.system(size: 9)).foregroundColor(accent).padding(.horizontal, 4).padding(.vertical, 2).background(accent.opacity(0.14), in: Capsule()) }
+                                }
+                                Text(name).fontWeight(.semibold)
+                                Text(detail).font(.system(size: 10)).foregroundColor(subtle).lineLimit(1)
+                            }.padding(10).frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+                                .background(tint.opacity(0.065), in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(backdrop == name ? accent : .white.opacity(0.08)))
+                        }.buttonStyle(.plain)
+                    }
+                }
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("静态省电 (0 fps)")
+                        Text("保留静态氛围画面；窗口遮挡时自动休眠").font(.system(size: 10)).foregroundColor(subtle)
+                    }
+                    Spacer()
+                    Toggle("静态省电", isOn: $still).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                }
+            }.frame(maxWidth: 386)
+            panel { AppearanceTypography(theme: previewTheme ?? theme) }
+        }
+    }
+
+    private var general: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            title("工作区与终端偏好")
+            Divider()
+            HStack {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("默认终端").fontWeight(.medium)
+                    Text(terminalApp.isInstalled ? "从项目轮盘打开 CLI 时使用。" : "未找到 iTerm2，将使用 Terminal.app。")
+                        .font(.system(size: 11)).foregroundColor(subtle)
+                }
+                Spacer()
+                Picker("默认终端", selection: $terminalApp) {
+                    ForEach(ExternalTerminalApp.allCases) { app in Text(app.title).tag(app) }
+                }.labelsHidden().fixedSize()
+            }
+            Divider()
+            HStack {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("启动时恢复工作区").fontWeight(.medium)
+                    Text("重新打开时恢复上次打开的项目与会话。").font(.system(size: 11)).foregroundColor(subtle)
+                }
+                Spacer()
+                Toggle("启动时恢复工作区", isOn: $restore).labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
+        }
+    }
+
+    private var agents: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                title("本地 Agent 与 Shell")
+                Button(action: detect) { Label("重新检测", systemImage: "arrow.clockwise") }
+                    .disabled(checking).controlSize(.small)
+            }
+            ForEach(OneAgentWheel.tools) { tool in
+                let path = installedTools[tool]
+                HStack(spacing: 12) {
+                    OneToolGlyph(tool: tool, size: 23)
+                        .frame(width: 38, height: 38)
+                        .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(tool.title).font(.system(size: 14, weight: .semibold))
+                        if let path {
+                            Text(verbatim: path).font(.system(size: 11, design: .monospaced)).lineLimit(2)
+                                .foregroundColor(subtle).textSelection(.enabled)
+                        } else if scanned {
+                            Text("可通过 " + tool.configurationVariable + " 指定路径")
+                                .font(.system(size: 11)).foregroundColor(subtle).textSelection(.enabled)
+                        }
+                    }
+                    Spacer(minLength: 2)
+                    HStack(spacing: 5) {
+                        Circle().fill(!scanned ? Color.yellow : path == nil ? Color.orange : Color.green)
+                            .frame(width: 6, height: 6)
+                        Text(!scanned ? "检测中…" : path == nil ? "未检测到" : "已安装")
+                            .font(.system(size: 11)).foregroundColor(subtle)
+                    }
+                }.padding(11)
+                    .background(.white.opacity(0.024), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.085)))
+            }
+        }
+    }
+
+    private func detect() {
+        guard !checking else { return }
+        checking = true
+        Task {
+            let paths = await Task.detached(priority: .utility) {
+                Dictionary(uniqueKeysWithValues: WorkbenchTool.allCases.compactMap { tool in
+                    tool.executableURL.map { (tool, $0.path) }
+                })
+            }.value
+            installedTools = paths
+            scanned = true
+            checking = false
+        }
+    }
+}
+
+struct AppearanceTypography: View {
+    let theme: String
+    @AppStorage(TerminalTypography.familyKey) private var family = ""
+    @AppStorage(TerminalTypography.sizeKey) private var size = TerminalTypography.defaultSize
+    @AppStorage(TerminalTypography.heightKey) private var height = TerminalTypography.defaultHeight
+    @State private var families: [TerminalTypography.Family] = []
+    @State private var picking = false
+    @State private var query = ""
+    private var typography: TerminalTypography { .init(family: family, size: size, lineHeight: height) }
+    private var familyLabel: String {
+        if family.isEmpty { return "系统默认（等宽）" }
+        return families.first { $0.id == family }?.label ?? family
+    }
+    private var filtered: [TerminalTypography.Family] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return needle.isEmpty ? families : families.filter {
+            $0.id.localizedStandardContains(needle) || $0.label.localizedStandardContains(needle)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Text("终端字体").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Button("恢复默认") {
+                    family = ""
+                    size = TerminalTypography.defaultSize
+                    height = TerminalTypography.defaultHeight
+                }.controlSize(.small)
+            }
+            HStack {
+                Text("字体")
+                Spacer()
+                Button {
+                    query = ""
+                    families = TerminalTypography.installedFamilies()
+                    picking = true
+                } label: {
+                    HStack { Text(verbatim: familyLabel).lineLimit(1); Image(systemName: "chevron.up.chevron.down") }
+                }.controlSize(.small).accessibilityLabel("选择字体").accessibilityValue(familyLabel)
+                    .popover(isPresented: $picking) { familyPicker }
+            }
+            HStack {
+                Text("终端字号")
+                Spacer()
+                Stepper(value: Binding(get: { Double(typography.pointSize) }, set: { size = $0 }),
+                        in: TerminalTypography.sizeRange, step: 1) {
+                    Text("\(Int(typography.pointSize)) pt").monospacedDigit()
+                }.fixedSize().accessibilityLabel("终端字号").accessibilityValue("\(Int(typography.pointSize)) pt")
+            }
+            HStack {
+                Text("行高 · Line Height")
+                Spacer()
+                Stepper(value: Binding(get: { typography.heightMultiplier }, set: { height = ($0 * 20).rounded() / 20 }),
+                        in: TerminalTypography.heightRange, step: 0.05) {
+                    Text(typography.heightMultiplier.formatted(.number.precision(.fractionLength(2))) + "×").monospacedDigit()
+                }.fixedSize().accessibilityLabel("行高").accessibilityValue(typography.heightMultiplier.formatted())
+            }
+            Text(verbatim: "Codex › 你好，世界\nClaude › 字 A1  中  B2")
+                .font(typography.font(size: typography.pointSize))
+                .lineSpacing(typography.lineSpacing(size: typography.pointSize))
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                .foregroundStyle(FileSyntaxPalette(theme).text)
+                .background(OneStyle.background(theme), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.12)))
+                .accessibilityLabel("字体预览").accessibilityValue("Codex 你好，世界。Claude 字 A1 中 B2")
+        }
+    }
+
+    private var familyPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("搜索已安装字体", text: $query).textFieldStyle(.roundedBorder)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        familyRow(id: "", label: "系统默认（等宽）")
+                        Divider().padding(.vertical, 3)
+                    }
+                    ForEach(filtered) { item in familyRow(id: item.id, label: item.label) }
+                    if filtered.isEmpty {
+                        Text("没有匹配的已安装字体").font(.caption).foregroundStyle(.secondary).padding(8)
+                    }
+                }
+            }
+        }.padding(12).frame(width: 300, height: 304)
+    }
+
+    private func familyRow(id: String, label: String) -> some View {
+        Button {
+            family = id
+            picking = false
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark").opacity(id == family ? 1 : 0).frame(width: 14)
+                Text(verbatim: label).lineLimit(1)
+                Spacer()
+            }.padding(.horizontal, 5).frame(height: 25).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(label)
+    }
+}

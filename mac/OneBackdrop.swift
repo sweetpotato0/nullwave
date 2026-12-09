@@ -1,0 +1,210 @@
+import AppKit
+import SwiftUI
+
+struct OneBackdrop: View {
+    let scene: String
+    let still: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var windowVisible = false
+    @State private var elapsed: TimeInterval = 0
+    @State private var anchor: TimeInterval?
+
+    private var moving: Bool { windowVisible && !reduceMotion && !still && scene != "纯净深色" }
+    private var fps: Double {
+        switch scene {
+        case "电影雷雨夜": return 24
+        case "夏夜萤火": return 16
+        case "深空星雨": return 12
+        default: return 10
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            if scene != "纯净深色" {
+                // Removing TimelineView when paused leaves no periodic work in the view.
+                if moving {
+                    TimelineView(.periodic(from: .now, by: 1 / fps)) { _ in
+                        frame(at: elapsed + max(0, ProcessInfo.processInfo.systemUptime - (anchor ?? ProcessInfo.processInfo.systemUptime)))
+                    }
+                } else {
+                    frame(at: elapsed)
+                }
+            }
+            BackdropWindowObserver { visible in windowVisible = visible }.frame(width: 0, height: 0)
+        }
+        .onChange(of: moving) { enabled in
+            let now = ProcessInfo.processInfo.systemUptime
+            if enabled { anchor = now }
+            else if let start = anchor { elapsed += max(0, now - start); anchor = nil }
+        }
+        .onDisappear {
+            if let start = anchor { elapsed += max(0, ProcessInfo.processInfo.systemUptime - start); anchor = nil }
+            windowVisible = false
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func frame(at time: TimeInterval) -> some View {
+        Canvas(opaque: false, rendersAsynchronously: false) { context, size in
+            guard size.width > 0 && size.height > 0 else { return }
+            switch scene {
+            case "电影雷雨夜": Self.rain(context, size, time)
+            case "夏夜萤火": Self.fireflies(context, size, time)
+            case "深空星雨": Self.stars(context, size, time)
+            case "午夜窗影": Self.bokeh(context, size, time)
+            default: break
+            }
+        }
+    }
+
+    // A stable field avoids particle jumps while resizing, switching tabs or pausing.
+    private static func noise(_ index: Int, _ channel: Int) -> Double {
+        var value = (UInt64(index + 1) &* 0x9e3779b97f4a7c15) ^ (UInt64(channel + 1) &* 0xbf58476d1ce4e5b9)
+        value ^= value >> 30
+        value &*= 0xbf58476d1ce4e5b9
+        value ^= value >> 27
+        value &*= 0x94d049bb133111eb
+        value ^= value >> 31
+        return Double(value >> 11) * (1.0 / 9_007_199_254_740_992.0)
+    }
+
+    private static func rain(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        let count = min(260, max(4, Int(size.width * size.height / 30_000)))
+        let ink = Color(.sRGB, red: 0.54, green: 0.60, blue: 0.76, opacity: 1)
+        for i in 0..<count {
+            let strength = noise(i, 2)
+            let length = 16 + 112 * pow(noise(i, 3), 1.65)
+            let speed = 23 + 44 * strength
+            let span = size.height + length * 2
+            let y = (noise(i, 1) * span + time * speed).truncatingRemainder(dividingBy: span) - length
+            let x = noise(i, 0) * (size.width + 0.215 * size.height) - 0.215 * y
+            let start = CGPoint(x: x, y: y)
+            let end = CGPoint(x: x - length * 0.215, y: y + length)
+            let opacity = 0.095 + 0.33 * pow(strength, 1.8)
+            var line = Path()
+            line.move(to: start)
+            line.addLine(to: end)
+            let ramp = Gradient(stops: [
+                .init(color: ink.opacity(opacity * 0.08), location: 0),
+                .init(color: ink.opacity(opacity * 0.36), location: 0.26),
+                .init(color: ink.opacity(opacity), location: 0.89),
+                .init(color: ink.opacity(opacity * 0.45), location: 1),
+            ])
+            context.stroke(line, with: .linearGradient(ramp, startPoint: start, endPoint: end),
+                           lineWidth: 0.42 + 0.42 * strength)
+        }
+        for i in 0..<max(1, count / 12) {
+            let phase = noise(i, 27)
+            let x = size.width * noise(i, 26)
+            let y = (phase * (size.height + 120) + time * (1.2 + phase))
+                .truncatingRemainder(dividingBy: size.height + 120) - 60
+            let height = 16 + phase * 34
+            let tip = CGPoint(x: x + phase, y: y + height)
+            var trail = Path()
+            trail.move(to: CGPoint(x: x, y: y))
+            trail.addQuadCurve(to: tip, control: CGPoint(x: x - 1.4, y: y + height * 0.55))
+            context.stroke(trail, with: .color(ink.opacity(0.065)), lineWidth: 0.64)
+            context.fill(Path(ellipseIn: CGRect(x: tip.x - 0.65, y: tip.y, width: 1.3, height: 1.8)),
+                         with: .color(ink.opacity(0.16)))
+        }
+    }
+
+    private static func glow(_ context: GraphicsContext, at center: CGPoint, radius: CGFloat, color: Color, opacity: Double) {
+        let bounds = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+        let gradient = Gradient(stops: [.init(color: color.opacity(opacity), location: 0),
+                                        .init(color: color.opacity(opacity * 0.3), location: 0.36),
+                                        .init(color: .clear, location: 1)])
+        context.fill(Path(ellipseIn: bounds), with: .radialGradient(gradient, center: center, startRadius: 0, endRadius: radius))
+    }
+
+    private static func fireflies(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        let count = max(7, min(100, Int(size.width * size.height / 32_000)))
+        for i in 0..<count {
+            let phase = noise(i, 2) * 2 * .pi
+            let center = CGPoint(x: size.width * noise(i, 0) + 15 * sin(time * 0.16 + phase),
+                                 y: size.height * noise(i, 1) + 9 * cos(time * 0.24 + phase))
+            let light = 0.15 + (1 + sin(time * 0.55 + phase)) * 0.12
+            glow(context, at: center, radius: 2 + 3 * noise(i, 3), color: Color(red: 0.77, green: 0.88, blue: 0.53), opacity: light)
+        }
+    }
+
+    private static func stars(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        let count = max(12, min(240, Int(size.width * size.height / 9_500)))
+        for i in 0..<count {
+            let layer = noise(i, 2)
+            let x = (noise(i, 0) * size.width + time * layer * 0.38).truncatingRemainder(dividingBy: size.width)
+            let y = noise(i, 1) * size.height
+            let radius = 0.25 + 0.57 * layer
+            let light = 0.10 + 0.21 * layer + 0.035 * sin(time * 0.65 + noise(i, 3) * .pi * 2)
+            context.fill(Path(ellipseIn: CGRect(x: x, y: y, width: radius * 2, height: radius * 2)),
+                         with: .color(Color(red: 0.72, green: 0.8, blue: 1).opacity(light)))
+        }
+    }
+
+    private static func bokeh(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        for i in 0..<15 {
+            let offset = noise(i, 2)
+            let x = i.isMultiple(of: 2) ? size.width * offset * 0.2 : size.width * (1 - offset * 0.2)
+            let center = CGPoint(x: x + 8 * sin(time * 0.09 + offset * 6),
+                                 y: size.height * noise(i, 1) + 6 * cos(time * 0.08 + offset * 9))
+            let color = i.isMultiple(of: 3) ? Color(red: 0.85, green: 0.57, blue: 0.47) : Color(red: 0.50, green: 0.58, blue: 0.88)
+            glow(context, at: center, radius: 12 + offset * 36, color: color, opacity: 0.10)
+        }
+    }
+}
+
+private struct BackdropWindowObserver: NSViewRepresentable {
+    let update: (Bool) -> Void
+
+    final class Observer: NSView {
+        var changed: ((Bool) -> Void)?
+        private var tokens: [NSObjectProtocol] = []
+        private var last: Bool?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            for token in tokens { center.removeObserver(token) }
+            tokens = []
+            if let window {
+                for n in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
+                          NSWindow.didDeminiaturizeNotification, NSWindow.willCloseNotification] {
+                    tokens.append(center.addObserver(forName: n, object: window, queue: .main) { [weak self] event in
+                        if event.name == NSWindow.willCloseNotification { self?.publish(false) }
+                        else { self?.refresh() }
+                    })
+                }
+                for n in [NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
+                    tokens.append(center.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.refresh() })
+                }
+            }
+            refresh()
+        }
+
+        func refresh() {
+            guard let window else { publish(false); return }
+            publish(window.occlusionState.contains(.visible) && window.isVisible && !window.isMiniaturized && !NSApp.isHidden)
+        }
+
+        private func publish(_ flag: Bool) {
+            guard last != flag else { return }
+            last = flag
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.last == flag else { return }
+                self.changed?(flag)
+            }
+        }
+        deinit { for token in tokens { NotificationCenter.default.removeObserver(token) } }
+    }
+
+    func makeNSView(context: Context) -> Observer {
+        let view = Observer()
+        view.changed = update
+        return view
+    }
+    func updateNSView(_ nsView: Observer, context: Context) { nsView.changed = update }
+}

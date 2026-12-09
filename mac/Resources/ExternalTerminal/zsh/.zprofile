@@ -1,0 +1,9 @@
+if [[ -n ${WORKBENCH_HAD_ZDOTDIR-} ]]; then
+  export ZDOTDIR="$WORKBENCH_REAL_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+[[ ! -r ${ZDOTDIR:-$HOME}/.zprofile ]] || source "${ZDOTDIR:-$HOME}/.zprofile"
+WORKBENCH_REAL_ZDOTDIR=${ZDOTDIR:-$HOME}
+WORKBENCH_HAD_ZDOTDIR=${ZDOTDIR+1}
+export ZDOTDIR="$WORKBENCH_SHELL_INIT"

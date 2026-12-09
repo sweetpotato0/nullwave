@@ -1,0 +1,869 @@
+import AppKit
+import Combine
+import SwiftUI
+
+enum OnePage: String { case terminal, matrix, dashboard, files }
+private enum Layer { case settings, palette, newProject, prompts, wheel, sessionMenu, rename, handoff }
+
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
+private enum Action: String, CaseIterable {
+    case open, project, new, newClaude, files, matrix, dashboard, terminal, sidebar, palette, settings, prompts
+
+    var title: String {
+        switch self {
+        case .open: return "打开已有项目…"
+        case .project: return "新建或打开项目…"
+        case .new: return "新建 Codex 工作台会话"
+        case .newClaude: return "新建 Claude Code 工作台会话"
+        case .files: return "打开 Files 与 Changes"
+        case .matrix: return "打开 Mission Control"
+        case .dashboard: return "打开 Dashboard"
+        case .terminal: return "返回当前终端"
+        case .sidebar: return "切换侧栏"
+        case .palette: return "命令面板"
+        case .settings: return "设置…"
+        case .prompts: return "提示词足迹"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .open: return "folder"
+        case .project: return "folder.badge.plus"
+        case .new: return "camera.aperture"
+        case .newClaude: return "message"
+        case .files: return "sidebar.left"
+        case .matrix: return "square.3.layers.3d"
+        case .dashboard: return "square.grid.2x2"
+        case .terminal: return "return"
+        case .sidebar: return "sidebar.leading"
+        case .palette: return "command"
+        case .settings: return "slider.horizontal.3"
+        case .prompts: return "clock.arrow.circlepath"
+        }
+    }
+}
+
+private let performAction = Notification.Name("local.codexworkbench.performAction")
+private let launchCLI = Notification.Name("local.codexworkbench.launchCLI")
+
+@main
+struct WorkbenchApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    var body: some Scene {
+        Window("Codex Workbench", id: "workbench") {
+            Desktop().preferredColorScheme(.dark)
+        }
+        .defaultSize(width: 1340, height: 824)
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                item(.new).keyboardShortcut("n")
+                item(.open).keyboardShortcut("o", modifiers: [.command, .shift])
+            }
+            CommandGroup(replacing: .appSettings) { item(.settings).keyboardShortcut(",") }
+            CommandMenu("外观") {
+                item(.sidebar).keyboardShortcut("\\")
+                item(.matrix).keyboardShortcut("m")
+                item(.dashboard)
+                item(.terminal)
+                item(.files).keyboardShortcut("o")
+            }
+            CommandMenu("Agents") {
+                Menu("在终端中打开") {
+                    ForEach(OneAgentWheel.tools) { tool in
+                        Button(tool.title) { NotificationCenter.default.post(name: launchCLI, object: tool.rawValue) }
+                    }
+                }
+                Divider()
+                item(.new)
+                item(.newClaude)
+                item(.prompts).keyboardShortcut("d")
+            }
+            CommandMenu("快捷键") { item(.palette).keyboardShortcut("k") }
+        }
+    }
+
+    private func item(_ action: Action) -> some View {
+        Button(action.title) { NotificationCenter.default.post(name: performAction, object: action.rawValue) }
+    }
+}
+
+private struct WindowChrome: NSViewRepresentable {
+    final class Host: NSView {
+        private var configured = false
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window, !configured else { return }
+            configured = true
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.isMovableByWindowBackground = false
+            for kind: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+                window.standardWindowButton(kind)?.isHidden = true
+            }
+            if ProcessInfo.processInfo.arguments.contains("--match-display"), let screen = window.screen ?? NSScreen.main {
+                DispatchQueue.main.async { window.setFrame(screen.visibleFrame, display: true) }
+            }
+        }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+    func makeNSView(context: Context) -> Host { Host() }
+    func updateNSView(_ nsView: Host, context: Context) {}
+}
+
+private struct TitleDrag: NSViewRepresentable {
+    final class Strip: NSView {
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 { window?.zoom(nil) }
+            else { window?.performDrag(with: event) }
+        }
+    }
+    func makeNSView(context: Context) -> Strip { Strip() }
+    func updateNSView(_ nsView: Strip, context: Context) {}
+}
+
+// Keep a pending launch attached to its project if the user changes the selection
+// while Codex is starting. A second click during that handshake reuses the launch.
+@MainActor
+private final class ProjectStarts: ObservableObject {
+    private var pendingStarts: [URL: AnyCancellable] = [:]
+    private var completions: [URL: [(UUID) -> Void]] = [:]
+
+    func start(in owner: Workspace, opened: ((UUID) -> Void)? = nil) {
+        guard let project = owner.projectURL else { return }
+        if let opened { completions[project, default: []].append(opened) }
+        guard pendingStarts[project] == nil else { return }
+        if owner.canOpenThread {
+            owner.newThread()
+            finish(project, id: owner.selectedID)
+        } else if owner.session.phase == .connecting {
+            // The project manager publishes ready before its stored phase changes.
+            // Defer delivery so newThread sees the completed handshake.
+            pendingStarts[project] = owner.session.$phase
+                .first(where: { $0 == .ready || $0 == .failed })
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self, weak owner] phase in
+                    self?.pendingStarts[project] = nil
+                    if phase == .ready, let owner {
+                        if owner.selectedID == nil { owner.newThread() }
+                        self?.finish(project, id: owner.selectedID)
+                    } else { self?.finish(project, id: nil) }
+                }
+        } else { finish(project, id: nil) }
+    }
+
+    private func finish(_ project: URL, id: UUID?) {
+        let queued = completions.removeValue(forKey: project) ?? []
+        if let id { queued.forEach { $0(id) } }
+    }
+}
+
+private struct Desktop: View {
+    @StateObject private var shelf = ProjectShelf()
+    @StateObject private var telemetry = OneTelemetry()
+    @StateObject private var changes = GitChanges()
+    @AppStorage("oneRestore") private var restore = true
+    @AppStorage("oneTheme") private var theme = "Catppuccin Mocha"
+    @AppStorage("oneBackdrop") private var backdrop = "电影雷雨夜"
+    @AppStorage("oneStill") private var still = false
+    @State private var page: OnePage = .terminal
+    @State private var layer: Layer?
+    @State private var sidebar = true
+    @State private var started = false
+    @State private var drafts: [UUID: String] = [:]
+    @State private var wheelProject: Workspace?
+    @State private var wheelCenter: CGPoint = .zero
+    @State private var menuTarget: TargetSessionMenu?
+    @State private var renameText = ""
+    @State private var renameProblem: String?
+    @State private var renaming = false
+    @State private var launchIssue: String?
+    @StateObject private var projectStarts = ProjectStarts()
+    private var workspace: Workspace { shelf.current }
+    private var draft: Binding<String> {
+        let id = workspace.selectedID
+        return Binding(get: { id.flatMap { drafts[$0] } ?? "" }, set: { value in
+            if let id { drafts[id] = value }
+        })
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let sideWidth = min(540, max(224, (geometry.size.width * 0.2).rounded()))
+            ZStack {
+                OneStyle.background(theme)
+                VStack(spacing: 0) {
+                    OneTopBar(shelf: shelf, workspace: workspace, branch: shelf.branch(for: workspace), page: page, telemetry: telemetry,
+                              onOpen: { show(.newProject) }, onSidebar: { sidebar.toggle() },
+                              onPrompts: { show(.prompts) }, onDashboard: { navigate(.dashboard) }, onHandoff: openHandoff)
+                        .background(TitleDrag())
+                    HStack(spacing: 0) {
+                        if sidebar {
+                            OneSidebar(shelf: shelf, workspace: workspace, branch: shelf.branch(for: workspace), page: page,
+                                       onNavigate: navigate, onOpen: chooseProject, onNew: { show(.newProject) },
+                                       onSelect: select, onResume: resumeThread, onPalette: { show(.palette) },
+                                       onSettings: { show(.settings) }, onToggleSidebar: { sidebar.toggle() },
+                                       onWheel: { owner, point in wheelProject = owner; wheelCenter = point; layer = .wheel },
+                                       onSessionMenu: { owner, entry, point in
+                                           menuTarget = TargetSessionMenu(owner: owner, entry: entry, point: point)
+                                           layer = .sessionMenu
+                                       })
+                                .frame(width: sideWidth)
+                        }
+                        content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }.disabled(layer != nil)
+                OneBackdrop(scene: backdrop, still: still).allowsHitTesting(false).accessibilityHidden(true)
+                if let layer {
+                    popup(layer, in: geometry.size, sideWidth: sideWidth)
+                }
+            }.coordinateSpace(name: "oneDesktop").oneUsageOverlay(enabled: layer == nil)
+        }
+        .background(WindowChrome()).ignoresSafeArea()
+        .frame(minWidth: 720, minHeight: 490)
+        .foregroundStyle(Color(red: 0.80, green: 0.83, blue: 0.92))
+        .onAppear { launch(); telemetry.start() }
+        .onDisappear { telemetry.stop() }
+        .onChange(of: shelf.snapshot) { _ in shelf.save(enabled: restore) }
+        .onChange(of: restore) { enabled in shelf.save(enabled: enabled) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            shelf.save(enabled: restore)
+        }
+        .onChange(of: workspace.session.phase) { phase in
+            if phase == .ready, page == .files, let url = workspace.projectURL { changes.refresh(url) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            shelf.refreshBranches()
+            if workspace.canOpenThread { workspace.refreshHistory() }
+            if page == .files, let url = workspace.projectURL { changes.refresh(url) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: performAction)) { note in
+            if let text = note.object as? String, let action = Action(rawValue: text) { run(action) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: launchCLI)) { note in
+            guard let raw = note.object as? String, let tool = WorkbenchTool(rawValue: raw) else { return }
+            if workspace.projectURL == nil { pickProject(startCodex: false) }
+            openInTerminal(tool, in: workspace)
+        }
+        .alert("无法打开终端", isPresented: Binding(get: { launchIssue != nil }, set: { if !$0 { launchIssue = nil } })) {
+            Button("好") { launchIssue = nil }
+        } message: { Text(launchIssue ?? "") }
+        .onExitCommand {
+            if layer != nil { layer = nil }
+            else if page == .terminal, let claude = workspace.selectedSlot?.claude { claude.stop() }
+            else if page == .terminal, workspace.selectedSlot?.terminal == nil,
+                    workspace.session.phase == .running || workspace.session.phase == .waiting {
+                workspace.session.stop()
+            } else { navigate(.terminal) }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch page {
+        case .terminal:
+            OneTerminal(workspace: workspace, draft: draft, onNew: startThread, onOpen: chooseProject)
+        case .matrix:
+            OneMatrix(shelf: shelf, workspace: workspace, onSelect: select, onNew: startThread, onReturn: { navigate(.terminal) })
+        case .dashboard:
+            OneDashboard(shelf: shelf, workspace: workspace)
+        case .files:
+            if let url = workspace.projectURL {
+                OneFiles(project: url, changes: changes, onClose: { navigate(.terminal) }, onReference: reference)
+                    .id(url)
+            }
+        }
+    }
+
+    @ViewBuilder private func popup(_ which: Layer, in size: CGSize, sideWidth: CGFloat) -> some View {
+        if which == .wheel, let owner = wheelProject {
+            OneAgentWheel(projectName: owner.projectURL?.lastPathComponent ?? "", center: wheelCenter,
+                          onSelect: { openInTerminal($0, in: owner) }, onClose: { layer = nil })
+        } else if which == .sessionMenu, let menuTarget {
+            SessionContextMenu(target: menuTarget, select: menuAction, dismiss: { layer = nil })
+        } else if which == .prompts {
+            Color.black.opacity(0.001).onTapGesture { layer = nil }
+            HStack {
+                Spacer()
+                PromptDrawer(messages: workspace.selectedSlot?.promptMessages ?? [], tool: workspace.selectedSlot?.tool ?? .codex, fill: { text in
+                    if workspace.session.isReadOnly { copy(text); layer = nil }
+                    else {
+                        if let terminal = workspace.selectedSlot?.terminal { terminal.paste(text) }
+                        else { draft.wrappedValue = text }
+                        navigate(.terminal)
+                    }
+                }, close: { layer = nil })
+                .frame(width: min(385, size.width * 0.42))
+            }.padding(9).padding(.top, 36)
+        } else {
+            (which == .newProject ? Color.black.opacity(0.001) : OneStyle.background(theme).opacity(which == .settings ? 0.44 : 0.55))
+                .onTapGesture { layer = nil }
+            switch which {
+            case .settings:
+                OneSettings(onClose: { layer = nil })
+            case .handoff:
+                if let id = workspace.selectedID {
+                    HandoffSheet(owner: workspace, slotID: id, start: { tool, brief in
+                        startWithPrompt(tool, in: workspace, prompt: brief)
+                    }, close: { layer = nil }).id(id).padding(20)
+                }
+            case .rename:
+                renamePanel
+            case .palette:
+                VStack {
+                    Palette(hasProject: workspace.projectURL != nil, run: run, close: { layer = nil })
+                        .frame(width: min(596, size.width - 32), height: min(446, size.height - 44))
+                    Spacer(minLength: 0)
+                }.padding(.top, min(83, max(12, size.height - 458)))
+            case .newProject:
+                VStack {
+                    HStack {
+                        ProjectLauncher(project: workspace.projectURL, choose: { pickProject(startCodex: true) },
+                                        create: createProject, close: { layer = nil })
+                        Spacer(minLength: 0)
+                    }
+                    Spacer(minLength: 0)
+                }.padding(.leading, sidebar ? min(sideWidth + 10, size.width - 380) : 12).padding(.top, sidebar ? 174 : 42)
+            case .prompts, .wheel, .sessionMenu: EmptyView()
+            }
+        }
+    }
+
+    private func show(_ target: Layer) { layer = layer == target ? nil : target }
+
+    private var renamePanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("重命名会话", systemImage: "pencil").font(.headline)
+            TextField("会话名称", text: $renameText).textFieldStyle(.roundedBorder).onSubmit(saveName)
+            if let renameProblem { Text(renameProblem).font(.caption).foregroundStyle(.orange) }
+            HStack {
+                Spacer()
+                Button("取消") { layer = nil }.keyboardShortcut(.cancelAction)
+                Button("保存", action: saveName).keyboardShortcut(.defaultAction)
+                    .disabled(renaming || renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(17).frame(width: 345).background(popColor, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.13)))
+    }
+
+    private func saveName() {
+        guard !renaming, let target = menuTarget else { return }
+        let slotID: UUID?
+        let nativeID: String?
+        switch target.entry {
+        case .live(let slot): slotID = slot.id; nativeID = slot.nativeID
+        case .saved(let row): slotID = nil; nativeID = row.id
+        }
+        renaming = true
+        target.owner.rename(slotID: slotID, nativeID: nativeID, to: renameText) { problem in
+            renaming = false
+            if layer == .rename { renameProblem = problem; if problem == nil { layer = nil } }
+        }
+    }
+
+    private func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func openInTerminal(_ tool: WorkbenchTool, in owner: Workspace) {
+        layer = nil
+        guard let directory = owner.projectURL else { return }
+        shelf.activate(owner)
+        ToolTerminal.openExternal(tool, projectURL: directory) { launchIssue = $0 }
+    }
+
+    private func startWithPrompt(_ tool: WorkbenchTool, in owner: Workspace, prompt: String) {
+        shelf.activate(owner)
+        navigate(.terminal)
+        if tool == .codex {
+            owner.newCodexSession { $0.send(prompt) }
+        } else {
+            owner.openTerminal(tool, initialPrompt: prompt)
+        }
+    }
+
+    private func openHandoff() { if workspace.selectedID != nil { layer = .handoff } }
+
+    private func menuAction(_ choice: SessionMenuChoice) {
+        guard let target = menuTarget else { return }
+        let owner = target.owner
+        layer = nil
+        switch choice {
+        case .rename:
+            switch target.entry {
+            case .live(let slot): renameText = slot.title
+            case .saved(let row): renameText = owner.displayTitle(for: row)
+            }
+            renameProblem = nil
+            layer = .rename
+        case .sessionID:
+            switch target.entry {
+            case .live(let slot): if let id = slot.conversationID { copy(id) }
+            case .saved(let row): copy(row.id)
+            }
+        case .close:
+            if case .live(let slot) = target.entry { owner.requestClose(slot.id); drafts[slot.id] = nil }
+        case .review(let tool):
+            shelf.activate(owner)
+            navigate(.terminal)
+            if tool == .codex {
+                owner.newCodexSession { $0.startReviewOfWorkingTree() }
+            } else {
+                startWithPrompt(tool, in: owner, prompt: "请审查当前项目尚未提交的修改，包括暂存、未暂存和新增的文件。请报告具体问题、文件位置及影响。")
+            }
+        case .prompts, .handoff:
+            shelf.activate(owner)
+            switch target.entry {
+            case .live(let slot): owner.selectSlot(slot.id)
+            case .saved(let row): owner.resumeThread(row.id)
+            }
+            navigate(.terminal)
+            if case .prompts = choice { layer = .prompts } else { openHandoff() }
+        }
+    }
+    private func navigate(_ target: OnePage) {
+        layer = nil
+        if target == .files && workspace.projectURL == nil { chooseProject(); return }
+        page = target
+    }
+    private func startThread() {
+        guard let project = workspace.projectURL else { pickProject(startCodex: true); return }
+        if !workspace.canOpenThread, workspace.session.phase == .failed { shelf.open(project) }
+        projectStarts.start(in: workspace)
+        navigate(.terminal)
+    }
+    private func select(_ id: UUID) {
+        workspace.selectSlot(id)
+        navigate(.terminal)
+    }
+    private func resumeThread(_ id: String) {
+        workspace.resumeThread(id)
+        navigate(.terminal)
+    }
+    private func reference(_ path: String) {
+        if let terminal = workspace.selectedSlot?.terminal {
+            terminal.paste(terminal.tool == .shell ? "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "' " : ComposerFileReference.text(path) + " ")
+            navigate(.terminal)
+            return
+        }
+        let insert: (UUID) -> Void = { id in
+            let existing = drafts[id] ?? ""
+            let space = existing.last.map { $0.isWhitespace ? "" : " " } ?? ""
+            drafts[id] = existing + space + ComposerFileReference.text(path) + " "
+        }
+        if let id = workspace.selectedID, !workspace.session.isReadOnly { insert(id) }
+        else { projectStarts.start(in: workspace, opened: insert) }
+        navigate(.terminal)
+    }
+
+    private func launch() {
+        guard !started else { return }; started = true
+        let args = ProcessInfo.processInfo.arguments
+        let directory: URL?
+        if let i = args.firstIndex(of: "--project"), args.indices.contains(i + 1) {
+            directory = URL(fileURLWithPath: args[i + 1], isDirectory: true)
+        } else {
+            directory = nil
+        }
+        shelf.launch(explicitDirectory: directory, restoreEnabled: restore)
+    }
+    private func chooseProject() { pickProject(startCodex: false) }
+
+    private func pickProject(startCodex: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
+        panel.directoryURL = workspace.projectURL; panel.prompt = "打开项目"
+        if panel.runModal() == .OK, let url = panel.url {
+            shelf.open(url)
+            if startCodex { projectStarts.start(in: workspace) }
+            navigate(.terminal)
+        }
+    }
+    private func createProject(named name: String, in parent: URL) -> String? {
+        let folder = parent.appendingPathComponent(name, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            shelf.open(folder)
+            projectStarts.start(in: workspace)
+            navigate(.terminal)
+            return nil
+        } catch { return error.localizedDescription }
+    }
+    private func run(_ action: Action) {
+        if action == .palette { show(.palette); return }
+        layer = nil
+        switch action {
+        case .open: chooseProject()
+        case .project: show(.newProject)
+        case .new: startThread()
+        case .newClaude:
+            if workspace.projectURL == nil { chooseProject() }
+            if workspace.openTerminal(.claude) != nil { navigate(.terminal) }
+        case .files: navigate(.files)
+        case .dashboard: navigate(.dashboard)
+        case .matrix: navigate(page == .matrix ? .terminal : .matrix)
+        case .terminal: navigate(.terminal)
+        case .sidebar: sidebar.toggle()
+        case .palette: break
+        case .settings: show(.settings)
+        case .prompts: show(.prompts)
+        }
+    }
+}
+
+private let popColor = Color(red: 0.094, green: 0.090, blue: 0.145)
+private let popText = Color(red: 0.82, green: 0.85, blue: 0.95)
+private let popMuted = Color(red: 0.55, green: 0.56, blue: 0.66)
+private let popBlue = Color(red: 0.54, green: 0.71, blue: 0.98)
+
+private extension Action {
+    var detail: String {
+        switch self {
+        case .new: return "在工作台中打开当前项目的 Codex 对话"
+        case .newClaude: return "在工作台中打开当前项目的 Claude Code 对话"
+        case .project: return "创建新项目目录或选择已有文件夹并启动首个会话"
+        case .open: return "选择目录并查看该项目的会话历史"
+        case .matrix: return "查看多个项目的会话与运行状态"
+        case .dashboard: return "按项目、模型和时间查看用量"
+        case .files: return "查看项目文件、编辑文本与检查 Git 差异"
+        case .terminal: return "继续当前 Codex 会话"
+        case .prompts: return "查看当前会话的输入并填回草稿"
+        case .sidebar: return "显示或隐藏项目侧栏"
+        case .settings: return "设置主题、雨夜氛围、启动恢复与 Agents"
+        case .palette: return ""
+        }
+    }
+
+    var shortcut: String? {
+        switch self {
+        case .new: return "⌘N"
+        case .open: return "⇧⌘O"
+        case .matrix: return "⌘M"
+        case .files: return "⌘O"
+        case .prompts: return "⌘D"
+        case .sidebar: return "⌘\\"
+        case .settings: return "⌘,"
+        default: return nil
+        }
+    }
+}
+
+private struct Palette: View {
+    let hasProject: Bool
+    let run: (Action) -> Void
+    let close: () -> Void
+    @State private var query = ""
+    @State private var selected: Action? = .new
+    @State private var hovered: Action?
+    private let groups: [(name: String, actions: [Action])] = [
+        ("快速启动", [.new, .newClaude]),
+        ("工作区与视图", [.project, .open, .matrix, .dashboard, .files, .terminal]),
+        ("工具与外观", [.prompts, .sidebar, .settings])
+    ]
+
+    private var sections: [(name: String, actions: [Action])] {
+        let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return groups.compactMap { group in
+            let results = group.actions.filter { action in
+                if !hasProject && [.files, .terminal, .prompts].contains(action) { return false }
+                let names = [action.title, action.rawValue, description(action), group.name, action == .new ? "Agent" : ""]
+                return key.isEmpty || names.contains { $0.localizedCaseInsensitiveContains(key) }
+            }
+            return results.isEmpty ? nil : (group.name, results)
+        }
+    }
+    private var choices: [Action] { sections.flatMap(\.actions) }
+    private func description(_ action: Action) -> String {
+        if action == .new && !hasProject { return "选择项目文件夹并启动 Codex 会话" }
+        return action.detail
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                Image(systemName: "command").font(.system(size: 15, weight: .medium)).foregroundColor(popBlue)
+                PaletteSearch(query: $query, move: move, execute: execute, close: close)
+                badge("\(choices.count)")
+            }.padding(.horizontal, 16).frame(height: 47)
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(sections, id: \.name) { section in
+                            Text(section.name).font(.system(size: 11, weight: .medium)).foregroundColor(popMuted)
+                                .padding(.leading, 10).frame(height: 29, alignment: .bottomLeading).padding(.bottom, 3)
+                            ForEach(section.actions, id: \.self) { action in
+                                Button { run(action) } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: action.symbol).font(.system(size: 14))
+                                            .frame(width: 20).foregroundColor(selected == action ? popBlue : popText)
+                                        Text(action.title).font(.system(size: 13, weight: selected == action ? .semibold : .regular))
+                                        Text(description(action)).font(.system(size: 11)).foregroundColor(popMuted).lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        if let shortcut = action.shortcut { badge(shortcut) }
+                                    }
+                                    .padding(.horizontal, 9).frame(height: 36)
+                                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(selected == action ? 0.10 : (hovered == action ? 0.045 : 0))))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(selected == action ? popBlue.opacity(0.4) : .clear))
+                                    .contentShape(Rectangle())
+                                }.buttonStyle(.plain).padding(.vertical, 1.5).id(action)
+                                    .onHover { inside in
+                                        if inside { hovered = action } else if hovered == action { hovered = nil }
+                                    }
+                            }
+                        }
+                        if choices.isEmpty {
+                            Text("没有匹配的命令").foregroundColor(popMuted).font(.system(size: 12))
+                                .padding(14)
+                        }
+                    }.padding(.horizontal, 8).padding(.bottom, 6)
+                }
+                .onChange(of: selected) { action in
+                    if let action { proxy.scrollTo(action) }
+                }
+            }
+            Divider()
+            HStack {
+                Text("↑↓ 选择 · ↵ 执行 · Esc 关闭")
+                Spacer()
+                Text("⌘K")
+            }.font(.system(size: 11)).foregroundColor(popMuted).padding(.horizontal, 15).frame(height: 29)
+        }
+        .foregroundColor(popText)
+        .background(popColor, in: RoundedRectangle(cornerRadius: 13))
+        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(.white.opacity(0.12)))
+        .shadow(color: .black.opacity(0.22), radius: 15, y: 6)
+        .onChange(of: query) { _ in selected = choices.first }
+        .onExitCommand(perform: close)
+    }
+
+    private func badge(_ text: String) -> some View {
+        Text(text).font(.system(size: 10, design: .monospaced)).foregroundColor(popMuted)
+            .padding(.horizontal, 6).frame(height: 22)
+            .background(.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.white.opacity(0.10)))
+    }
+
+    private func move(_ delta: Int) {
+        let list = choices
+        guard !list.isEmpty else { return }
+        let index = selected.flatMap(list.firstIndex(of:)) ?? 0
+        selected = list[(index + delta + list.count) % list.count]
+    }
+
+    private func execute() {
+        if let action = choices.first(where: { $0 == selected }) ?? choices.first { run(action) }
+    }
+}
+
+// Handle arrows in the actual field editor as well as Return and Escape.
+// AppKit handles composition and text-editing shortcuts before issuing commands.
+private struct PaletteSearch: NSViewRepresentable {
+    @Binding var query: String
+    let move: (Int) -> Void
+    let execute: () -> Void
+    let close: () -> Void
+
+    final class Field: NSTextField {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.window?.makeFirstResponder(self)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: PaletteSearch
+        init(_ parent: PaletteSearch) { self.parent = parent }
+
+        func controlTextDidChange(_ note: Notification) {
+            if let field = note.object as? NSTextField { parent.query = field.stringValue }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard !textView.hasMarkedText() else { return false }
+            switch command {
+            case #selector(NSResponder.moveUp(_:)): parent.move(-1)
+            case #selector(NSResponder.moveDown(_:)): parent.move(1)
+            case #selector(NSResponder.insertNewline(_:)): parent.execute()
+            case #selector(NSResponder.cancelOperation(_:)): parent.close()
+            default: return false
+            }
+            return true
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> Field {
+        let field = Field()
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: 14)
+        field.textColor = NSColor(popText)
+        field.placeholderString = "输入命令、Agent、主题、雨夜或视图…"
+        field.delegate = context.coordinator
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+    func updateNSView(_ field: Field, context: Context) {
+        context.coordinator.parent = self
+        if field.stringValue != query { field.stringValue = query }
+    }
+}
+
+private struct ProjectLauncher: View {
+    let project: URL?
+    let choose: () -> Void
+    let create: (String, URL) -> String?
+    let close: () -> Void
+    @AppStorage("oneProjectLocation") private var savedLocation = ""
+    @FocusState private var focused: Bool
+    @State private var name = ""
+    @State private var message: String?
+
+    private var location: URL {
+        if !savedLocation.isEmpty {
+            var directory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: savedLocation, isDirectory: &directory), directory.boolValue {
+                return URL(fileURLWithPath: savedLocation, isDirectory: true)
+            }
+        }
+        return project?.deletingLastPathComponent()
+            ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("新建项目").font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Button(action: choose) {
+                    Label("打开已有文件夹…", systemImage: "folder")
+                        .font(.system(size: 11, weight: .medium)).foregroundColor(popBlue)
+                }
+            }.frame(height: 22)
+            HStack(spacing: 12) {
+                Image(systemName: "folder").foregroundColor(popBlue).font(.system(size: 12))
+                TextField("输入项目名称，如 my-app", text: $name)
+                    .textFieldStyle(.plain).font(.system(size: 13)).focused($focused).onSubmit(submit)
+                    .accessibilityLabel("项目名称")
+            }.padding(.horizontal, 12).frame(height: 40)
+                .background(.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(popBlue.opacity(focused ? 0.57 : 0.28)))
+                .padding(.top, 13)
+            HStack(spacing: 6) {
+                Text("位置")
+                Button(action: pickLocation) {
+                    HStack(spacing: 4) {
+                        Text(verbatim: (location.path as NSString).abbreviatingWithTildeInPath)
+                            .font(.system(size: 10, design: .monospaced)).lineLimit(1).truncationMode(.tail)
+                        Image(systemName: "chevron.down").font(.system(size: 7, weight: .semibold))
+                    }.padding(.horizontal, 6).frame(maxWidth: 205, alignment: .leading)
+                        .fixedSize(horizontal: true, vertical: false).frame(height: 20)
+                        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 4))
+                }.help("选择项目位置 · " + location.path).accessibilityLabel("选择项目位置 " + location.path)
+            }.font(.system(size: 11)).foregroundColor(popMuted).padding(.top, 6)
+            Text("启动工具").font(.system(size: 11, weight: .medium)).foregroundColor(popMuted).padding(.top, 14)
+            VStack(spacing: 5) {
+                Image(systemName: "camera.aperture").font(.system(size: 16))
+                Text("Codex").font(.system(size: 10, weight: .medium))
+            }.frame(width: 52, height: 50)
+                .background(popBlue.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(popBlue.opacity(0.67)))
+                .padding(.top, 10)
+            if let message {
+                Text(message).font(.system(size: 11)).foregroundColor(.orange).padding(.top, 6)
+            }
+            Button(action: submit) {
+                HStack(spacing: 7) {
+                    Text("创建并用 Codex 开始").font(.system(size: 13, weight: .semibold))
+                    Text("↵").font(.system(size: 10, weight: .semibold)).frame(width: 16, height: 18)
+                        .background(.black.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                }.foregroundColor(popColor).frame(maxWidth: .infinity).frame(height: 36)
+                    .background(popBlue, in: RoundedRectangle(cornerRadius: 8))
+            }.padding(.top, 12)
+        }
+        .buttonStyle(.plain).padding(16).frame(width: 368)
+        .foregroundColor(popText).background(popColor, in: RoundedRectangle(cornerRadius: 13))
+        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(.white.opacity(0.15)))
+        .shadow(color: .black.opacity(0.24), radius: 12, y: 5)
+        .onAppear { focused = true }
+        .onChange(of: name) { _ in message = nil }
+        .onExitCommand(perform: close)
+    }
+
+    private func pickLocation() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = location
+        panel.prompt = "选择位置"
+        if panel.runModal() == .OK, let parent = panel.url {
+            savedLocation = parent.standardizedFileURL.path
+            message = nil
+        }
+        focused = true
+    }
+
+    private func submit() {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != ".", clean != "..", !clean.contains("/"), !clean.contains("\0") else {
+            message = "请输入单个文件夹名称。"
+            focused = true
+            return
+        }
+        message = create(clean, location)
+    }
+}
+
+private struct PromptDrawer: View {
+    let messages: [SessionMessage]
+    let tool: WorkbenchTool
+    let fill: (String) -> Void
+    let close: () -> Void
+    private var prompts: [SessionMessage] { messages.filter { $0.role == "user" } }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Prompts", systemImage: "clock.arrow.circlepath").bold()
+                Text("\(prompts.count)").foregroundStyle(.secondary)
+                Spacer()
+                Button(action: close) { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("关闭提示词足迹")
+            }
+            Text(tool.title + " · 当前会话").font(.caption).foregroundStyle(.secondary)
+            Divider()
+            if prompts.isEmpty { Text("当前会话还没有提示词").foregroundStyle(.secondary) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(prompts.enumerated()), id: \.element.id) { index, prompt in
+                        Button { fill(prompt.text) } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("#\(index + 1)").font(.caption.monospaced()).foregroundStyle(.secondary)
+                                Text(prompt.text).lineLimit(6)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                                .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
+                        }.buttonStyle(.plain).help("填回输入框")
+                        .contextMenu { Button("复制") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(prompt.text, forType: .string) } }
+                    }
+                }
+            }
+        }.padding(13).background(popColor.opacity(0.98), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.13)))
+    }
+}

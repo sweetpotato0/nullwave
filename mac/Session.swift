@@ -1,0 +1,1318 @@
+import Foundation
+import Combine
+
+enum SessionDestination {
+    case history, newThread, resume(SessionThread)
+}
+
+enum SessionPhase: String {
+    case idle, connecting, ready, readOnly, running, waiting, failed
+}
+
+struct SessionThread: Identifiable {
+    let id: String
+    var title: String
+    let updatedAt: Date?
+    var createdAt: Date? = nil
+    var rolloutPath: String? = nil
+    var forkedFromID: String? = nil
+    var model: String? = nil
+    var cliVersion: String? = nil
+}
+
+struct SessionUsage: Equatable {
+    let total: Int
+    let input: Int?
+    let cachedInput: Int?
+    let cacheWriteInput: Int?
+    let output: Int?
+    let reasoningOutput: Int?
+
+    init?(_ fields: [String: Any], nativeLog: Bool = false) {
+        func count(_ camel: String, _ snake: String) -> Int? {
+            guard let value = fields[nativeLog ? snake : camel] as? Int, value >= 0 else { return nil }
+            return value
+        }
+        guard let total = count("totalTokens", "total_tokens") else { return nil }
+        self.total = total
+        input = count("inputTokens", "input_tokens")
+        cachedInput = count("cachedInputTokens", "cached_input_tokens")
+        cacheWriteInput = count("cacheWriteInputTokens", "cache_write_input_tokens")
+        output = count("outputTokens", "output_tokens")
+        reasoningOutput = count("reasoningOutputTokens", "reasoning_output_tokens")
+    }
+}
+
+struct LiveUsageSample {
+    let date: Date
+    let model: String
+    let usage: SessionUsage
+    let cumulativeTotal: Int
+}
+
+struct InlineSkill: Identifiable, Hashable {
+    let name: String
+    let path: String
+    let detail: String
+    var id: String { path }
+}
+
+struct SessionMessage: Identifiable, Equatable {
+    let id: String
+    let role: String
+    var text: String
+    var activity: SessionActivity? = nil
+}
+
+struct CommandExecutionInfo: Equatable {
+    let turn: String
+    let raw: String
+    let display: String
+    let exploresFiles: Bool
+    let userInitiated: Bool
+
+    init(item: [String: Any], turn: String, previous: Self?) {
+        self.turn = turn
+        raw = item["command"] as? String ?? previous?.raw ?? ""
+        let actions = item["commandActions"] as? [[String: Any]]
+        if let actions, !actions.isEmpty {
+            exploresFiles = actions.allSatisfy { ["read", "listFiles", "search"].contains($0["type"] as? String ?? "") }
+        } else { exploresFiles = previous?.exploresFiles ?? false }
+        userInitiated = (item["source"] as? String).map { $0 == "userShell" } ?? previous?.userInitiated ?? false
+        // A single server-parsed action already carries the dequoted shell -c payload.
+        let action = actions?.count == 1 ? actions?.first?["command"] as? String : nil
+        display = !raw.isEmpty ? Self.displayCommand(raw, parsed: action) : (action ?? previous?.display ?? "")
+    }
+
+    static func displayCommand(_ raw: String, parsed: String?) -> String {
+        let fields = raw.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+        guard fields.count == 3, ["sh", "zsh", "bash", "fish", "dash", "ksh"].contains((String(fields[0]) as NSString).lastPathComponent),
+              ["-c", "-lc", "-ilc"].contains(String(fields[1])) else { return raw }
+        if let parsed, !parsed.isEmpty { return parsed }
+        let body = fields[2]
+        guard let quote = body.first, quote == "'" || quote == "\"", body.last == quote, body.count >= 2 else { return raw }
+        let inside = body.dropFirst().dropLast()
+        // Older records without commandActions may contain additional shell arguments. Keep those intact.
+        guard !inside.contains(quote) else { return raw }
+        return String(inside)
+    }
+}
+
+struct SessionActivity: Equatable {
+    var context = ""
+    var output = ""
+    var status = ""
+    var agentID: String? = nil
+    var agentPath: String? = nil
+    var exitCode: Int? = nil
+    var command: CommandExecutionInfo? = nil
+    var approvalBoundary = false
+    var commandFailed: Bool { status == "failed" || status == "declined" || (exitCode.map { $0 != 0 } ?? false) }
+
+    // Limit the on-screen tail of a single command. Keep Unicode scalars intact.
+    static func tail(_ value: String) -> String {
+        let limit = 64 * 1024
+        guard value.utf8.count > limit else { return value }
+        let cut = value.utf8.index(value.utf8.endIndex, offsetBy: -limit)
+        return "…\n" + String(decoding: value.utf8[cut...].drop(while: { ($0 & 0xc0) == 0x80 }), as: UTF8.self)
+    }
+
+    var detail: String {
+        var fields = [context, output].filter { !$0.isEmpty }
+        if let exitCode { fields.append("Exit code " + String(exitCode)) }
+        return fields.joined(separator: "\n")
+    }
+
+    static func message(_ item: [String: Any], key: String, previous: SessionActivity? = nil, turn: String? = nil) -> SessionMessage? {
+        let status = item["status"] as? String ?? ""
+        var data = previous ?? SessionActivity()
+        data.status = status
+        let title: String
+        switch item["type"] as? String {
+        case "commandExecution":
+            let info = CommandExecutionInfo(item: item, turn: turn ?? key, previous: data.command)
+            data.command = info
+            data.exitCode = item["exitCode"] as? Int ?? data.exitCode
+            let first = info.display.split(whereSeparator: \.isNewline).first.map(String.init) ?? info.display
+            let verb = status == "inProgress" ? "Running" : status == "declined" ? "Declined" : data.commandFailed ? "Failed" : "Ran"
+            title = verb + " " + String(first.prefix(200)) + (first == info.display && first.count <= 200 ? "" : " …")
+            data.context = info.raw
+            if let output = item["aggregatedOutput"] as? String, !output.isEmpty { data.output = Self.tail(output) }
+        case "fileChange":
+            let changes = item["changes"] as? [[String: Any]] ?? []
+            title = (status == "inProgress" ? "Editing " : "File changes · ") + changes.compactMap { $0["path"] as? String }.joined(separator: ", ")
+            data.context = Self.tail(changes.compactMap { $0["diff"] as? String }.joined(separator: "\n"))
+        case "subAgentActivity":
+            let kind = item["kind"] as? String ?? "started"
+            title = ["started": "Started", "interacted": "Interacted with", "interrupted": "Interrupted", "completed": "Completed"][kind] ?? kind.capitalized
+            data.agentID = item["agentThreadId"] as? String
+            data.agentPath = item["agentPath"] as? String
+            data.status = kind
+        case "collabAgentToolCall":
+            title = item["tool"] as? String ?? "Agent"
+            let states = item["agentsStates"] as? [String: [String: Any]] ?? [:]
+            let rows = states.sorted { $0.key < $1.key }.map { id, state in
+                [id, state["status"] as? String, state["message"] as? String].compactMap { $0 }.joined(separator: " · ")
+            }
+            data.context = Self.tail(([item["prompt"] as? String].compactMap { $0 } + rows).joined(separator: "\n"))
+        case "mcpToolCall", "dynamicToolCall":
+            title = [item["server"] as? String ?? item["namespace"] as? String, item["tool"] as? String]
+                .compactMap { $0 }.joined(separator: " / ")
+            if let args = item["arguments"], JSONSerialization.isValidJSONObject(args),
+               let json = try? JSONSerialization.data(withJSONObject: args, options: [.prettyPrinted, .sortedKeys]) {
+                data.context = Self.tail(String(decoding: json, as: UTF8.self))
+            }
+            let result = item["result"] as? [String: Any]
+            let parts = (result?["content"] ?? item["contentItems"]) as? [[String: Any]] ?? []
+            let error = (item["error"] as? [String: Any])?["message"] as? String
+            let final = (parts.compactMap { $0["text"] as? String } + [error].compactMap { $0 }).joined(separator: "\n")
+            if !final.isEmpty { data.output = Self.tail(final) }
+        default: return nil
+        }
+        return SessionMessage(id: key, role: "tool", text: title, activity: data)
+    }
+}
+
+struct SessionApproval: Identifiable {
+    let id: String
+    let title: String
+    let detail: String
+}
+
+private typealias Object = [String: Any]
+
+private struct PendingApproval {
+    let display: SessionApproval
+    let rpcID: Any
+    let method: String
+    let params: Object
+}
+
+@MainActor
+final class Session: ObservableObject {
+    @Published private(set) var projectURL: URL?
+    @Published private(set) var threads: [SessionThread] = []
+    @Published private(set) var messages: [SessionMessage] = []
+    @Published private(set) var threadID: String?
+    @Published private(set) var phase: SessionPhase = .idle
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var tokens: Int?
+    @Published private(set) var model: String?
+    @Published private(set) var effort: String?
+    @Published private(set) var cliVersion: String?
+    @Published private(set) var usage: SessionUsage?
+    @Published private(set) var lastUsage: SessionUsage?
+    @Published private(set) var contextWindow: Int?
+    @Published private(set) var runningSince: Date?
+    @Published private(set) var currentOperation: String?
+    private var activeOperations: [(id: String, label: String)] = []
+    private var activePlanStep: String?
+    private struct PendingText {
+        let id: String
+        var text: String
+        var perFrame: Int
+        var waiting: Int
+    }
+    private var pendingText: PendingText?
+    private var textFrame: Task<Void, Never>?
+    var draftSkillSelections: [String: InlineSkill] = [:]
+    var draftAppSelections: [String: InlineSkill] = [:]
+    private(set) var liveUsage: [LiveUsageSample] = []
+    @Published private(set) var approval: SessionApproval?
+
+    var canSend: Bool {
+        connected && ownsWriter && threadID != nil && activeTurn == nil && !startingTurn
+            && (phase == .ready || phase == .failed)
+    }
+
+    var isReadOnly: Bool { threadID != nil && !ownsWriter }
+
+    var canNavigate: Bool {
+        activeTurn == nil && !startingTurn && phase != .connecting
+            && phase != .waiting && phase != .running
+    }
+
+    private var process: Process?
+    private var input: FileHandle?
+    private var generation = UUID()
+    private var connected = false
+    private var ownsWriter = false
+    private var transcriptVisible = false
+    private var followTimer: Task<Void, Never>?
+    private var followGeneration = 0
+    private var followReady = false
+    private var legacyHistory = false
+    // The recent page can change until the external writer finishes the turn.
+    private var newestReadTurn: String?
+    private var rowsBeforeNewestTurn = 0
+    private var threadRevision = 0
+    private let writer = DispatchQueue(label: "workbench.codex.stdin")
+    private var nextID = 1
+    private var callbacks: [Int: (Object?, String?) -> Void] = [:]
+    private var activeTurn: String?
+    private var outgoingMessage: SessionMessage?
+    private var startingTurn = false
+    private var stopRequested = false
+    private var interruptInFlight = false
+    private var confirmedTurn: String?
+    private var fileProposals: [String: String] = [:]
+    private var finishedTurns = Set<String>()
+    private var pendingApprovals: [PendingApproval] = []
+    private var approvalItems = Set<String>()
+    private var messageIndex: [String: Int] = [:]
+    private var listRevision = 0
+    var historyDidLoad: (([SessionThread]) -> Void)?
+
+    func openProject(_ url: URL, destination: SessionDestination = .history) {
+        guard canNavigate else { return }
+        let directory = url.standardizedFileURL.resolvingSymlinksInPath()
+        var isDirectory: ObjCBool = false
+        guard directory.isFileURL, FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            errorMessage = "项目目录不存在或无法读取。"
+            return
+        }
+        disconnect()
+        projectURL = directory
+        threads = []
+        clearThread()
+        phase = .connecting
+        errorMessage = nil
+        let connection = generation
+        let child = Process()
+        let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
+        child.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/workbench-core")
+        child.arguments = ["codex", "--project", directory.path]
+        child.standardInput = stdin
+        child.standardOutput = stdout
+        child.standardError = stderr
+        do {
+            try child.run()
+        } catch {
+            fail("无法启动工作台后端：" + error.localizedDescription)
+            return
+        }
+        process = child
+        input = stdin.fileHandleForWriting
+        _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        // Foundation owns the child ends. Closing the parent's copies lets EOF propagate.
+        try? stdout.fileHandleForWriting.close()
+        try? stderr.fileHandleForWriting.close()
+        try? stdin.fileHandleForReading.close()
+
+        let diagnostics = DiagnosticTail()
+        let stderrDone = DispatchGroup()
+        stderrDone.enter()
+        DispatchQueue.global(qos: .utility).async {
+            defer { stderrDone.leave() }
+            while true {
+                let bytes = stderr.fileHandleForReading.availableData
+                if bytes.isEmpty { break }
+                diagnostics.append(bytes)
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var buffer = Data()
+            while true {
+                let chunk = stdout.fileHandleForReading.availableData
+                if chunk.isEmpty { break }
+                let scanned = buffer.count
+                buffer.append(chunk)
+                var start = buffer.startIndex
+                var search = buffer.index(start, offsetBy: scanned)
+                var packets: [Object] = []
+                while let end = buffer[search...].firstIndex(of: 10) {
+                    let row = buffer[start..<end]
+                    if let packet = try? JSONSerialization.jsonObject(with: row) as? Object {
+                        packets.append(packet)
+                    }
+                    start = buffer.index(after: end)
+                    search = start
+                }
+                buffer.removeSubrange(buffer.startIndex..<start)
+                if !packets.isEmpty {
+                    DispatchQueue.main.async { [weak self, packets] in
+                        guard let self, self.generation == connection else { return }
+                        packets.forEach(self.receive)
+                    }
+                }
+            }
+            child.waitUntilExit()
+            _ = stderrDone.wait(timeout: .now() + 1)
+            let diagnostic = diagnostics.lastLine
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == connection else { return }
+                self.disconnect()
+                self.fail(diagnostic ?? "Codex 已退出（状态码 \(child.terminationStatus)），请重新打开项目。")
+            }
+        }
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.1"
+        request("initialize", ["clientInfo": ["name": "codex_workbench", "title": "Codex Workbench", "version": version],
+                               "capabilities": ["experimentalApi": true]]) { [weak self] _, problem in
+            guard let self else { return }
+            if let problem { self.disconnect(); self.fail(problem); return }
+            self.connected = true
+            self.write(["method": "initialized", "params": Object()])
+            self.phase = .ready
+            switch destination {
+            case .history: self.refreshThreads()
+            case .newThread: self.newThread()
+            case .resume(let thread):
+                self.threads = [thread]
+                self.resumeThread(thread.id)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self, self.generation == connection, !self.connected else { return }
+            self.disconnect()
+            self.fail("连接 Codex 超时，请检查本机 Codex CLI 后重新打开项目。")
+        }
+    }
+
+    func refreshThreads() {
+        guard connected, let path = projectURL?.path else { return }
+        listRevision += 1
+        let revision = listRevision
+        var rows: [SessionThread] = []
+        var seen = Set<String>()
+        var cursors = Set<String>()
+        func readPage(_ cursor: String?) {
+            var params: Object = ["cwd": path, "sortKey": "updated_at", "limit": 100, "modelProviders": [String](),
+                                  "sourceKinds": ["appServer", "cli", "vscode", "exec"]]
+            if let cursor { params["cursor"] = cursor }
+            request("thread/list", params) { [weak self] result, problem in
+                guard let self, self.listRevision == revision else { return }
+                if let problem { self.errorMessage = problem; return }
+                for item in result?["data"] as? [Object] ?? [] {
+                    guard let cwd = item["cwd"] as? String,
+                          URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath().path == path,
+                          let summary = Self.summary(item), seen.insert(summary.id).inserted else { continue }
+                    rows.append(summary)
+                }
+                if let next = result?["nextCursor"] as? String, cursors.insert(next).inserted {
+                    readPage(next)
+                } else {
+                    self.threads = rows
+                    self.historyDidLoad?(rows)
+                }
+            }
+        }
+        readPage(nil)
+    }
+
+    func newThread() { selectThread(nil) }
+
+    func resumeThread(_ id: String) {
+        guard threads.contains(where: { $0.id == id }) else { return }
+        if id == threadID { return }
+        selectThread(id)
+    }
+
+    func retryWriting() {
+        guard isReadOnly, canNavigate, let id = threadID else { return }
+        if connected {
+            selectThread(id)
+        } else if let projectURL, let row = threads.first(where: { $0.id == id }) {
+            openProject(projectURL, destination: .resume(row))
+        }
+    }
+
+    private func selectThread(_ id: String?) {
+        guard canNavigate, connected, let projectURL else { return }
+        if !isReadOnly || id != threadID { leaveThread() }
+        threadRevision += 1
+        let revision = threadRevision
+        cancelFollowing()
+        followReady = false
+        phase = .connecting
+        errorMessage = nil
+        var params: Object = ["cwd": projectURL.path, "approvalPolicy": "on-request",
+                              "approvalsReviewer": "user", "sandbox": "workspace-write"]
+        if let id { params["threadId"] = id }
+        request(id == nil ? "thread/start" : "thread/resume", params) { [weak self] result, problem in
+            guard let self, self.threadRevision == revision else { return }
+            if let problem {
+                if let id, problem.localizedCaseInsensitiveContains("already has an active writer") {
+                    self.threadID = id
+                    self.phase = .readOnly
+                    self.readOccupiedThread(id, revision: revision)
+                } else if self.isReadOnly {
+                    self.errorMessage = problem
+                    self.phase = .readOnly
+                } else {
+                    self.fail(problem)
+                }
+                return
+            }
+            guard let thread = result?["thread"] as? Object, let summary = Self.summary(thread),
+                  id == nil || id == summary.id else { self.fail("Codex 未返回所选会话。"); return }
+            self.clearThread()
+            self.ownsWriter = true
+            self.applySummary(summary)
+            self.model = result?["model"] as? String ?? summary.model
+            self.effort = result?["reasoningEffort"] as? String
+            let turns = thread["turns"] as? [Object] ?? []
+            self.hydrate(turns)
+            self.phase = .ready
+            let status = thread["status"] as? Object
+            if status?["type"] as? String != "idle",
+               let running = turns.last(where: { $0["status"] as? String == "inProgress" }) {
+                self.activeTurn = running["id"] as? String
+                self.confirmedTurn = self.activeTurn
+                self.runningSince = Self.startTime(running) ?? Date()
+                self.phase = .running
+            }
+            self.applyStatus(status)
+            if let cursor = result?["turnsBackwardsCursor"] as? String {
+                self.loadEarlierTurns(thread: summary.id, cursor: cursor, seen: [], revision: revision)
+            }
+        }
+    }
+
+    private func applySummary(_ summary: SessionThread) {
+        threadID = summary.id
+        // An approval is a live server request. ThreadItem history only keeps its outcome.
+        approvalItems = Set(UserDefaults.standard.stringArray(forKey: "commandApprovalItems." + summary.id) ?? [])
+        model = summary.model
+        cliVersion = summary.cliVersion
+        threads.removeAll { $0.id == summary.id }
+        threads.insert(summary, at: 0)
+    }
+
+    func setTranscriptVisible(_ visible: Bool) {
+        guard transcriptVisible != visible else { return }
+        transcriptVisible = visible
+        if followReady {
+            cancelFollowing()
+            if visible { scheduleFollow(after: 0) }
+        }
+    }
+
+    private func cancelFollowing() {
+        followGeneration += 1
+        followTimer?.cancel()
+        followTimer = nil
+    }
+
+    private func scheduleFollow(after delay: Double = 1) {
+        guard transcriptVisible, connected, isReadOnly, phase == .readOnly, let id = threadID else { return }
+        let stamp = followGeneration
+        followTimer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.followGeneration == stamp else { return }
+            self.readTurnChanges(id, revision: self.threadRevision, stamp: stamp)
+        }
+    }
+
+    private func readOccupiedThread(_ id: String, revision: Int) {
+        request("thread/read", ["threadId": id, "includeTurns": false]) { [weak self] result, problem in
+            guard let self, self.threadRevision == revision, self.threadID == id, self.isReadOnly else { return }
+            if let thread = result?["thread"] as? Object, let summary = Self.summary(thread), summary.id == id {
+                self.applySummary(summary)
+                self.effort = thread["reasoningEffort"] as? String
+            } else if let problem {
+                self.errorMessage = "无法读取会话信息：" + problem
+            }
+            self.readTurnChanges(id, revision: revision, stamp: self.followGeneration)
+        }
+    }
+
+    /// Poll only the visible, occupied conversation. Read backwards to our last turn,
+    /// including its current items: the external client may still be updating them.
+    private func readTurnChanges(_ id: String, revision: Int, stamp: Int) {
+        func current() -> Bool {
+            connected && isReadOnly && threadID == id && threadRevision == revision && followGeneration == stamp
+        }
+        func finish(_ problem: String? = nil) {
+            guard current() else { return }
+            if let problem {
+                let message = "无法同步会话记录：" + problem
+                if errorMessage != message { errorMessage = message }
+            } else if errorMessage?.hasPrefix("无法同步会话记录：") == true {
+                errorMessage = nil
+            }
+            followReady = true
+            scheduleFollow(after: problem == nil ? 1 : 3)
+        }
+        func readLegacy() {
+            request("thread/read", ["threadId": id, "includeTurns": true]) { [weak self] result, error in
+                guard let self, current() else { return }
+                if let thread = result?["thread"] as? Object, thread["id"] as? String == id, let turns = thread["turns"] as? [Object] {
+                    self.replaceReadTurns(turns, preservingPrefix: false)
+                }
+                finish(error)
+            }
+        }
+        if legacyHistory { readLegacy(); return }
+        var received: [Object] = []
+        var seen = Set<String>()
+        func page(_ cursor: String?) {
+            var params: Object = ["threadId": id, "itemsView": "full", "sortDirection": "desc", "limit": newestReadTurn == nil ? 20 : 4]
+            if let cursor { params["cursor"] = cursor }
+            request("thread/turns/list", params) { [weak self] result, error in
+                guard let self, current() else { return }
+                guard let turns = result?["data"] as? [Object] else {
+                    if cursor == nil, let error, error.localizedCaseInsensitiveContains("method not found")
+                        || error.localizedCaseInsensitiveContains("unknown method") {
+                        self.legacyHistory = true
+                        readLegacy()
+                    } else { finish(error ?? "Codex 未返回回合列表。") }
+                    return
+                }
+                if let anchor = self.newestReadTurn, let end = turns.firstIndex(where: { $0["id"] as? String == anchor }) {
+                    received.append(contentsOf: turns[...end])
+                    self.replaceReadTurns(received.reversed(), preservingPrefix: true)
+                } else {
+                    received.append(contentsOf: turns)
+                    if let next = result?["nextCursor"] as? String {
+                        guard seen.insert(next).inserted else { finish("Codex 返回了重复的历史游标。"); return }
+                        page(next)
+                        return
+                    }
+                    self.replaceReadTurns(received.reversed(), preservingPrefix: false)
+                }
+                finish()
+            }
+        }
+        page(nil)
+    }
+
+    private func replaceReadTurns(_ turns: [Object], preservingPrefix: Bool) {
+        let start = preservingPrefix ? rowsBeforeNewestTurn : 0
+        var suffix: [SessionMessage] = []
+        var latest: String?
+        var beforeLatest = start
+        for turn in turns {
+            guard let id = turn["id"] as? String else { continue }
+            beforeLatest = start + suffix.count
+            latest = id
+            let items = turn["items"] as? [Object] ?? []
+            var rows = items.compactMap { Self.project($0, turn: id) }
+            for index in rows.indices where approvalItems.contains(rows[index].id) {
+                rows[index].activity?.approvalBoundary = true
+            }
+            // Codex 0.174 reports "interrupted" without completedAt for another client's
+            // currently running turn. Only a recorded completion can confirm an interruption.
+            if turn["status"] as? String == "interrupted", turn["completedAt"] is NSNumber {
+                for index in rows.indices { Self.markInterrupted(&rows[index]) }
+                rows.append(Self.interruption(id))
+            }
+            suffix.append(contentsOf: rows)
+        }
+        newestReadTurn = latest
+        rowsBeforeNewestTurn = beforeLatest
+        guard !messages[start...].elementsEqual(suffix) else { return }
+        for row in messages[start...] { messageIndex.removeValue(forKey: row.id) }
+        messages.replaceSubrange(start..., with: suffix)
+        for index in start..<messages.count { messageIndex[messages[index].id] = index }
+    }
+
+    private func loadEarlierTurns(thread: String, cursor: String?, seen: Set<String>, revision: Int) {
+        var params: Object = ["threadId": thread, "limit": 20, "sortDirection": "desc", "itemsView": "full"]
+        var visited = seen
+        if let cursor {
+            guard visited.insert(cursor).inserted else { return }
+            params["cursor"] = cursor
+        }
+        request("thread/turns/list", params) { [weak self] result, problem in
+            guard let self, self.threadID == thread, self.threadRevision == revision else { return }
+            if let problem {
+                self.errorMessage = "部分历史未加载：" + problem
+                return
+            }
+            let previous = self.messages
+            self.messages = []
+            self.messageIndex = [:]
+            let earlier = Array((result?["data"] as? [Object] ?? []).reversed())
+            self.hydrate(earlier)
+            for message in previous { self.upsert(message) }
+            if let next = result?["nextCursor"] as? String {
+                self.loadEarlierTurns(thread: thread, cursor: next, seen: visited, revision: revision)
+            }
+        }
+    }
+
+    func backToList() {
+        guard canNavigate else { return }
+        leaveThread()
+        if connected { phase = .ready; refreshThreads() }
+    }
+
+    func loadSkills(_ completion: @escaping ([InlineSkill]) -> Void) {
+        guard connected, let cwd = projectURL?.path else { completion([]); return }
+        request("skills/list", ["cwds": [cwd]]) { result, _ in
+            var seen = Set<String>()
+            let groups = result?["data"] as? [Object] ?? []
+            let skills = groups.filter { $0["cwd"] as? String == cwd }.flatMap { $0["skills"] as? [Object] ?? [] }
+            let enabled = skills.compactMap { item -> InlineSkill? in
+                guard item["enabled"] as? Bool == true, let name = item["name"] as? String,
+                      let path = item["path"] as? String, seen.insert(path).inserted else { return nil }
+                let info = item["interface"] as? Object
+                return InlineSkill(name: name, path: path, detail: info?["shortDescription"] as? String
+                    ?? item["shortDescription"] as? String ?? item["description"] as? String ?? "")
+            }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            completion(enabled)
+        }
+    }
+
+    func composerRequest(_ method: String, _ params: [String: Any], completion: @escaping ([String: Any]?, String?) -> Void) {
+        guard connected else { completion(nil, "Codex 未连接"); return }
+        request(method, params, completion: completion)
+    }
+
+    func updateComposerSettings(_ settings: [String: Any], completion: @escaping (String?) -> Void) {
+        guard canSend, let id = threadID else { completion("请等待当前任务结束后再修改会话设置"); return }
+        var params = settings
+        params["threadId"] = id
+        request("thread/settings/update", params) { [weak self] _, problem in
+            if let self, self.threadID == id, problem == nil {
+                if let model = settings["model"] as? String { self.model = model }
+                if let effort = settings["effort"] as? String { self.effort = effort }
+            }
+            completion(problem)
+        }
+    }
+
+    func send(_ text: String, skills: [InlineSkill] = [], mentions: [InlineSkill] = []) {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canSend, let threadID, !prompt.isEmpty else { return }
+        let userID = UUID().uuidString.lowercased()
+        let message = SessionMessage(id: userID, role: "user", text: prompt)
+        outgoingMessage = message
+        upsert(message)
+        var input: [Object] = [["type": "text", "text": prompt, "text_elements": []]]
+        var seen = Set<String>()
+        for skill in skills where seen.insert(skill.path).inserted {
+            input.append(["type": "skill", "name": skill.name, "path": skill.path])
+        }
+        for mention in mentions where seen.insert(mention.path).inserted {
+            input.append(["type": "mention", "name": mention.name, "path": mention.path])
+        }
+        let params: Object = ["threadId": threadID, "clientUserMessageId": userID, "input": input]
+        start("turn/start", params: params, thread: threadID)
+    }
+
+    func startReviewOfWorkingTree() {
+        guard canSend, let threadID else { return }
+        let params: Object = ["threadId": threadID, "target": ["type": "uncommittedChanges"], "delivery": "inline"]
+        start("review/start", params: params, thread: threadID)
+    }
+
+    func renameThread(_ id: String, to name: String, completion: @escaping (String?) -> Void) {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard connected, !title.isEmpty, threads.contains(where: { $0.id == id }) else {
+            completion("会话尚未连接或标题为空。")
+            return
+        }
+        request("thread/name/set", ["threadId": id, "name": title]) { [weak self] _, problem in
+            if problem == nil, let self, let index = self.threads.firstIndex(where: { $0.id == id }) {
+                self.threads[index].title = title
+            }
+            completion(problem)
+        }
+    }
+
+    private func start(_ method: String, params: Object, thread threadID: String) {
+        errorMessage = nil
+        startingTurn = true
+        runningSince = Date()
+        phase = .running
+        request(method, params) { [weak self] result, problem in
+            guard let self, self.threadID == threadID else { return }
+            self.startingTurn = false
+            if let problem {
+                if self.activeTurn == nil { self.fail(problem) } else { self.errorMessage = problem }
+                return
+            }
+            guard let turn = result?["turn"] as? Object, let id = turn["id"] as? String else {
+                self.fail("Codex 未返回本次运行的 ID。")
+                return
+            }
+            if !self.finishedTurns.contains(id) {
+                self.beginTurn(id)
+            }
+        }
+    }
+
+    func stop() {
+        guard phase == .running || phase == .waiting, !stopRequested else { return }
+        flushText()
+        stopRequested = true
+        if let confirmedTurn { interrupt(confirmedTurn) }
+    }
+
+    private func interrupt(_ turn: String) {
+        guard let threadID, !interruptInFlight else { return }
+        interruptInFlight = true
+        request("turn/interrupt", ["threadId": threadID, "turnId": turn]) { [weak self] _, problem in
+            guard let self, self.threadID == threadID, self.activeTurn == turn else { return }
+            if let problem {
+                self.interruptInFlight = false
+                self.stopRequested = false
+                self.errorMessage = problem
+            }
+        }
+    }
+
+    func respondToApproval(allow: Bool) {
+        guard let approval else { return }
+        respondToApproval(allow: allow, for: approval.id)
+    }
+
+    func respondToApproval(allow: Bool, for displayedID: String) {
+        guard let pending = pendingApprovals.first, pending.display.id == displayedID else { return }
+        let result: Object
+        if pending.method == "item/permissions/requestApproval" {
+            let requested = pending.params["permissions"] as? Object ?? [:]
+            result = ["permissions": allow ? requested.filter { !($0.value is NSNull) } : Object(),
+                      "scope": "turn"]
+        } else {
+            result = ["decision": allow ? "accept" : "decline"]
+        }
+        write(["id": pending.rpcID, "result": result])
+        pendingApprovals.removeFirst()
+        showPendingApproval()
+    }
+
+    private static func startTime(_ turn: Object?) -> Date? {
+        (turn?["startedAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+    }
+
+    private func beginTurn(_ id: String) {
+        guard !finishedTurns.contains(id), activeTurn == nil || activeTurn == id else { return }
+        if runningSince == nil { runningSince = Date() }
+        activeTurn = id
+        if approval == nil && phase != .waiting { phase = .running }
+    }
+
+    private func applyStatus(_ status: Object?) {
+        switch status?["type"] as? String {
+        case "active":
+            if runningSince == nil { runningSince = Date() }
+            let flags = status?["activeFlags"] as? [String] ?? []
+            phase = (!pendingApprovals.isEmpty || flags.contains("waitingOnApproval") || flags.contains("waitingOnUserInput"))
+                ? .waiting : .running
+        case "systemError":
+            if activeTurn == nil { fail("Codex 报告会话错误。") }
+        case "idle", "notLoaded":
+            if activeTurn == nil && !startingTurn && phase != .failed { runningSince = nil; phase = .ready }
+        default: break
+        }
+    }
+
+    private func receive(_ packet: Object) {
+        if let method = packet["method"] as? String {
+            let params = packet["params"] as? Object ?? [:]
+            if let id = packet["id"] { serverRequest(id, method, params); return }
+            guard ownsWriter, let thread = params["threadId"] as? String, thread == threadID else { return }
+            notify(method, params)
+        } else if let id = packet["id"] as? Int, let callback = callbacks.removeValue(forKey: id) {
+            let error = packet["error"] as? Object
+            callback(packet["result"] as? Object, error.map { $0["message"] as? String ?? "Codex 请求失败。" })
+        }
+    }
+
+    // Reveal only text already received. The first frame is immediate. Bound the
+    // remaining work to four frames even if the provider delivers a large chunk.
+    private func enqueueText(_ delta: String, key: String) {
+        guard !delta.isEmpty else { return }
+        if pendingText?.id != key { flushText() }
+        if pendingText == nil { pendingText = PendingText(id: key, text: "", perFrame: 12, waiting: 0) }
+        pendingText?.text.append(delta)
+        pendingText?.waiting += delta.count
+        guard let waiting = pendingText?.waiting, let current = pendingText?.perFrame else { return }
+        pendingText?.perFrame = max(current, (waiting + 3) / 4)
+        if textFrame == nil { showTextFrame() }
+    }
+
+    private func showTextFrame() {
+        guard var pending = pendingText else { return }
+        let next = pending.text.index(pending.text.startIndex, offsetBy: pending.perFrame, limitedBy: pending.text.endIndex) ?? pending.text.endIndex
+        let prefix = String(pending.text[..<next])
+        appendText(prefix, key: pending.id)
+        pending.waiting = max(0, pending.waiting - prefix.count)
+        pending.text.removeSubrange(..<next)
+        pendingText = pending
+        textFrame = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 24_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.textFrame = nil
+            if self.pendingText?.text.isEmpty == false { self.showTextFrame() }
+            else { self.pendingText = nil }
+        }
+    }
+
+    private func appendText(_ text: String, key: String) {
+        guard !text.isEmpty else { return }
+        if let i = messageIndex[key] { messages[i].text += text }
+        else { upsert(SessionMessage(id: key, role: "assistant", text: text)) }
+    }
+
+    private func flushText() {
+        textFrame?.cancel()
+        textFrame = nil
+        if let pending = pendingText { appendText(pending.text, key: pending.id) }
+        pendingText = nil
+    }
+
+    private func updateOperation() {
+        let label = activeOperations.last?.label ?? activePlanStep
+        if currentOperation != label { currentOperation = label }
+    }
+
+    private func endOperations() {
+        activeOperations.removeAll()
+        activePlanStep = nil
+        updateOperation()
+    }
+
+    private func trackOperation(_ item: Object, starting: Bool) {
+        guard let id = item["id"] as? String else { return }
+        activeOperations.removeAll { $0.id == id }
+        if starting {
+            let label: String?
+            switch item["type"] as? String {
+            case "agentMessage": label = "Writing response"
+            case "plan": label = "Writing plan"
+            case "webSearch": label = "Searching the web"
+            case "contextCompaction": label = "Compacting context"
+            case "commandExecution", "fileChange", "dynamicToolCall", "mcpToolCall":
+                label = SessionActivity.message(item, key: id)?.text
+            default: label = nil
+            }
+            if let label, !label.isEmpty { activeOperations.append((id, String(label.prefix(160)))) }
+        }
+        updateOperation()
+    }
+
+    private func notify(_ method: String, _ params: Object) {
+        if method == "thread/settings/updated", let settings = params["threadSettings"] as? Object {
+            model = settings["model"] as? String ?? model
+            effort = settings["effort"] as? String
+            return
+        }
+        if method == "thread/status/changed" { applyStatus(params["status"] as? Object); return }
+        if method == "thread/name/updated", let threadID, let name = params["threadName"] as? String,
+           let i = threads.firstIndex(where: { $0.id == threadID }) {
+            var renamed = threads[i]
+            renamed.title = name
+            threads[i] = renamed
+            return
+        }
+        if method == "serverRequest/resolved", let id = params["requestId"] {
+            let key = Self.rpcKey(id)
+            if pendingApprovals.contains(where: { $0.display.id == key }) {
+                pendingApprovals.removeAll { $0.display.id == key }
+                showPendingApproval()
+            }
+            return
+        }
+        let turn = params["turn"] as? Object
+        if method == "thread/tokenUsage/updated" {
+            if let report = params["tokenUsage"] as? Object, let fields = report["total"] as? Object,
+               let snapshot = SessionUsage(fields) {
+                if let last = (report["last"] as? Object).flatMap({ SessionUsage($0) }), last.total > 0,
+                   snapshot.total != usage?.total {
+                    liveUsage.append(LiveUsageSample(date: Date(), model: model ?? "未标记模型",
+                                                     usage: last, cumulativeTotal: snapshot.total))
+                }
+                lastUsage = (report["last"] as? Object).flatMap { SessionUsage($0) }
+                contextWindow = (report["modelContextWindow"] as? Int).flatMap { $0 > 0 ? $0 : nil }
+                usage = snapshot
+                tokens = snapshot.total
+            }
+            return
+        }
+        guard let turnID = (params["turnId"] ?? turn?["id"]) as? String,
+              !finishedTurns.contains(turnID), activeTurn == nil || activeTurn == turnID else { return }
+        switch method {
+        case "turn/started":
+            // The start RPC reserves the turn ID before Codex installs its interrupt handler.
+            // Only the notification confirms that an immediate Stop can be delivered.
+            confirmedTurn = turnID
+            if runningSince == nil { runningSince = Self.startTime(turn) }
+            beginTurn(turnID)
+            if stopRequested { interrupt(turnID) }
+        case "turn/completed":
+            flushText()
+            endOperations()
+            finishedTurns.insert(turnID)
+            runningSince = nil
+            activeTurn = nil
+            startingTurn = false
+            stopRequested = false
+            interruptInFlight = false
+            confirmedTurn = nil
+            fileProposals = [:]
+            pendingApprovals = []
+            approval = nil
+            for item in turn?["items"] as? [Object] ?? [] { render(item, turn: turnID) }
+            if turn?["status"] as? String == "failed" {
+                fail((turn?["error"] as? Object)?["message"] as? String ?? "本次运行失败。")
+            } else {
+                phase = .ready
+                if turn?["status"] as? String == "interrupted" { showInterruption(turnID) }
+            }
+        case "item/agentMessage/delta", "item/plan/delta":
+            guard let id = params["itemId"] as? String, let delta = params["delta"] as? String else { return }
+            let key = turnID + ":" + id
+            enqueueText(delta, key: key)
+        case "turn/plan/updated":
+            let steps = params["plan"] as? [Object] ?? []
+            activePlanStep = steps.first { $0["status"] as? String == "inProgress" }?["step"] as? String
+            updateOperation()
+        case "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress":
+            guard let id = params["itemId"] as? String,
+                  let chunk = (params["delta"] ?? params["message"]) as? String, !chunk.isEmpty else { return }
+            let key = turnID + ":" + id
+            let old = messageIndex[key].map { messages[$0] }
+            let label = method.contains("commandExecution") ? "Running command" : (method.contains("fileChange") ? "File changes" : "Tool")
+            var message = old ?? SessionMessage(id: key, role: "tool", text: label)
+            var activity = message.activity ?? SessionActivity(status: "inProgress")
+            let newline = method.hasSuffix("/progress") && !activity.output.isEmpty ? "\n" : ""
+            activity.output = SessionActivity.tail(activity.output + newline + chunk)
+            message.activity = activity
+            upsert(message)
+        case "item/fileChange/patchUpdated":
+            if let id = params["itemId"] as? String, let changes = params["changes"] as? [Object] {
+                recordProposal(id, changes)
+                render(["id": id, "type": "fileChange", "changes": changes, "status": "inProgress"], turn: turnID)
+            }
+        case "item/started", "item/completed":
+            if let item = params["item"] as? Object {
+                flushText()
+                trackOperation(item, starting: method == "item/started")
+                if method == "item/started", item["type"] as? String == "fileChange",
+                   let id = item["id"] as? String, let changes = item["changes"] as? [Object] {
+                    recordProposal(id, changes)
+                }
+                if method == "item/completed", let id = item["id"] as? String { fileProposals[id] = nil }
+                render(item, turn: turnID)
+            }
+        case "error":
+            if let info = params["error"] as? Object, let message = info["message"] as? String {
+                errorMessage = (params["willRetry"] as? Bool == true ? "正在重试：" : "") + message
+            }
+        default: break
+        }
+    }
+
+    private func serverRequest(_ rpcID: Any, _ method: String, _ params: Object) {
+        guard ownsWriter, let target = params["threadId"] as? String, target == threadID,
+              let turn = params["turnId"] as? String, !finishedTurns.contains(turn),
+              activeTurn == nil || activeTurn == turn else {
+            write(["id": rpcID, "error": ["code": -32601, "message": "Request outside the active session."]])
+            return
+        }
+        let title: String
+        switch method {
+        case "item/commandExecution/requestApproval":
+            title = params["networkApprovalContext"] is Object ? "允许网络访问？" : "允许执行命令？"
+        case "item/fileChange/requestApproval": title = "允许修改文件？"
+        case "item/permissions/requestApproval": title = "授予本轮额外权限？"
+        default:
+            errorMessage = "当前界面无法处理 Codex 请求：" + method
+            write(["id": rpcID, "error": ["code": -32601, "message": "Unsupported client request: " + method]])
+            return
+        }
+        var boundaries = [String]()
+        if let item = params["itemId"] as? String { boundaries.append(turn + ":" + item) }
+        // A standalone permission request can occur between commands without a visible row.
+        if method == "item/permissions/requestApproval", let previous = messages.last,
+           previous.activity?.command?.turn == turn { boundaries.append(previous.id) }
+        for key in boundaries where approvalItems.insert(key).inserted {
+            if let index = messageIndex[key] { messages[index].activity?.approvalBoundary = true }
+        }
+        if !boundaries.isEmpty {
+            UserDefaults.standard.set(Array(approvalItems), forKey: "commandApprovalItems." + target)
+        }
+        var detail: [String] = []
+        let fields = [("command", "命令"), ("cwd", "工作目录"), ("reason", "申请原因"),
+                      ("grantRoot", "申请授权的目录"), ("environmentId", "执行环境")]
+        for (key, label) in fields {
+            if let value = params[key] as? String { detail.append(label + " · " + value) }
+        }
+        if let itemID = params["itemId"] as? String, let change = fileProposals[itemID] {
+            detail.append(change)
+        }
+        for name in ["permissions", "additionalPermissions", "networkApprovalContext"] {
+            if let value = params[name] as? Object, let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) {
+                detail.append(String(decoding: data, as: UTF8.self))
+            }
+        }
+        if let itemID = params["itemId"] as? String, let i = messageIndex[turn + ":" + itemID],
+           method == "item/fileChange/requestApproval" || detail.isEmpty { detail.append(messages[i].text) }
+        let display = SessionApproval(id: Self.rpcKey(rpcID), title: title,
+                                     detail: detail.isEmpty ? method : detail.joined(separator: "\n"))
+        pendingApprovals.removeAll { $0.display.id == display.id }
+        pendingApprovals.append(PendingApproval(display: display, rpcID: rpcID, method: method, params: params))
+        if runningSince == nil { runningSince = Date() }
+        activeTurn = turn
+        confirmedTurn = turn
+        showPendingApproval()
+    }
+
+    private func showPendingApproval() {
+        approval = pendingApprovals.first?.display
+        phase = approval == nil ? (activeTurn == nil ? .ready : .running) : .waiting
+    }
+
+    private func hydrate(_ turns: [Object]) {
+        for turn in turns {
+            guard let id = turn["id"] as? String else { continue }
+            if turn["status"] as? String != "inProgress" { finishedTurns.insert(id) }
+            for item in turn["items"] as? [Object] ?? [] { render(item, turn: id) }
+            if turn["status"] as? String == "interrupted" { showInterruption(id) }
+        }
+    }
+
+    private func recordProposal(_ id: String, _ changes: [Object]) {
+        fileProposals[id] = changes.map { change in
+            let kind = change["kind"] as? Object
+            return [kind?["type"] as? String, change["path"] as? String,
+                    kind?["move_path"] as? String, change["diff"] as? String].compactMap { $0 }.joined(separator: "\n")
+        }.joined(separator: "\n\n")
+    }
+
+    private static func markInterrupted(_ message: inout SessionMessage) {
+        guard message.activity?.status == "inProgress" else { return }
+        message.activity?.status = "interrupted"
+        if message.text.hasPrefix("Running ") {
+            message.text = "Interrupted " + String(message.text.dropFirst("Running ".count))
+        }
+    }
+
+    private static func interruption(_ id: String) -> SessionMessage {
+        SessionMessage(id: id + ":interrupt", role: "interrupted",
+                       text: "Conversation interrupted - use /feedback if something went wrong")
+    }
+
+    private func showInterruption(_ id: String) {
+        for i in messages.indices where messages[i].id.hasPrefix(id + ":") && messages[i].activity?.status == "inProgress" {
+            Self.markInterrupted(&messages[i])
+        }
+        upsert(Self.interruption(id))
+    }
+
+    func isCurrentTurn(messageID: String) -> Bool {
+        activeTurn.map { messageID.hasPrefix($0 + ":") } ?? false
+    }
+
+    func childCommands(for messageID: String, completion: @escaping ([SessionMessage]?) -> Void) {
+        guard connected, let i = messageIndex[messageID], let child = messages[i].activity?.agentID else {
+            completion(nil); return
+        }
+        let revision = threadRevision
+        request("thread/items/list", ["threadId": child, "sortDirection": "desc", "limit": 24]) { [weak self] result, _ in
+            guard self?.threadRevision == revision, let rows = result?["data"] as? [Object] else { completion(nil); return }
+            completion(rows.reversed().compactMap { row in
+                guard let item = row["item"] as? Object, let id = item["id"] as? String,
+                      item["type"] as? String == "commandExecution" else { return nil }
+                let turn = row["turnId"] as? String ?? id
+                return SessionActivity.message(item, key: child + ":" + turn + ":" + id, turn: turn)
+            })
+        }
+    }
+
+    private static func project(_ item: Object, turn: String, previous: SessionActivity? = nil) -> SessionMessage? {
+        guard let id = item["id"] as? String, let type = item["type"] as? String else { return nil }
+        let key = turn + ":" + id
+        if let message = SessionActivity.message(item, key: key, previous: previous, turn: turn) { return message }
+        var role = "tool"
+        var text: String
+        switch type {
+        case "userMessage":
+            role = "user"
+            let content = item["content"] as? [Object] ?? []
+            let body = content.filter { !["skill", "mention"].contains($0["type"] as? String ?? "") }.map { part in
+                (part["text"] as? String) ?? (part["path"] as? String) ?? ("[" + (part["type"] as? String ?? "附件") + "]")
+            }.joined(separator: "\n")
+            if body.isEmpty {
+                text = content.compactMap { part in (part["name"] as? String).map { (part["type"] as? String == "mention" ? "@" : "$") + $0 } }.joined(separator: " ")
+            } else {
+                text = body
+            }
+        case "agentMessage":
+            role = "assistant"
+            text = item["text"] as? String ?? ""
+        case "plan":
+            role = "assistant"
+            text = item["text"] as? String ?? ""
+        case "webSearch": text = "网页搜索 · " + (item["query"] as? String ?? "")
+        case "imageView": text = "查看图片 · " + (item["path"] as? String ?? "")
+        case "enteredReviewMode": text = "进入审查模式 · " + (item["review"] as? String ?? "工作区变更")
+        case "exitedReviewMode":
+            role = "assistant"
+            text = item["review"] as? String ?? "审查已完成。"
+        case "contextCompaction": text = "压缩会话上下文"
+        default: return nil
+        }
+        guard !text.isEmpty else { return nil }
+        if role == "tool", let state = item["status"] as? String { text = "[" + state + "] " + text }
+        return SessionMessage(id: key, role: role, text: text)
+    }
+
+    private func render(_ item: Object, turn: String) {
+        guard let id = item["id"] as? String else { return }
+        let key = turn + ":" + id
+        guard var message = Self.project(item, turn: turn, previous: messageIndex[key].flatMap { messages[$0].activity }) else { return }
+        if approvalItems.contains(key) { message.activity?.approvalBoundary = true }
+        if message.role == "user", let sent = outgoingMessage,
+           (item["clientId"] as? String == sent.id || message.text == sent.text),
+           let i = messageIndex.removeValue(forKey: sent.id) {
+            messages[i] = message
+            messageIndex[key] = i
+            outgoingMessage = nil
+        } else { upsert(message) }
+    }
+
+    private func upsert(_ message: SessionMessage) {
+        if let index = messageIndex[message.id] {
+            if messages[index] != message { messages[index] = message }
+        } else {
+            messageIndex[message.id] = messages.count
+            messages.append(message)
+        }
+    }
+
+    private func request(_ method: String, _ params: Object, completion: @escaping (Object?, String?) -> Void) {
+        let id = nextID
+        nextID += 1
+        callbacks[id] = completion
+        write(["method": method, "id": id, "params": params])
+    }
+
+    private func write(_ packet: Object) {
+        guard let input, var data = try? JSONSerialization.data(withJSONObject: packet) else { return }
+        data.append(10)
+        let bytes = data, connection = generation
+        writer.async { [weak self] in
+            do { try input.write(contentsOf: bytes) }
+            catch {
+                let problem = error.localizedDescription
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == connection else { return }
+                    self.disconnect()
+                    self.fail("无法连接 Codex：" + problem)
+                }
+            }
+        }
+    }
+
+    private func leaveThread() {
+        if let threadID, connected, ownsWriter { request("thread/unsubscribe", ["threadId": threadID]) { _, _ in } }
+        clearThread()
+    }
+
+    private func clearThread() {
+        flushText()
+        endOperations()
+        cancelFollowing()
+        followReady = false
+        newestReadTurn = nil
+        rowsBeforeNewestTurn = 0
+        legacyHistory = false
+        approvalItems.removeAll()
+        ownsWriter = false
+        threadID = nil
+        draftSkillSelections = [:]
+        draftAppSelections = [:]
+        outgoingMessage = nil
+        messages = []
+        messageIndex = [:]
+        tokens = nil
+        usage = nil
+        lastUsage = nil
+        contextWindow = nil
+        runningSince = nil
+        liveUsage = []
+        model = nil
+        effort = nil
+        cliVersion = nil
+        activeTurn = nil
+        finishedTurns = []
+        pendingApprovals = []
+        approval = nil
+        startingTurn = false
+        stopRequested = false
+        interruptInFlight = false
+        confirmedTurn = nil
+        fileProposals = [:]
+    }
+
+    func close() {
+        guard canNavigate else { return }
+        disconnect()
+        clearThread()
+        projectURL = nil
+        threads = []
+        phase = .idle
+        errorMessage = nil
+    }
+
+    private func disconnect() {
+        flushText()
+        endOperations()
+        cancelFollowing()
+        followReady = false
+        generation = UUID()
+        connected = false
+        listRevision += 1
+        callbacks = [:]
+        activeTurn = nil
+        startingTurn = false
+        stopRequested = false
+        interruptInFlight = false
+        confirmedTurn = nil
+        fileProposals = [:]
+        pendingApprovals = []
+        approval = nil
+        let old = input
+        writer.async { try? old?.close() }
+        input = nil
+        if let process, process.isRunning { process.terminate() }
+        process = nil
+    }
+
+    private func fail(_ message: String) {
+        runningSince = nil
+        errorMessage = message
+        phase = .failed
+    }
+
+    private static func summary(_ value: Object) -> SessionThread? {
+        guard let id = value["id"] as? String else { return nil }
+        let title = [value["name"], value["preview"]].compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "新会话"
+        let date = (value["updatedAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+        let created = (value["createdAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+        return SessionThread(id: id, title: String(title.prefix(160)), updatedAt: date, createdAt: created,
+                             rolloutPath: value["path"] as? String, forkedFromID: value["forkedFromId"] as? String,
+                             model: value["model"] as? String,
+                             cliVersion: value["cliVersion"] as? String)
+    }
+
+    private static func rpcKey(_ id: Any) -> String {
+        if let text = id as? String { return "s:" + text }
+        return "n:" + String(describing: id)
+    }
+}
+
+// Only retain a short diagnostic if the subprocess fails to launch or exits.
+private final class DiagnosticTail: @unchecked Sendable {
+    private var tail = Data()
+    private let lock = NSLock()
+
+    func append(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        tail.append(data)
+        if tail.count > 4096 { tail = Data(tail.suffix(4096)) }
+    }
+
+    var lastLine: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(decoding: tail, as: UTF8.self).split(whereSeparator: \.isNewline).last.map { String($0.suffix(600)) }
+    }
+}

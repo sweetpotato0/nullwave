@@ -1,0 +1,128 @@
+import Foundation
+import Combine
+
+struct ChangedFile: Identifiable, Hashable {
+    let nameBytes: Data
+    let status: String
+    var id: String { nameBytes.base64EncodedString() }
+    var path: String { String(decoding: nameBytes, as: UTF8.self) }
+}
+
+struct GitChangeSummary: Equatable {
+    let count: Int
+    let additions: Int
+    let deletions: Int
+    static let empty = Self(count: 0, additions: 0, deletions: 0)
+}
+
+@MainActor
+final class GitChanges: ObservableObject {
+    @Published private(set) var files: [ChangedFile] = []
+    @Published private(set) var selected: ChangedFile?
+    @Published private(set) var diff = ""
+    @Published private(set) var error: String?
+    @Published private(set) var loading = false
+
+    private var currentProject: URL?
+    private var listRevision = 0
+    private var diffRevision = 0
+
+    func refresh(_ project: URL) {
+        if currentProject != project {
+            files = []
+            selected = nil
+            diff = ""
+            currentProject = project
+        }
+        listRevision += 1
+        diffRevision += 1
+        let revision = listRevision
+        loading = true
+        error = nil
+        Task {
+            do {
+                let data = try await Self.invoke("status", project: project)
+                guard revision == listRevision else { return }
+                var updated: [ChangedFile] = []
+                var positions: [Data: Int] = [:]
+                for row in data.split(separator: 0) where row.count > 3 {
+                    let name = Data(row.dropFirst(3))
+                    let state = String(decoding: row.prefix(2), as: UTF8.self)
+                    if let i = positions[name] {
+                        updated[i] = ChangedFile(nameBytes: name, status: updated[i].status + "/" + state)
+                    } else {
+                        positions[name] = updated.count
+                        updated.append(ChangedFile(nameBytes: name, status: state))
+                    }
+                }
+                files = updated
+                if let candidate = updated.first(where: { $0.id == selected?.id }) ?? updated.first {
+                    select(candidate, in: project)
+                } else {
+                    selected = nil
+                    diff = ""
+                }
+            } catch {
+                guard revision == listRevision else { return }
+                self.error = error.localizedDescription
+                files = []
+                selected = nil
+                diff = ""
+            }
+            if revision == listRevision { loading = false }
+        }
+    }
+
+    func select(_ file: ChangedFile, in project: URL) {
+        guard project == currentProject else { return }
+        selected = file
+        diffRevision += 1
+        let revision = diffRevision
+        diff = ""
+        error = nil
+        Task {
+            do {
+                let data = try await Self.invoke("diff", project: project, input: file.nameBytes)
+                guard revision == diffRevision else { return }
+                diff = String(decoding: data, as: UTF8.self)
+            } catch {
+                guard revision == diffRevision else { return }
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    nonisolated static func summary(in project: URL) async throws -> GitChangeSummary {
+        let bytes = try await invoke("git-summary", project: project)
+        let counts = String(decoding: bytes, as: UTF8.self).split(separator: " ").compactMap { Int($0) }
+        guard counts.count == 3 else { throw CocoaError(.fileReadCorruptFile) }
+        return GitChangeSummary(count: counts[0], additions: counts[1], deletions: counts[2])
+    }
+
+    private nonisolated static func invoke(_ command: String, project: URL, input: Data? = nil) async throws -> Data {
+        try await Task.detached(priority: .userInitiated) {
+            guard let binary = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("workbench-core") else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            let process = Process()
+            process.executableURL = binary
+            process.arguments = [command, "--project", project.path]
+            let output = Pipe()
+            let source = Pipe()
+            process.standardOutput = output
+            process.standardError = output
+            process.standardInput = source
+            try process.run()
+            if let input { try source.fileHandleForWriting.write(contentsOf: input) }
+            try source.fileHandleForWriting.close()
+            let result = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                let message = String(decoding: result, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                throw NSError(domain: "Workbench.Git", code: Int(process.terminationStatus),
+                              userInfo: [NSLocalizedDescriptionKey: message.isEmpty ? "Git 进程意外退出。" : message])
+            }
+            return result
+        }.value
+    }
+}

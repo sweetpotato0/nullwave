@@ -1,0 +1,29 @@
+if [[ -n ${WORKBENCH_SHELL_LOGIN-} ]]; then
+  unset WORKBENCH_SHELL_LOGIN
+  [[ ! -r /etc/profile ]] || source /etc/profile
+  for profile in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+    if [[ -r $profile ]]; then source "$profile"; break; fi
+  done
+else
+  [[ ! -r "$HOME/.bashrc" ]] || source "$HOME/.bashrc"
+fi
+_workbench_prompt() {
+  local saved=$? entry prefix number command encoded
+  entry=$(HISTTIMEFORMAT='' builtin history 1)
+  if [[ $entry =~ ^[[:space:]]*([0-9]+)[*[:space:]][[:space:]](.*)$ ]]; then
+    number=${BASH_REMATCH[1]}; command=${BASH_REMATCH[2]}
+    if [[ -n ${_workbench_prev_number-} && $number != "$_workbench_prev_number" && ${#command} -le 8192 ]]; then
+      encoded=$(builtin printf %s "$command" | /usr/bin/base64)
+      builtin printf '%s\n' "${encoded//$'\n'/}" >> "$WORKBENCH_HISTORY_FILE"
+    fi
+    _workbench_prev_number=$number
+  else
+    _workbench_prev_number=0
+  fi
+  return "$saved"
+}
+if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a '* ]]; then
+  PROMPT_COMMAND=(_workbench_prompt "${PROMPT_COMMAND[@]}")
+else
+  PROMPT_COMMAND="_workbench_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+fi
