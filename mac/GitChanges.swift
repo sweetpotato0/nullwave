@@ -15,11 +15,34 @@ struct GitChangeSummary: Equatable {
     static let empty = Self(count: 0, additions: 0, deletions: 0)
 }
 
+struct DiffLineCounts {
+    var added = 0
+    var removed = 0
+    var hunks = 0
+    private var partial = false
+
+    init(_ diff: String = "") {
+        var inHunk = false
+        for line in diff.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.hasPrefix("diff --git ") { inHunk = false }
+            else if line.hasPrefix("@@ ") { inHunk = true; hunks += 1 }
+            else if inHunk && line.hasPrefix("+") { added += 1 }
+            else if inHunk && line.hasPrefix("-") { removed += 1 }
+            else if line == "… 差异较长，此处仅显示前 512 KiB。" { partial = true }
+        }
+    }
+    var label: String {
+        let prefix = partial ? "可见 Diff" : "Diff"
+        return "\(prefix) · +\(added) −\(removed) · \(hunks) hunk" + (hunks == 1 ? "" : "s")
+    }
+}
+
 @MainActor
 final class GitChanges: ObservableObject {
     @Published private(set) var files: [ChangedFile] = []
     @Published private(set) var selected: ChangedFile?
-    @Published private(set) var diff = ""
+    private(set) var diffCounts = DiffLineCounts()
+    @Published private(set) var diff = "" { didSet { diffCounts = DiffLineCounts(diff) } }
     @Published private(set) var error: String?
     @Published private(set) var loading = false
 

@@ -312,8 +312,8 @@ private struct SignalLaunchStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .foregroundStyle(TerminalInk.text)
-            .background(TerminalInk.green.opacity(configuration.isPressed ? 0.12 : 0.025))
-            .overlay(Rectangle().strokeBorder(TerminalInk.line))
+            .background(TerminalInk.green.opacity(configuration.isPressed ? 0.12 : 0.025), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(TerminalInk.line))
             .contentShape(Rectangle())
     }
 }
@@ -402,7 +402,7 @@ private struct LiveTerminal: View {
                         Button("允许本次") { session.respondToApproval(allow: true, for: approval.id) }
                     }
                 }
-                .padding(10).background(TerminalInk.amber.opacity(0.08))
+                .padding(10).background(TerminalInk.amber.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             }
             if session.isReadOnly {
                 VStack(alignment: .leading, spacing: 8) {
@@ -415,7 +415,7 @@ private struct LiveTerminal: View {
                     }.controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                .background(TerminalInk.input)
+                .background(TerminalInk.input, in: RoundedRectangle(cornerRadius: 10))
             } else {
                 if skillCompletion.mention != nil && enabled {
                     TerminalSkillPicker(completion: skillCompletion, pointSize: pointSize) { skill in
@@ -510,9 +510,8 @@ private struct LiveTerminal: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 3)
         .fixedSize(horizontal: false, vertical: true)
-        .background(TerminalInk.input)
-        .overlay(alignment: .top) { Rectangle().fill(TerminalInk.line).frame(height: 1) }
-        .overlay(alignment: .leading) { Rectangle().fill(TerminalInk.green).frame(width: 2) }
+        .background(TerminalInk.input, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(TerminalInk.line))
         .padding(.horizontal, 14)
     }
 
@@ -593,8 +592,8 @@ struct TerminalItem: View {
             }
             .font(typography.font(size: pointSize))
             .padding(.horizontal, 13).padding(.vertical, pointSize * 0.62)
-            .background(TerminalInk.prompt)
-            .overlay(alignment: .leading) { Rectangle().fill(TerminalInk.green.opacity(0.7)).frame(width: 2) }
+            .background(TerminalInk.prompt, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(TerminalInk.green.opacity(0.16)))
         } else if let activity = message.activity, let path = activity.agentPath {
             AgentActivityRow(message: message, path: path, session: session)
                 .padding(.leading, 3)
@@ -1070,7 +1069,7 @@ private struct MatrixChannel: View {
     var body: some View {
         Button(action: open) {
             HStack(spacing: 12) {
-                Rectangle().fill(selected ? TerminalInk.green : .clear).frame(width: 2)
+                Capsule().fill(selected ? TerminalInk.green : .clear).frame(width: 2, height: 32)
                 OneToolGlyph(tool: slot.tool, size: 22)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(slot.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
@@ -1083,7 +1082,7 @@ private struct MatrixChannel: View {
                 Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
             }
             .padding(.trailing, 12).frame(height: 66)
-            .background(TerminalInk.green.opacity(hovered ? 0.07 : selected ? 0.03 : 0))
+            .background(TerminalInk.green.opacity(hovered ? 0.07 : selected ? 0.03 : 0), in: RoundedRectangle(cornerRadius: 9))
             .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hovered = $0 }
     }

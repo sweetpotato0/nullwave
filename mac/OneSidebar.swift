@@ -17,6 +17,7 @@ enum SidebarEntry: Identifiable {
 struct OneSidebar: View {
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var workspace: Workspace
+    let filesOpen: Bool
     let onFiles: () -> Void
     let onOpen: () -> Void
     let onNew: () -> Void
@@ -27,6 +28,8 @@ struct OneSidebar: View {
     var onSessionMenu: (Workspace, SidebarEntry, CGPoint) -> Void
 
     @AppStorage("onePinnedProjects") private var pins = Data()
+    @AppStorage("nullwave.indexZoomPercent") private var zoomPercent = 100
+    private var scale: CGFloat { CGFloat(min(130, max(85, zoomPercent))) / 100 }
     @State private var folded = Set<String>()
     @State private var search = ""
     private var pinned: [String] { (try? JSONDecoder().decode([String].self, from: pins)) ?? [] }
@@ -42,7 +45,20 @@ struct OneSidebar: View {
                     Image(systemName: "square.stack.3d.up").font(.system(size: 14, weight: .semibold)).foregroundStyle(NWInk.green)
                     Text("项目索引").font(.system(size: 16, weight: .bold))
                     Spacer()
-                    Text(String(shelf.projects.count)).font(NWInk.mono(12)).foregroundStyle(NWInk.muted)
+                    Text(String(shelf.projects.count)).font(NWInk.mono(11)).foregroundStyle(NWInk.muted)
+                    Menu {
+                        Picker("列表缩放", selection: $zoomPercent) {
+                            ForEach([85, 100, 115, 130], id: \.self) { value in
+                                Text(verbatim: String(value) + "%").tag(value)
+                            }
+                        }.pickerStyle(.inline)
+                    } label: {
+                        Image(systemName: "textformat.size").font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(NWInk.muted).frame(width: 25, height: 23)
+                            .background(NWInk.raised, in: Capsule())
+                    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .accessibilityLabel("项目与会话列表缩放")
+                        .accessibilityValue(String(zoomPercent) + "%").help("调整项目与会话列表的字号和行高")
                 }
                 HStack(spacing: 5) {
                     projectCommand("打开", action: .open, perform: onOpen)
@@ -55,11 +71,10 @@ struct OneSidebar: View {
                     .font(.system(size: 11)).accessibilityLabel("筛选项目或会话")
                 if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }
             }.foregroundStyle(NWInk.muted).padding(.horizontal, 9).frame(height: 28)
-                .background(NWInk.base).overlay(Rectangle().strokeBorder(NWInk.edge))
+                .background(NWInk.base, in: Capsule()).overlay(Capsule().strokeBorder(NWInk.edge))
                 .padding(.horizontal, 14).padding(.bottom, 14)
-            NWInk.edge.frame(height: 1)
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 6) {
                     if shelf.projects.isEmpty {
                         Text("尚未打开项目").foregroundStyle(NWInk.muted)
                             .font(.system(size: 12)).padding(16)
@@ -72,7 +87,7 @@ struct OneSidebar: View {
                             if match || !filtered.isEmpty { project(url, owner, filtered) }
                         }
                     }
-                }
+                }.padding(.horizontal, 6).padding(.vertical, 3)
             }
             if !workspace.slots.isEmpty {
                 NWInk.edge.frame(height: 1)
@@ -84,7 +99,6 @@ struct OneSidebar: View {
                     .disabled(workspace.slots.count < 2).opacity(workspace.slots.count < 2 ? 0.56 : 1)
             }
         }.foregroundStyle(NWInk.text).background(NWInk.panel)
-            .overlay(alignment: .trailing) { NWInk.edge.frame(width: 1) }
     }
 
     private func projectCommand(_ title: String, action: Action, perform: @escaping () -> Void) -> some View {
@@ -94,7 +108,7 @@ struct OneSidebar: View {
                 Spacer(minLength: 0)
                 StationKeycap(text: action.shortcut)
             }.padding(.horizontal, 5).frame(maxWidth: .infinity).frame(height: 26)
-                .background(NWInk.raised, in: RoundedRectangle(cornerRadius: 4)).contentShape(Rectangle())
+                .background(NWInk.raised, in: RoundedRectangle(cornerRadius: 7)).contentShape(Rectangle())
         }.buttonStyle(StationInteraction(tint: NWInk.cyan)).help(action.title + "  " + action.shortcut)
     }
 
@@ -122,7 +136,7 @@ struct OneSidebar: View {
     private func project(_ url: URL, _ owner: Workspace, _ rows: [SidebarEntry]) -> some View {
         let current = shelf.current === owner
         let open = !folded.contains(url.path) || !search.isEmpty
-        return VStack(alignment: .leading, spacing: 0) {
+        return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 Button {
                     if !current { shelf.activate(owner); folded.remove(url.path) }
@@ -130,7 +144,7 @@ struct OneSidebar: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: open ? "chevron.down" : "chevron.right").font(NWInk.mono(9))
-                        Text(verbatim: url.lastPathComponent).font(NWInk.mono(13,.semibold)).lineLimit(1)
+                        Text(verbatim: url.lastPathComponent).font(NWInk.mono(13 * scale,.semibold)).lineLimit(1)
                         if pinned.contains(url.path) { Image(systemName: "pin.fill").font(.system(size: 9)) }
                         Spacer(minLength: 0)
                     }.contentShape(Rectangle()).foregroundStyle(current ? NWInk.green : NWInk.text)
@@ -141,8 +155,8 @@ struct OneSidebar: View {
                         onWheel(owner, .init(x: rect.midX, y: rect.midY))
                     }
                 }.frame(width: 29,height: 28)
-            }.padding(.leading, 14).padding(.trailing, 7).frame(height: 40)
-                .background(current ? NWInk.raised : NWInk.panel)
+            }.padding(.leading, 9).padding(.trailing, 4).frame(height: 34 * scale)
+                .background(current ? NWInk.raised : NWInk.panel, in: RoundedRectangle(cornerRadius: 8))
                 .contextMenu {
                     Button(pinned.contains(url.path) ? "取消固定" : "固定项目") {
                         var paths = pinned
@@ -155,20 +169,22 @@ struct OneSidebar: View {
                         .disabled(!owner.canOpenThread)
                 }
             if open {
-                SidebarFilesRow(branch: shelf.branch(for: owner)) {
+                SidebarFilesRow(branch: shelf.branch(for: owner), scale: scale, selected: current && filesOpen) {
                     shelf.activate(owner); onFiles()
                 }
                 ForEach(rows) { entry in session(entry, owner) }
             }
-            NWInk.edge.frame(height: 1)
         }
+        .padding(3)
+        .background(NWInk.base.opacity(0.42), in: RoundedRectangle(cornerRadius: 11))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(NWInk.edge.opacity(0.75)).allowsHitTesting(false))
     }
 
     private func session(_ entry: SidebarEntry, _ owner: Workspace) -> some View {
         let selected: Bool, selectedTool: WorkbenchTool, state: String, statusColor: Color
         switch entry {
         case .live(let slot):
-            selected = owner === shelf.current && slot.id == owner.selectedID
+            selected = owner === shelf.current && slot.id == owner.selectedID && !filesOpen
             selectedTool = slot.tool
             if let term = slot.terminal { state = term.statusText; statusColor = term.isRunning ? NWInk.green : NWInk.muted }
             else {
@@ -190,36 +206,44 @@ struct OneSidebar: View {
             switch entry { case .live(let slot): onSelect(slot.id); case .saved(let row): onResume(row.id) }
         } label: {
             HStack(spacing: 9) {
-                OneToolGlyph(tool: selectedTool, size: 15).frame(width: 19)
+                OneToolGlyph(tool: selectedTool, size: 15 * scale).frame(width: 18 * scale)
                 VStack(alignment: .leading,spacing: 4) {
-                    Text(verbatim: title(entry,owner)).font(.system(size: 12, weight: selected ? .semibold : .regular)).lineLimit(1)
+                    Text(verbatim: title(entry,owner)).font(.system(size: 12 * scale, weight: selected ? .semibold : .regular)).lineLimit(1)
                     HStack(spacing: 5) {
-                        Rectangle().fill(statusColor).frame(width: 4,height: 4)
+                        Circle().fill(statusColor).frame(width: 4,height: 4)
                         Text(verbatim: selectedTool.title + " / " + state).lineLimit(1)
-                    }.font(NWInk.mono(9)).foregroundStyle(NWInk.muted)
+                    }.font(NWInk.mono(9 * scale)).foregroundStyle(NWInk.muted)
                 }
                 Spacer(minLength: 2)
                 if selected { Image(systemName: "chevron.right").font(NWInk.mono(10)).foregroundStyle(NWInk.green) }
-            }.padding(.horizontal, 15).frame(height: 45)
-                .background(selected ? NWInk.green.opacity(0.075) : .clear)
-                .overlay(alignment: .leading) { if selected { NWInk.green.frame(width: 2) } }.contentShape(Rectangle())
-        }.buttonStyle(StationInteraction(tint: NWInk.green, radius: 0)).help(title(entry,owner))
+            }.padding(.horizontal, 8).frame(height: 43 * scale)
+                .background(selected ? NWInk.green.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(alignment: .leading) { if selected { Capsule().fill(NWInk.green).frame(width: 2, height: 21 * scale) } }
+                .contentShape(RoundedRectangle(cornerRadius: 7))
+        }.buttonStyle(StationInteraction(tint: NWInk.green, radius: 7)).help(title(entry,owner))
             .oneSecondaryAction("会话操作", in:"oneDesktop") { point in onSessionMenu(owner,entry,point) }
     }
 }
 
 private struct SidebarFilesRow: View {
     let branch: String?
+    let scale: CGFloat
+    let selected: Bool
     let open: () -> Void
     var body: some View {
         Button(action: open) {
             HStack(spacing: 6) {
-                Image(systemName: branch == nil ? "folder" : "arrow.triangle.branch")
-                Text(verbatim: branch ?? "项目文件").lineLimit(1)
+                Image(systemName: "folder")
+                Text("文件").fixedSize()
+                if let branch {
+                    Text(verbatim: branch).lineLimit(1).truncationMode(.middle).foregroundStyle(NWInk.muted)
+                }
                 Spacer(minLength: 0)
                 Text(verbatim: Action.files.shortcut)
-            }.font(NWInk.mono(10)).foregroundStyle(NWInk.muted)
-                .padding(.horizontal, 14).frame(height: 27).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("项目文件与改动").help("展开文件栏  " + Action.files.shortcut)
+            }.font(NWInk.mono(10 * scale)).foregroundStyle(selected ? NWInk.green : NWInk.text)
+                .padding(.horizontal, 9).frame(height: 27 * scale)
+                .background(selected ? NWInk.green.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }.buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 7)).accessibilityLabel("项目文件与改动").help("打开文件窗口  " + Action.files.shortcut)
     }
 }

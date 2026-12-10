@@ -1,74 +1,124 @@
 import SwiftUI
 
 struct OneTopBar: View {
+    @ObservedObject var shelf: ProjectShelf
+    @ObservedObject var workspace: Workspace
+    @ObservedObject var telemetry: OneTelemetry
     let sidebar: Bool
+    let overviewOpen: Bool
+    let usageOpen: Bool
+    let onPrompts: () -> Void
+    let onHandoff: () -> Void
+    let onDashboard: () -> Void
     let run: (Action) -> Void
 
     var body: some View {
         GeometryReader { proxy in
-            let compact = proxy.size.width < 1140
-            let narrow = proxy.size.width < 910
-            HStack(spacing: narrow ? 5 : compact ? 10 : 18) {
-                HStack(spacing: 6) {
-                    NullwaveMark().frame(width: 30, height: 30)
-                    if !compact {
-                        Text("NULLWAVE").font(.system(size: 17, weight: .heavy)).italic()
-                            .tracking(1.05).foregroundStyle(NWInk.text)
-                    }
-                }.fixedSize().accessibilityElement(children: .ignore).accessibilityLabel("Nullwave")
-
-                HStack(spacing: compact ? 3 : 6) {
-                    launch(.launcher, title: "新会话", symbol: "plus.circle.fill", tint: NWInk.green, primary: true, dense: narrow)
-                    launch(.new, title: "Codex", symbol: "command", tint: NWInk.green, dense: narrow)
-                    launch(.newClaude, title: compact ? "Claude" : "Claude Code", symbol: "sun.max.fill", tint: NWInk.amber, dense: narrow)
-                    launch(.newShell, title: "Shell", symbol: "terminal", tint: OneStyle.ink(0x8de8d5), dense: narrow)
-                    launch(.codexCLI, title: "Codex CLI", symbol: "chevron.left.forwardslash.chevron.right", tint: OneStyle.ink(0xb9b7ff), dense: narrow)
-                }.fixedSize(horizontal: true, vertical: false)
-
-                Spacer(minLength: 0)
-
-                HStack(spacing: compact ? 2 : 6) {
-                    utility(.palette, symbol: "command", text: compact ? nil : "命令")
-                    utility(.sidebar, symbol: "sidebar.left", active: sidebar)
-                    utility(.settings, symbol: "slider.horizontal.3")
-                }.fixedSize(horizontal: true, vertical: false)
+            let width = proxy.size.width
+            let center = min(350, width * 0.31)
+            let side = (width - center) / 2
+            HStack(spacing: 0) {
+                leading(width: width)
+                    .padding(.leading, 76).padding(.trailing, 8)
+                    .frame(width: side, alignment: .leading)
+                session
+                    .frame(maxWidth: center)
+                    .frame(width: center)
+                trailing(width: width)
+                    .padding(.leading, 8).padding(.trailing, 12)
+                    .frame(width: side, alignment: .trailing)
             }
-            .padding(.leading, 77).padding(.trailing, compact ? 8 : 15)
-            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .leading)
+            .frame(maxHeight: .infinity)
         }
         .frame(height: 49)
-        .background(LinearGradient(colors: [NWInk.raised, NWInk.panel, NWInk.base], startPoint: .topLeading, endPoint: .bottomTrailing))
-        .overlay(alignment: .bottom) { NWInk.edge.frame(height: 1) }
+        .foregroundStyle(NWInk.text)
+        .background(LinearGradient(colors: [NWInk.panel, NWInk.raised.opacity(0.65), NWInk.panel],
+                                   startPoint: .leading, endPoint: .trailing))
     }
 
-    private func launch(_ action: Action, title: String, symbol: String, tint: Color, primary: Bool = false, dense: Bool = false) -> some View {
-        Button { run(action) } label: {
-            HStack(spacing: dense ? 4 : 6) {
-                if primary || !dense {
-                    Image(systemName: symbol).font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(primary ? NWInk.base : tint)
-                }
-                Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                StationKeycap(text: action.shortcut, onAccent: primary)
+    private func leading(width: CGFloat) -> some View {
+        HStack(spacing: width < 1000 ? 4 : 8) {
+            if width >= 1020 {
+                NullwaveMark().frame(width: 24, height: 24)
+                    .accessibilityHidden(true)
             }
-            .padding(.horizontal, dense ? 5 : 8).frame(height: 30).contentShape(Rectangle())
-        }
-        .buttonStyle(TopControlStyle(tint: tint, primary: primary))
-        .accessibilityLabel(action.title).accessibilityHint(action.shortcut)
-        .help(action.title + "  " + action.shortcut)
+            actionButton(.sidebar, active: sidebar)
+            HStack(spacing: 2) {
+                actionButton(.matrix, title: "会话总览", active: overviewOpen, keycap: true)
+                actionButton(.dashboard, title: "用量", active: usageOpen, keycap: true)
+            }
+            .padding(2).background(NWInk.base.opacity(0.85), in: Capsule())
+            .overlay(Capsule().strokeBorder(NWInk.edge, lineWidth: 0.8))
+        }.fixedSize()
     }
 
-    private func utility(_ action: Action, symbol: String, text: String? = nil, active: Bool = false) -> some View {
+    @ViewBuilder private var session: some View {
+        if let slot = workspace.selectedSlot {
+            if slot.isNativeCodex {
+                OneUsageBadge(session: slot.session, onDashboard: onDashboard,
+                              onPrompts: onPrompts, onHandoff: onHandoff).id(slot.id)
+            } else {
+                HStack(spacing: 7) {
+                    OneToolGlyph(tool: slot.tool, size: 15)
+                    Text(verbatim: slot.claude?.model ?? slot.tool.title)
+                        .font(NWInk.mono(12, .semibold)).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: slot.terminal?.statusText ?? slot.claude?.statusText ?? "")
+                        .font(NWInk.mono(10)).foregroundStyle(NWInk.cyan)
+                }
+                .padding(.horizontal, 12).frame(height: 28)
+                .background(NWInk.cyan.opacity(0.055), in: Capsule())
+                .overlay(Capsule().strokeBorder(NWInk.cyan.opacity(0.3)))
+            }
+        } else {
+            HStack(spacing: 5) {
+                NullwaveMark().frame(width: 22, height: 22)
+                Text("NULLWAVE").font(.system(size: 13, weight: .heavy)).italic().tracking(0.9)
+            }.accessibilityElement(children: .ignore).accessibilityLabel("Nullwave")
+        }
+    }
+
+    private func trailing(width: CGFloat) -> some View {
+        HStack(spacing: width >= 1100 ? 7 : 3) {
+            StationStatus(shelf: shelf, telemetry: telemetry, showsChart: width >= 1030)
+            actionButton(.palette, keycap: width >= 1280)
+            if width >= 1100 {
+                actionButton(.settings)
+            }
+            if workspace.selectedID != nil || width < 1100 {
+                Menu {
+                    if workspace.selectedID != nil {
+                        Button("提示词足迹  " + Action.prompts.shortcut, action: onPrompts)
+                        Button("交接会话", action: onHandoff)
+                    }
+                    if width < 1100 {
+                        Button("设置…  " + Action.settings.shortcut) { run(.settings) }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle").font(.system(size: 14, weight: .medium))
+                        .frame(width: 24, height: 27).contentShape(Capsule())
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("更多操作").help("更多操作")
+            }
+        }.fixedSize()
+    }
+
+    private func actionButton(_ action: Action, title: String? = nil, active: Bool = false, keycap: Bool = false) -> some View {
         Button { run(action) } label: {
             HStack(spacing: 5) {
-                Image(systemName: symbol).font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(active ? NWInk.green : NWInk.text)
-                if let text { Text(text).font(.system(size: 11, weight: .medium)) }
-                StationKeycap(text: action.shortcut)
-            }.padding(.horizontal, 4).frame(height: 30).contentShape(Rectangle())
+                Image(systemName: action.symbol).font(.system(size: 12, weight: .semibold))
+                if let title { Text(title).font(.system(size: 12, weight: .semibold)) }
+                if keycap { StationKeycap(text: action.shortcut) }
+            }
+            .lineLimit(1).fixedSize()
+            .foregroundStyle(active ? NWInk.green : NWInk.text)
+            .padding(.horizontal, title == nil ? 5 : 8).frame(minWidth: 24, minHeight: 27)
+            .background(active ? NWInk.green.opacity(0.1) : Color.clear, in: Capsule())
+            .contentShape(Capsule())
         }
-        .buttonStyle(TopControlStyle(tint: NWInk.green, utility: true))
+        .buttonStyle(StationInteraction(radius: 15))
         .accessibilityLabel(action.title).accessibilityHint(action.shortcut)
+        .accessibilityAddTraits(active ? .isSelected : [])
         .help(action.title + "  " + action.shortcut)
     }
 }
@@ -83,50 +133,7 @@ struct StationKeycap: View {
             .font(NWInk.mono(10, .semibold)).lineLimit(1).fixedSize().foregroundStyle(ink)
             .padding(.horizontal, 4).frame(height: 17)
             .background(onAccent ? NWInk.base.opacity(0.08) : NWInk.text.opacity(0.035),
-                        in: RoundedRectangle(cornerRadius: 3))
-            .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(ink.opacity(0.28)))
-    }
-}
-
-private struct TopControlStyle: ButtonStyle {
-    var tint: Color
-    var primary = false
-    var utility = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        Surface(label: configuration.label, tint: tint, primary: primary, utility: utility, pressed: configuration.isPressed)
-    }
-
-    private struct Surface: View {
-        let label: ButtonStyleConfiguration.Label
-        let tint: Color
-        let primary: Bool
-        let utility: Bool
-        let pressed: Bool
-        @State private var hover = false
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        @AppStorage("oneStill") private var still = false
-
-        var body: some View {
-            let background: Color = primary ? tint : tint.opacity(pressed ? 0.21 : hover ? 0.13 : utility ? 0 : 0.045)
-            label
-                .foregroundStyle(primary ? NWInk.base : NWInk.text)
-                .background(background, in: RoundedRectangle(cornerRadius: 5))
-                .overlay(RoundedRectangle(cornerRadius: 5)
-                    .strokeBorder(tint.opacity(hover || pressed ? 0.65 : primary || utility ? 0 : 0.21)))
-                .overlay(alignment: .bottom) {
-                    if hover || pressed {
-                        Capsule().fill(LinearGradient(colors: [.clear, primary ? NWInk.base : tint, .clear],
-                                                      startPoint: .leading, endPoint: .trailing))
-                            .frame(height: 2).padding(.horizontal, 5).allowsHitTesting(false)
-                    }
-                }
-                .shadow(color: tint.opacity(hover && !utility ? 0.29 : 0), radius: 5)
-                .brightness(pressed ? -0.11 : 0)
-                .scaleEffect(pressed && !reduceMotion && !still ? 0.96 : 1)
-                .animation(reduceMotion || still ? nil : .easeOut(duration: 0.14), value: hover)
-                .animation(reduceMotion || still ? nil : .easeOut(duration: 0.09), value: pressed)
-                .onHover { hover = $0 }
-        }
+                        in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(ink.opacity(0.28)))
     }
 }

@@ -78,49 +78,30 @@ struct StationResizeHandle: View {
 
 struct StationStatus: View {
     @ObservedObject var shelf: ProjectShelf
-    @ObservedObject var workspace: Workspace
     @ObservedObject var telemetry: OneTelemetry
-    let onPrompts: () -> Void
-    let onHandoff: () -> Void
-    let onDashboard: () -> Void
+    let showsChart: Bool
 
     var body: some View {
-        HStack(spacing: 9) {
-            Label("当前会话", systemImage: "dot.radiowaves.left.and.right")
-                .font(.system(size: 11, weight: .medium)).foregroundStyle(NWInk.muted)
-            if let slot = workspace.selectedSlot {
-                if slot.isNativeCodex {
-                    OneUsageBadge(session: slot.session, onDashboard: onDashboard, onPrompts: onPrompts, onHandoff: onHandoff)
-                        .id(slot.id)
-                } else {
-                    OneToolGlyph(tool: slot.tool, size: 15)
-                    Text(verbatim: slot.claude?.model ?? slot.tool.title).font(NWInk.mono(12, .semibold))
-                    Text(verbatim: slot.terminal?.statusText ?? slot.claude?.statusText ?? "")
-                        .font(NWInk.mono(10)).foregroundStyle(NWInk.cyan)
-                }
-                ChromeButton(symbol: "clock.arrow.circlepath", label: "提示词足迹  " + Action.prompts.shortcut, action: onPrompts)
-                ChromeButton(symbol: "arrow.triangle.branch", label: "交接会话", action: onHandoff)
-            } else {
-                Text("尚未选择").font(NWInk.mono(11)).foregroundStyle(NWInk.muted)
-            }
-            Spacer(minLength: 4)
+        HStack(spacing: showsChart ? 7 : 5) {
             Text(verbatim: "\(shelf.projects.reduce(0) { $0 + $1.slots.count }) 会话")
-            NWInk.edge.frame(width: 1, height: 13)
+            Capsule().fill(NWInk.edge).frame(width: 1, height: 10)
             Text(verbatim: "CPU " + (telemetry.cpu.map { "\($0)%" } ?? "—"))
-            Canvas { context, size in
-                for (index, sample) in telemetry.samples.suffix(25).enumerated() {
-                    let height = max(2, sample * size.height)
-                    let rect = CGRect(x: CGFloat(index) * 2.2, y: size.height - height, width: 1.4, height: height)
-                    context.fill(Path(rect), with: .color(NWInk.green.opacity(0.9)))
-                }
-            }.frame(width: 55, height: 14).accessibilityHidden(true)
-            NWInk.edge.frame(width: 1, height: 13)
+            if showsChart {
+                Canvas { context, size in
+                    for (index, sample) in telemetry.samples.suffix(19).enumerated() {
+                        let height = max(2, sample * size.height)
+                        let rect = CGRect(x: CGFloat(index) * 2, y: size.height - height, width: 1.2, height: height)
+                        context.fill(Path(roundedRect: rect, cornerRadius: 0.6), with: .color(NWInk.green))
+                    }
+                }.frame(width: 38, height: 13).accessibilityHidden(true)
+            }
+            Capsule().fill(NWInk.edge).frame(width: 1, height: 10)
             Text(verbatim: "MEM " + (telemetry.memoryGiB.map { String(format: "%.1fG", $0) } ?? "—"))
-        }.lineLimit(1).font(NWInk.mono(11)).foregroundStyle(NWInk.text)
-            .padding(.horizontal, 15).frame(height: 36)
-            .background(LinearGradient(colors: [NWInk.raised.opacity(0.88), NWInk.panel, NWInk.base],
-                                       startPoint: .leading, endPoint: .trailing))
-            .overlay(alignment: .bottom) { NWInk.edge.frame(height: 1) }
+        }
+        .font(NWInk.mono(showsChart ? 11 : 10)).foregroundStyle(NWInk.muted)
+        .padding(.horizontal, showsChart ? 9 : 6).frame(height: 26)
+        .background(NWInk.base.opacity(0.56), in: Capsule())
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -156,15 +137,11 @@ struct StationInteraction: ButtonStyle {
 struct StationToolStrip: View {
     @ObservedObject var shelf: ProjectShelf
     let splitOpen: Bool
-    let overviewOpen: Bool
-    let usageOpen: Bool
     let run: (Action) -> Void
 
     var body: some View {
         HStack(spacing: 10) {
             command("分屏终端", action: .splitTerminal, selected: splitOpen)
-            command("会话总览", action: .matrix, selected: overviewOpen)
-            command("用量", action: .dashboard, selected: usageOpen)
             NWInk.edge.frame(width: 1, height: 15)
             ViewThatFits(in: .horizontal) {
                 if let path = shelf.current.projectURL?.path {
@@ -191,9 +168,9 @@ struct StationToolStrip: View {
                 StationKeycap(text: action.shortcut)
             }.foregroundStyle(selected ? NWInk.green : NWInk.text)
                 .padding(.horizontal, 5).frame(height: 25)
-                .background(selected ? NWInk.raised : Color.clear, in: RoundedRectangle(cornerRadius: 3))
+                .background(selected ? NWInk.raised : Color.clear, in: Capsule())
                 .contentShape(Rectangle())
-        }.fixedSize().buttonStyle(StationInteraction()).help(action.title + "  " + action.shortcut)
+        }.fixedSize().buttonStyle(StationInteraction(radius: 12)).help(action.title + "  " + action.shortcut)
     }
 }
 

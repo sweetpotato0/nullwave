@@ -25,7 +25,7 @@ enum Action: String, CaseIterable {
         case .newClaude: return "打开 Claude Code"
         case .newShell: return "打开 Shell"
         case .codexCLI: return "打开 Codex CLI"
-        case .files: return "展开或收起文件栏"
+        case .files: return "打开或关闭文件窗口"
         case .matrix: return "打开会话总览"
         case .dashboard: return "打开用量面板"
         case .terminal: return "聚焦当前会话"
@@ -48,7 +48,7 @@ enum Action: String, CaseIterable {
         case .newClaude: return "sparkle"
         case .newShell: return "terminal"
         case .codexCLI: return "chevron.left.forwardslash.chevron.right"
-        case .files: return "sidebar.right"
+        case .files: return "sidebar.left"
         case .matrix: return "square.3.layers.3d"
         case .dashboard: return "square.grid.2x2"
         case .terminal: return "scope"
@@ -237,10 +237,10 @@ private struct Desktop: View {
     @AppStorage("oneBackdrop") private var backdrop = "纯净深色"
     @AppStorage("oneStill") private var still = false
     @State private var detail: StationDestination?
-    @State private var inspectorExpanded = false
+    @State private var filesOpen = false
+    @AppStorage("nullwave.projectIndexWidth") private var projectIndexWidth = 244.0
     @State private var splitProjects = Set<URL>()
     @State private var splitFraction: CGFloat = 0.33
-    @State private var detailFraction: CGFloat = 0.42
     @StateObject private var inspectorState = StationInspectorState()
     @State private var layer: Layer?
     @State private var sidebar = true
@@ -264,20 +264,19 @@ private struct Desktop: View {
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
-            let sideWidth = min(246, max(176, width * 0.183))
-            let available = width - (sidebar ? sideWidth : 0)
-            let fileWidth = inspectorExpanded
-                ? min(available * 0.52, max(248, available - 370))
-                : min(330, max(202, width * 0.218))
+            let limits: ClosedRange<CGFloat> = 176...max(176, min(540, width - 540))
+            let sideWidth = min(limits.upperBound, max(limits.lowerBound, projectIndexWidth))
             ZStack {
                 OneStyle.background(theme)
                 VStack(spacing: 0) {
-                    OneTopBar(sidebar: sidebar, run: run).background(TitleDrag())
-                    StationStatus(shelf: shelf, workspace: workspace, telemetry: telemetry,
-                                  onPrompts: { show(.prompts) }, onHandoff: openHandoff, onDashboard: { navigate(.dashboard) })
+                    OneTopBar(shelf: shelf, workspace: workspace, telemetry: telemetry, sidebar: sidebar,
+                              overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
+                              onPrompts: { show(.prompts) }, onHandoff: openHandoff,
+                              onDashboard: { navigate(.dashboard) }, run: run)
+                        .background(TitleDrag())
                     HStack(spacing: 0) {
                         if sidebar {
-                            OneSidebar(shelf: shelf, workspace: workspace,
+                            OneSidebar(shelf: shelf, workspace: workspace, filesOpen: filesOpen,
                                        onFiles: { navigate(.files) }, onOpen: chooseProject, onNew: { show(.newProject) },
                                        onSelect: select, onResume: resumeThread, onStep: stepSession,
                                        onWheel: { owner, point in wheelProject = owner; wheelCenter = point; layer = .wheel },
@@ -286,28 +285,25 @@ private struct Desktop: View {
                                            layer = .sessionMenu
                                        })
                                 .frame(width: sideWidth)
+                                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(NWInk.edge))
+                            StationColumnDivider(width: $projectIndexWidth, visibleWidth: sideWidth,
+                                                 limits: limits, defaultWidth: 244, label: "调整项目与会话列表宽度")
                         }
                         GeometryReader { space in
                             VStack(spacing: 0) {
-                                HStack(spacing: 0) {
-                                    consoleColumn
-                                    StationInspector(workspace: workspace, changes: changes, state: inspectorState,
-                                                     expanded: inspectorExpanded, onExpand: { inspectorExpanded.toggle() },
-                                                     onReference: reference)
-                                        .frame(width: fileWidth)
-                                }
-                                if let detail {
-                                    StationResizeHandle(fraction: $detailFraction, available: space.size.height, limits: 0.3...0.58)
-                                    detailPanel(detail)
-                                        .frame(height: max(138, space.size.height * detailFraction))
-                                }
+                                workspaceColumn
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                             }
                         }
                     }
-                    StationToolStrip(shelf: shelf, splitOpen: splitVisible,
-                                  overviewOpen: detail == .matrix, usageOpen: detail == .dashboard, run: run)
+                    .padding(.horizontal, 6).padding(.vertical, 5)
+                    StationToolStrip(shelf: shelf, splitOpen: splitVisible, run: run)
                 }.disabled(layer != nil)
                 OneBackdrop(scene: backdrop, still: still).allowsHitTesting(false).accessibilityHidden(true)
+                if let detail {
+                    detailOverlay(detail, in: geometry.size)
+                }
                 if let layer {
                     popup(layer, in: geometry.size)
                 }
@@ -340,7 +336,7 @@ private struct Desktop: View {
         .onExitCommand {
             if layer != nil { layer = nil }
             else if detail != nil { detail = nil }
-            else if inspectorExpanded { inspectorExpanded = false }
+            else if filesOpen { navigate(.terminal) }
         }
     }
 
@@ -349,40 +345,78 @@ private struct Desktop: View {
         return splitProjects.contains(project) && workspace.splitTerminal != nil && workspace.splitTerminalID != workspace.selectedID
     }
 
-    private var consoleColumn: some View {
+    private var workspaceColumn: some View {
         GeometryReader { space in
             VStack(spacing: 0) {
-                OneTerminal(workspace: workspace, draft: draft, onNew: startThread, onOpen: chooseProject,
-                            onLaunchTool: launchTool, onStartPrompt: { prompt in
-                                workspace.newCodexSession { $0.send(prompt) }
-                            }, onOpenRecent: { url in openProject(url) }, onStartDraft: { text in
-                                projectStarts.start(in: workspace) { drafts[$0] = text }
-                            })
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if filesOpen {
+                    StationInspector(workspace: workspace, changes: changes, state: inspectorState,
+                                     onClose: { navigate(.terminal) }, onReference: reference)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    OneTerminal(workspace: workspace, draft: draft, onNew: startThread, onOpen: chooseProject,
+                                onLaunchTool: launchTool, onStartPrompt: { prompt in
+                                    workspace.newCodexSession { $0.send(prompt) }
+                                }, onOpenRecent: { url in openProject(url) }, onStartDraft: { text in
+                                    projectStarts.start(in: workspace) { drafts[$0] = text }
+                                })
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(NWInk.edge).allowsHitTesting(false))
+                }
                 if splitVisible, let shell = workspace.splitTerminal {
                     StationResizeHandle(fraction: $splitFraction, available: space.size.height, limits: 0.22...0.59)
                     ToolTerminalView(terminal: shell, isPrimary: false)
                         .id(shell.id)
                         .frame(height: max(82, space.size.height * splitFraction))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(NWInk.edge).allowsHitTesting(false))
                 }
             }
         }
     }
 
-    @ViewBuilder private func detailPanel(_ destination: StationDestination) -> some View {
-        ZStack(alignment: .topTrailing) {
-            if destination == .matrix {
-                OneMatrix(shelf: shelf, workspace: workspace, onSelect: select, onNew: startThread,
-                          onReturn: { detail = nil })
-            } else {
-                OneDashboard(shelf: shelf, workspace: workspace)
+    @ViewBuilder private func detailOverlay(_ destination: StationDestination, in size: CGSize) -> some View {
+        let sidebarInset = sidebar ? CGFloat(projectIndexWidth) + 18 : 18
+        let panelWidth = min(700, max(390, size.width - sidebarInset - 24))
+        Color.black.opacity(0.22)
+            .ignoresSafeArea()
+            .contentShape(Rectangle())
+            .onTapGesture { detail = nil }
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            ZStack(alignment: .topTrailing) {
+                if destination == .matrix {
+                    OneMatrix(shelf: shelf, workspace: workspace, onSelect: select, onNew: startThread,
+                              onReturn: { detail = nil })
+                } else {
+                    OneDashboard(shelf: shelf, workspace: workspace)
+                }
                 Button { detail = nil } label: {
-                    Label("收起用量", systemImage: "chevron.down")
-                        .font(NWInk.mono(11)).padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(NWInk.panel, in: Capsule())
-                }.buttonStyle(.plain).padding(6)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .frame(width: 27, height: 27)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(NWInk.muted)
+                .background(NWInk.base.opacity(0.82), in: Circle())
+                .overlay(Circle().strokeBorder(NWInk.edge))
+                .padding(12)
+                .accessibilityLabel("关闭浮层")
+                .help("关闭浮层  Esc")
             }
+            .frame(width: panelWidth,
+                   height: max(270, size.height - 78), alignment: .topLeading)
+            .background(NWInk.panel, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(NWInk.edge))
+            .shadow(color: .black.opacity(0.38), radius: 24, y: 12)
         }
+        .padding(.top, 57)
+        .padding(.trailing, 12)
+        .padding(.bottom, 12)
+        .transition(.move(edge: .trailing).combined(with: .opacity))
+        .animation(.easeOut(duration: 0.18), value: destination == .matrix)
     }
 
     @ViewBuilder private func popup(_ which: Layer, in size: CGSize) -> some View {
@@ -523,6 +557,7 @@ private struct Desktop: View {
         case .split:
             if case .live(let slot) = target.entry, slot.terminal != nil, let project = owner.projectURL {
                 shelf.activate(owner)
+                filesOpen = false
                 owner.placeInSplit(slot.id)
                 splitProjects.insert(project)
             }
@@ -547,13 +582,15 @@ private struct Desktop: View {
     private func navigate(_ target: StationDestination) {
         layer = nil
         switch target {
-        case .terminal: focusConsole()
+        case .terminal:
+            filesOpen = false
+            focusConsole()
         case .files:
             if workspace.projectURL == nil {
                 chooseProject()
                 guard workspace.projectURL != nil else { return }
             }
-            inspectorExpanded = true
+            filesOpen = true
         case .matrix, .dashboard: detail = target
         }
     }
@@ -664,12 +701,12 @@ private struct Desktop: View {
         case .newShell: launchTool(.shell)
         case .codexCLI: launchTool(.codex)
         case .files:
-            if inspectorExpanded { inspectorExpanded = false } else { navigate(.files) }
+            navigate(filesOpen ? .terminal : .files)
         case .dashboard: detail = detail == .dashboard ? nil : .dashboard
         case .matrix: detail = detail == .matrix ? nil : .matrix
         case .terminal:
             detail = nil
-            focusConsole()
+            navigate(.terminal)
         case .previousSession: stepSession(-1)
         case .nextSession: stepSession(1)
         case .splitTerminal: toggleSplit()

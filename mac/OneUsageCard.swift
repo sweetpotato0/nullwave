@@ -75,14 +75,16 @@ struct UsageCost {
 }
 
 private enum CardInk {
-    static let surface = NWInk.panel
-    static let body = NWInk.text
-    static let blue = NWInk.green
-    static let green = OneStyle.ink(0x8ed9b0)
-    static let amber = NWInk.amber
-    static let violet = OneStyle.ink(0xa0c2a7)
-    static let pink = OneStyle.ink(0xefb594)
-    static let edge = NWInk.edge
+    static let surface = OneStyle.ink(0x191925)
+    static let raised = OneStyle.ink(0x252839)
+    static let body = OneStyle.ink(0xe7e8f5)
+    static let muted = OneStyle.ink(0xb8bfda)
+    static let blue = OneStyle.ink(0x92b7ff)
+    static let green = OneStyle.ink(0xa5dfae)
+    static let amber = OneStyle.ink(0xffb57f)
+    static let violet = OneStyle.ink(0xcfb0ff)
+    static let pink = OneStyle.ink(0xf291b8)
+    static let edge = OneStyle.ink(0x454b65)
 }
 
 private struct CardNumbers {
@@ -145,7 +147,6 @@ private struct CardNumbers {
 private struct CardAnchor {
     let anchor: Anchor<CGRect>
     let card: AnyView
-    let pinned: Bool
     let dismiss: () -> Void
 }
 
@@ -189,8 +190,16 @@ extension View {
                 GeometryReader { geo in
                     let anchor = geo[payload.anchor]
                     ZStack(alignment: .topLeading) {
-                        if payload.pinned { Color.clear.contentShape(Rectangle()).onTapGesture(perform: payload.dismiss) }
+                        Color.clear.contentShape(Rectangle()).onTapGesture(perform: payload.dismiss)
+                            .accessibilityHidden(true)
                         UsagePopoverLayout(trigger: anchor) { payload.card }
+                    }
+                    .background {
+                        WindowMenuKeyboard { code in
+                            guard code == 53 else { return false }
+                            payload.dismiss()
+                            return true
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
@@ -206,8 +215,8 @@ struct OneUsageBadge: View {
     let onHandoff: () -> Void
     @State private var log: LogSummary?
     @State private var visible = false
-    @State private var pinned = false
-    @State private var closeTask: Task<Void, Never>?
+    @State private var hovered = false
+    @Environment(\.isEnabled) private var enabled
     @AppStorage(OnePricing.preferenceKey) private var customPricing = Data()
 
     private var summary: SessionThread? { session.threads.first { $0.id == session.threadID } }
@@ -224,41 +233,46 @@ struct OneUsageBadge: View {
 
     var body: some View {
         let data = numbers
-        Button {
-            if pinned { dismiss() } else { closeTask?.cancel(); pinned = true; visible = true }
-        } label: {
+        Button { visible.toggle() } label: {
             HStack(spacing: 6) {
                 Circle().fill(tint).frame(width: 6, height: 6)
-                OneToolGlyph(tool: .codex, size: 15)
-                Text(verbatim: data.model ?? "Codex").font(.system(size: 13, weight: .bold)).lineLimit(1)
+                Image(systemName: "command").foregroundStyle(CardInk.body)
+                Text(verbatim: data.model ?? "Codex").font(.system(size: 13, weight: .bold)).truncationMode(.tail)
                 if let effort = data.effort {
-                    Text(effort.uppercased()).font(.system(size: 9, weight: .bold))
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(CardInk.blue.opacity(0.55), lineWidth: 0.8))
+                    Text(verbatim: effort.uppercased()).font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(CardInk.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+                        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(CardInk.blue.opacity(0.48), lineWidth: 0.8))
+                        .fixedSize()
                 }
-                Rectangle().fill(.white.opacity(0.09)).frame(width: 1, height: 22)
-                Text(CardNumbers.compact(data.total)).foregroundColor(CardInk.amber)
-                Text("·").foregroundColor(.secondary)
-                Text(data.cost.label).foregroundColor(CardInk.pink)
+                Rectangle().fill(CardInk.muted.opacity(0.24)).frame(width: 1, height: 15)
+                Text(verbatim: CardNumbers.compact(data.total)).foregroundStyle(CardInk.amber).fixedSize()
+                Text("·").foregroundStyle(CardInk.muted)
+                Text(verbatim: data.cost.label).foregroundStyle(CardInk.pink).fixedSize()
             }
             .lineLimit(1).font(.system(size: 12, weight: .semibold, design: .monospaced))
-            .foregroundColor(CardInk.blue).padding(.horizontal, 11).frame(height: 28)
-            .background(CardInk.blue.opacity(visible ? 0.14 : 0.035))
-            .overlay(Rectangle().strokeBorder(visible ? CardInk.blue.opacity(0.7) : CardInk.edge))
-            .contentShape(Rectangle())
+            .foregroundStyle(CardInk.blue).padding(.horizontal, 12).frame(height: 30)
+            .background(LinearGradient(colors: [OneStyle.ink(0x414a65), OneStyle.ink(0x2c3043)],
+                                       startPoint: .leading, endPoint: .trailing), in: Capsule())
+            .overlay(Capsule().strokeBorder(CardInk.blue.opacity(visible || hovered ? 0.95 : 0.56)))
+            .shadow(color: CardInk.blue.opacity(hovered ? 0.19 : 0), radius: 4)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain).accessibilityLabel("模型与用量详情")
-        .accessibilityValue([data.model ?? "Codex", CardNumbers.compact(data.total), data.cost.label].joined(separator: "，"))
-        .onHover(perform: hover)
+        .accessibilityValue([data.model ?? "Codex", data.effort, CardNumbers.compact(data.total), data.cost.label]
+            .compactMap { $0 }.joined(separator: "，"))
+        .accessibilityAddTraits(visible ? .isSelected : [])
+        .onHover { hovered = $0 }
         .anchorPreference(key: UsageAnchorKey.self, value: .bounds) { anchor in
-            guard visible else { return nil }
+            guard visible && enabled else { return nil }
             return CardAnchor(anchor: anchor, card: AnyView(
                 OneUsageCard(session: session, numbers: data, data: $customPricing,
-                             onRates: { pinned = true }, onDashboard: { dismiss(); onDashboard() },
-                             onPrompts: { dismiss(); onPrompts() }, onHandoff: { dismiss(); onHandoff() })
-                    .padding(.vertical, 6).contentShape(Rectangle()).onHover(perform: hover)
-            ), pinned: pinned, dismiss: dismiss)
+                             onDashboard: { dismiss(); onDashboard() }, onPrompts: { dismiss(); onPrompts() },
+                             onHandoff: { dismiss(); onHandoff() })
+                    .padding(.vertical, 8)
+            ), dismiss: dismiss)
         }
+        .onChange(of: enabled) { enabled in if !enabled { dismiss() } }
         .task(id: DiskRevision(thread: session.threadID, path: summary?.rolloutPath, active: visible, ready: session.phase == .ready)) {
             guard let summary, summary.rolloutPath != nil else { log = nil; return }
             let entries = await DashboardIndex.shared.read([summary])
@@ -274,24 +288,13 @@ struct OneUsageBadge: View {
         let active: Bool
         let ready: Bool
     }
-    private func dismiss() { closeTask?.cancel(); pinned = false; visible = false }
-    private func hover(_ inside: Bool) {
-        closeTask?.cancel()
-        if inside { visible = true }
-        else if !pinned {
-            closeTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 220_000_000)
-                if !Task.isCancelled && !pinned { visible = false }
-            }
-        }
-    }
+    private func dismiss() { visible = false }
 }
 
 private struct OneUsageCard: View {
     @ObservedObject var session: Session
     let numbers: CardNumbers
     @Binding var data: Data
-    let onRates: () -> Void
     let onDashboard: () -> Void
     let onPrompts: () -> Void
     let onHandoff: () -> Void
@@ -312,16 +315,16 @@ private struct OneUsageCard: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                OneToolGlyph(tool: .codex, size: 18).frame(width: 32, height: 32)
-                    .background(CardInk.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 2))
-                    .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(CardInk.blue.opacity(0.48)))
+                Image(systemName: "command").font(.system(size: 17, weight: .semibold)).frame(width: 32, height: 32)
+                    .background(CardInk.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(CardInk.blue.opacity(0.48)))
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(verbatim: numbers.model ?? "Codex").font(.system(size: 16, weight: .bold)).lineLimit(1)
                         if let effort = numbers.effort { Text(effort.uppercased()).bold().foregroundColor(CardInk.blue).font(.system(size: 11)) }
                     }
                     TimelineView(.periodic(from: .now, by: 60)) { time in
-                        Text(elapsed(at: time.date)).font(.system(size: 12)).foregroundColor(CardInk.body)
+                        Text(verbatim: elapsed(at: time.date)).font(.system(size: 12)).foregroundStyle(CardInk.muted)
                     }
                 }
                 Spacer(minLength: 2)
@@ -330,11 +333,11 @@ private struct OneUsageCard: View {
                     Text(state.0).foregroundColor(state.1)
                 }.font(.system(size: 12, weight: .semibold)).fixedSize()
             }.padding(.horizontal, 19).frame(height: 69)
-                .background(CardInk.blue.opacity(0.05))
+                .background(LinearGradient(colors: [CardInk.raised, CardInk.surface], startPoint: .topLeading, endPoint: .bottomTrailing))
             Divider()
             HStack(spacing: 0) {
                 Button {
-                    onRates(); editing = true
+                    editing = true
                 } label: {
                     hero("花费", numbers.cost.label, CardInk.pink)
                 }
@@ -352,14 +355,17 @@ private struct OneUsageCard: View {
                     .buttonStyle(.plain).accessibilityLabel("展开提示词足迹")
                 metric("模型窗口", CardNumbers.compact(numbers.window), CardInk.blue)
             }
-            .padding(.horizontal, 18).frame(height: 59).background(CardInk.blue.opacity(0.054))
+            .padding(.horizontal, 18).frame(height: 59).background(CardInk.raised.opacity(0.58))
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text("上下文").fontWeight(.bold).foregroundColor(CardInk.violet)
-                    Button("交接", action: onHandoff).buttonStyle(.plain)
-                        .font(.system(size: 10, weight: .semibold)).padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(CardInk.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
-                        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(CardInk.blue.opacity(0.42)))
+                    Button(action: onHandoff) {
+                        Text("交接").font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(CardInk.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(CardInk.blue.opacity(0.42)))
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("交接")
                     Text(CardNumbers.compact(numbers.contextUsed) + " / " + CardNumbers.compact(numbers.window)).foregroundColor(CardInk.body)
                     Spacer(minLength: 3)
                     if let capacity = numbers.window, let used = numbers.contextUsed {
@@ -381,23 +387,31 @@ private struct OneUsageCard: View {
                 Text("·").foregroundColor(.secondary)
                 Text("输出  " + CardNumbers.compact(numbers.last?.output)).foregroundColor(CardInk.amber)
                 Spacer(minLength: 0)
-                Button("查看用量", action: onDashboard).foregroundColor(CardInk.blue).buttonStyle(.plain)
+                Button(action: onDashboard) {
+                    HStack(spacing: 4) {
+                        Text("打开 Dashboard")
+                        Image(systemName: "arrow.right")
+                    }
+                }.foregroundStyle(CardInk.blue).buttonStyle(.plain).accessibilityLabel("查看用量")
             }.font(.system(size: 12, weight: .semibold)).padding(.horizontal, 18)
                 .frame(height: 45).background(.black.opacity(0.27))
         }
-        .frame(width: 348).foregroundColor(CardInk.body)
-        .background(CardInk.surface, in: RoundedRectangle(cornerRadius: 3))
-        .clipShape(RoundedRectangle(cornerRadius: 3))
-        .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(CardInk.edge.opacity(0.72)))
+        .frame(width: 364).foregroundColor(CardInk.body)
+        .background(CardInk.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(CardInk.edge.opacity(0.72)))
         .shadow(color: .black.opacity(0.25), radius: 10, y: 5)
         .preferredColorScheme(.dark)
     }
 
     private func elapsed(at now: Date) -> String {
-        guard let start = numbers.started else { return "创建时间未知" }
+        guard let start = numbers.started else { return "Codex" }
         let mins = max(0, Int(now.timeIntervalSince(start)) / 60)
-        if mins >= 60 { return "已运行 \(mins / 60)h\(mins % 60)m" }
-        return "已运行 \(mins)m"
+        let duration: String
+        if mins >= 1440 { duration = "\(mins / 1440)d\((mins / 60) % 24)h" }
+        else if mins >= 60 { duration = "\(mins / 60)h\(mins % 60)m" }
+        else { duration = "\(mins)m" }
+        return "Codex · 已运行 " + duration
     }
 
     private func hero(_ label: String, _ value: String, _ tint: Color) -> some View {
@@ -412,7 +426,7 @@ private struct OneUsageCard: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(label).font(.system(size: 11, weight: .semibold))
             Text(value).font(.system(size: 17, weight: .bold))
-        }.frame(maxWidth: .infinity, alignment: .leading).foregroundColor(tint)
+        }.frame(maxWidth: .infinity, alignment: .leading).foregroundColor(tint).contentShape(Rectangle())
     }
 }
 
@@ -439,7 +453,17 @@ private struct RateEditor: View {
                 Spacer()
                 Button("保存") { if let rate { save(rate) } }.disabled(rate == nil)
             }
-        }.padding(15).frame(width: 258).preferredColorScheme(.dark).onAppear {
+        }
+        .padding(15)
+        .frame(width: 258)
+        .preferredColorScheme(.dark)
+        .background(WindowMenuKeyboard { code in
+            guard code == 53 else { return false }
+            close()
+            return true
+        })
+        .onExitCommand(perform: close)
+        .onAppear {
             let current = OnePricing(custom: data).rate(for: model)
             inputs = [current?.input, current?.output, current?.cached, current?.written].map { $0.map { String($0) } ?? "" }
         }

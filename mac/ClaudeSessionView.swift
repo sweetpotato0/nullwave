@@ -59,7 +59,7 @@ struct ClaudeSessionView: View {
                 }.font(typography.font(size: max(12, fontSize * 0.8)))
                     .lineSpacing(typography.lineSpacing(size: max(12, fontSize * 0.8)))
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(orange.opacity(0.08)).id(approval.id)
+                    .background(orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10)).id(approval.id)
             }
             HStack(spacing: 4) {
                 Text("›").bold().foregroundColor(orange)
@@ -74,7 +74,8 @@ struct ClaudeSessionView: View {
                         .accessibilityLabel("发送消息").disabled(!session.canSend)
                 }
             }.padding(.horizontal, 8).fixedSize(horizontal: false, vertical: true)
-            .background(OneStyle.ink(0x152119))
+            .background(OneStyle.ink(0x152119), in: RoundedRectangle(cornerRadius: 11))
+            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(orange.opacity(0.18)))
             HStack(spacing: 7) {
                 Text(verbatim: session.model ?? "Claude Code").foregroundStyle(orange)
                 Text("·")

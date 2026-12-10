@@ -67,7 +67,7 @@ struct CommandSummaryRow: View {
                     Text(expanded ? "▾" : "▸")
                     Text(verbatim: summary)
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(.plain).foregroundColor(failure ? OneStyle.ink(0xff9686) : OneStyle.ink(0x98a99e))
+            }.buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 8)).foregroundColor(failure ? OneStyle.ink(0xff9686) : OneStyle.ink(0x98a99e))
                 .accessibilityLabel(summary).accessibilityValue(expanded ? "已展开" : "已折叠")
             if expanded {
                 ForEach(messages) { message in
@@ -86,6 +86,8 @@ struct CommandSummaryRow: View {
                 }
             }
         }.font(typography.font(size: size)).padding(.leading, size * 1.3)
+            .padding(.vertical, expanded ? 6 : 0).padding(.trailing, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .background(NWInk.raised.opacity(expanded ? 0.6 : 0), in: RoundedRectangle(cornerRadius: 10))
     }
 }

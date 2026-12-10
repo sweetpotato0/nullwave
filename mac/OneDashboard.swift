@@ -533,7 +533,8 @@ struct OneDashboard: View {
             kpi("square.3.layers.3d", "活跃会话", "\(stats.allSessions.count)", "\(stats.days.count) 个有记录的自然日", DashInk.mint)
             kpi("gauge.medium", "输入缓存命中率", hit, "缓存读取 / 输入总量", DashInk.mint)
         }.background(DashInk.line)
-            .overlay(Rectangle().strokeBorder(DashInk.line))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(DashInk.line))
     }
 
     private func kpi(_ icon: String, _ title: String, _ value: String, _ note: String, _ color: Color) -> some View {
@@ -704,7 +705,7 @@ struct OneDashboard: View {
                     Button(m.rawValue) { measure = m }.buttonStyle(.plain).dashSegment(m == measure)
                 }
             }
-            .overlay(RoundedRectangle(cornerRadius: 2).stroke(DashInk.line))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(DashInk.line))
             Button(showComposition ? "按 Agent" : "Token 构成") {
                 showComposition.toggle()
                 measure = .tokens
@@ -870,20 +871,20 @@ struct OneDashboard: View {
 private extension View {
     func dashPanel() -> some View {
         padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .background(DashInk.panel)
-            .overlay(alignment: .top) { Rectangle().fill(DashInk.line).frame(height: 1) }
+            .background(DashInk.panel, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(DashInk.line))
     }
     func dashTitle() -> some View { font(.system(size: 14, weight: .semibold)).foregroundColor(DashInk.ink) }
     func dashSub() -> some View { font(.system(size: 10)).foregroundColor(DashInk.quiet) }
     func dashControl() -> some View {
         font(.system(size: 11)).padding(.horizontal, 8).padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 2).fill(DashInk.panel))
-            .overlay(RoundedRectangle(cornerRadius: 2).stroke(DashInk.line))
+            .background(RoundedRectangle(cornerRadius: 7).fill(DashInk.panel))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(DashInk.line))
     }
     func dashSegment(_ selected: Bool) -> some View {
         font(.system(size: 10, weight: selected ? .semibold : .regular))
             .foregroundColor(selected ? DashInk.ink : DashInk.quiet)
             .padding(.horizontal, 6).padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 2).fill(selected ? DashInk.line : .clear))
+            .background(RoundedRectangle(cornerRadius: 7).fill(selected ? DashInk.line : .clear))
     }
 }
