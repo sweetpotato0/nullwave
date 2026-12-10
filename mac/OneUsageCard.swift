@@ -213,11 +213,23 @@ struct OneUsageBadge: View {
     let onDashboard: () -> Void
     let onPrompts: () -> Void
     let onHandoff: () -> Void
+    let statusOverride: String?
+    let modelOverride: String?
     @State private var log: LogSummary?
     @State private var visible = false
     @State private var hovered = false
     @Environment(\.isEnabled) private var enabled
     @AppStorage(OnePricing.preferenceKey) private var customPricing = Data()
+
+    init(session: Session, onDashboard: @escaping () -> Void, onPrompts: @escaping () -> Void,
+         onHandoff: @escaping () -> Void, statusOverride: String? = nil, modelOverride: String? = nil) {
+        self.session = session
+        self.onDashboard = onDashboard
+        self.onPrompts = onPrompts
+        self.onHandoff = onHandoff
+        self.statusOverride = statusOverride
+        self.modelOverride = modelOverride
+    }
 
     private var summary: SessionThread? { session.threads.first { $0.id == session.threadID } }
     private var numbers: CardNumbers { CardNumbers(session: session, summary: summary, log: log, custom: customPricing) }
@@ -231,13 +243,25 @@ struct OneUsageBadge: View {
         }
     }
 
+    private var statusText: String {
+        switch session.phase {
+        case .ready: return session.messages.contains { $0.role == "assistant" } ? "已完成" : "就绪"
+        case .running: return "运行中"
+        case .waiting: return "等待输入"
+        case .connecting: return "连接中"
+        case .readOnly: return "只读"
+        case .failed: return "出错"
+        case .idle: return "未启动"
+        }
+    }
+
     var body: some View {
         let data = numbers
         Button { visible.toggle() } label: {
             HStack(spacing: 6) {
                 Circle().fill(tint).frame(width: 6, height: 6)
                 Image(systemName: "command").foregroundStyle(CardInk.body)
-                Text(verbatim: data.model ?? "Codex").font(.system(size: 13, weight: .bold)).truncationMode(.tail)
+                Text(verbatim: modelOverride ?? data.model ?? "Codex").font(.system(size: 13, weight: .bold)).truncationMode(.tail)
                 if let effort = data.effort {
                     Text(verbatim: effort.uppercased()).font(.system(size: 9, weight: .bold))
                         .padding(.horizontal, 4).padding(.vertical, 1)
@@ -249,6 +273,8 @@ struct OneUsageBadge: View {
                 Text(verbatim: CardNumbers.compact(data.total)).foregroundStyle(CardInk.amber).fixedSize()
                 Text("·").foregroundStyle(CardInk.muted)
                 Text(verbatim: data.cost.label).foregroundStyle(CardInk.pink).fixedSize()
+                Text("·").foregroundStyle(CardInk.muted)
+                Text(statusOverride ?? statusText).foregroundStyle(tint).fixedSize()
             }
             .lineLimit(1).font(.system(size: 12, weight: .semibold, design: .monospaced))
             .foregroundStyle(CardInk.blue).padding(.horizontal, 12).frame(height: 30)
@@ -259,7 +285,8 @@ struct OneUsageBadge: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain).accessibilityLabel("模型与用量详情")
-        .accessibilityValue([data.model ?? "Codex", data.effort, CardNumbers.compact(data.total), data.cost.label]
+        .accessibilityValue([modelOverride ?? data.model ?? "Codex", data.effort, CardNumbers.compact(data.total), data.cost.label,
+                             statusOverride ?? statusText]
             .compactMap { $0 }.joined(separator: "，"))
         .accessibilityAddTraits(visible ? .isSelected : [])
         .onHover { hovered = $0 }

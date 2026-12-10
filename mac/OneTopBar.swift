@@ -48,9 +48,11 @@ struct OneTopBar: View {
 
     @ViewBuilder private var session: some View {
         if let slot = workspace.selectedSlot {
-            if slot.isNativeCodex {
+            if slot.tool == .codex {
                 OneUsageBadge(session: slot.session, onDashboard: onDashboard,
-                              onPrompts: onPrompts, onHandoff: onHandoff).id(slot.id)
+                              onPrompts: onPrompts, onHandoff: onHandoff,
+                              statusOverride: slot.terminal?.statusText,
+                              modelOverride: slot.terminal?.tool.title).id(slot.id)
             } else {
                 HStack(spacing: 7) {
                     OneToolGlyph(tool: slot.tool, size: 15)

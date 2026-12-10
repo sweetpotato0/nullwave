@@ -171,6 +171,8 @@ private enum FileBrowserIO {
 }
 
 private enum FileFormatter {
+    private static let pythonExtensions: Set<String> = ["py", "pyw", "pyi"]
+
     static func format(_ source: String, path: String) throws -> String {
         let extensionName = (path as NSString).pathExtension.lowercased()
         if ["json", "geojson"].contains(extensionName) {
@@ -186,6 +188,10 @@ private enum FileFormatter {
             if !result.hasSuffix("\n") { result.append("\n") }
             return result
         }
+        if pythonExtensions.contains(extensionName),
+           let formatted = runPythonFormatter(source, path: path) {
+            return formatted
+        }
         let normalized = source.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         var result = normalized.split(separator: "\n", omittingEmptySubsequences: false)
@@ -193,6 +199,52 @@ private enum FileFormatter {
             .joined(separator: "\n")
         if !result.hasSuffix("\n") { result.append("\n") }
         return result
+    }
+
+    private static func runPythonFormatter(_ source: String, path: String) -> String? {
+        let attempts: [(String, [String])] = [
+            ("ruff", ["format", "--stdin-filename", path, "-"]),
+            ("black", ["--quiet", "--code", "-"]),
+            // Use the standard library AST formatter when Ruff and Black are unavailable.
+            // It gives Python files a structural, deterministic result instead of only
+            // trimming whitespace.
+            ("python3", ["-c", "import ast,sys; print(ast.unparse(ast.parse(sys.stdin.read())))"])
+        ]
+        for (executable, arguments) in attempts {
+            guard let output = run(executable: executable, arguments: arguments, input: source),
+                  !output.isEmpty else { continue }
+            var result = output.replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            if !result.hasSuffix("\n") { result.append("\n") }
+            return result
+        }
+        return nil
+    }
+
+    private static func run(executable: String, arguments: [String], input: String) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = [executable] + arguments
+        let inputPipe = Pipe()
+        let outputPipe = Pipe()
+        process.standardInput = inputPipe
+        process.standardOutput = outputPipe
+        process.standardError = outputPipe
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+        do {
+            try process.run()
+            inputPipe.fileHandleForWriting.write(Data(input.utf8))
+            inputPipe.fileHandleForWriting.closeFile()
+            if finished.wait(timeout: .now() + .seconds(4)) == .timedOut {
+                process.terminate()
+                return nil
+            }
+            guard process.terminationStatus == 0 else { return nil }
+            return String(data: outputPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
+        } catch {
+            return nil
+        }
     }
 
     private static func issue(_ message: String) -> NSError {
@@ -219,6 +271,7 @@ final class FileBrowserState: ObservableObject {
     var selectedDiffID: ChangedFile.ID?
     private(set) var root: URL?
     private var children: [String: [FileEntry]] = [:]
+    private var previewCache: [String: (source: String, code: [FileCodeLine])] = [:]
     private var loading: Set<String> = []
     private var generation = UUID()
     private var selectionRevision = UUID()
@@ -232,6 +285,7 @@ final class FileBrowserState: ObservableObject {
     func refresh(_ root: URL, preserve: Bool) {
         generation = UUID()
         loading = []
+        previewCache.removeAll(keepingCapacity: true)
         treeError = nil
         if !preserve {
             children = [:]; rows = []; expanded = []; selection = nil
@@ -288,6 +342,14 @@ final class FileBrowserState: ObservableObject {
     }
 
     func select(_ path: String, root: URL) {
+        guard !(selection == path && reading) else { return }
+        if selection == path, let cached = previewCache[path] {
+            reading = false
+            error = nil
+            preview = cached.source
+            code = cached.code
+            return
+        }
         if selection != path || (preview.isEmpty && code.isEmpty) {
             preview = ""
             error = nil
@@ -310,6 +372,7 @@ final class FileBrowserState: ObservableObject {
                 error = nil
                 preview = document.0
                 code = document.1
+                previewCache[path] = (document.0, document.1)
             case .failure(let problem): error = problem.localizedDescription
             }
         }
@@ -323,6 +386,7 @@ struct OneFiles: View {
     @ObservedObject var changes: GitChanges
     let onClose: () -> Void
     let onReference: (String) -> Void
+    let onReferenceRange: ((String, Int, Int) -> Void)?
     @AppStorage("oneTheme") private var theme = "Phosphor"
     @OneTypographyPreference private var typography
     @StateObject private var browser: FileBrowserState
@@ -338,7 +402,7 @@ struct OneFiles: View {
     @State private var includeHidden = false
     @State private var wrap = true
     @AppStorage("nullwave.filePreviewZoom") private var zoom = 100
-    @State private var gitOpen = true
+    @State private var gitOpen = false
     @State private var pendingAction: (() -> Void)?
     @State private var askDiscard = false
     @State private var refreshBranch = 0
@@ -347,24 +411,28 @@ struct OneFiles: View {
     @State private var hoveredPath: String?
     @State private var quickLookURL: URL?
     @State private var fileActionError: String?
+    @FocusState private var focusedFilePath: String?
+    @State private var editorSelection: NSRange?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var fileSize: CGFloat { typography.pointSize * CGFloat(zoom) / 100 }
     private var treeScale: CGFloat { CGFloat(min(130, max(85, indexZoom))) / 100 }
-    private var treeSize: CGFloat { typography.pointSize * (2.0 / 3.0) * treeScale }
+    private var treeSize: CGFloat { typography.pointSize * 0.78 * treeScale }
     private var treeHeight: CGFloat { max(27 * treeScale, typography.lineHeight(size: treeSize) + 9 * treeScale) }
 
     private var palette: FileSyntaxPalette { FileSyntaxPalette(theme) }
     private var fileMuted: Color { palette.muted }
 
     @MainActor init(project: URL, changes: GitChanges, browser: FileBrowserState? = nil, referenceTarget: String = "Codex",
-                    onClose: @escaping () -> Void, onReference: @escaping (String) -> Void) {
+                    onClose: @escaping () -> Void, onReference: @escaping (String) -> Void,
+                    onReferenceRange: ((String, Int, Int) -> Void)? = nil) {
         _browser = StateObject(wrappedValue: browser ?? FileBrowserState())
         self.project = project
         self.changes = changes
         self.referenceTarget = referenceTarget
         self.onClose = onClose
         self.onReference = onReference
+        self.onReferenceRange = onReferenceRange
     }
 
     private var showChanges: Bool { browser.showingDiff }
@@ -414,7 +482,8 @@ struct OneFiles: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refresh()
         }
-        .onChange(of: path) { _ in markdownSource = false; copied = false }
+        .onChange(of: path) { _ in markdownSource = false; copied = false; editorSelection = nil }
+        .onChange(of: browser.draft != nil) { editing in if !editing { editorSelection = nil } }
         .onDisappear { copyFeedback?.cancel() }
         .task(id: project) {
             let monitor = ProjectFileEvents(project)
@@ -450,6 +519,7 @@ struct OneFiles: View {
             Button {
                 navigate {
                     filesOpen = true
+                    gitOpen = false
                     browser.showingDiff = false
                 }
             } label: {
@@ -457,11 +527,12 @@ struct OneFiles: View {
             }.buttonStyle(.plain).accessibilityLabel("项目文件").help("项目文件")
             Button {
                 navigate {
+                    filesOpen = false
                     gitOpen = true
                     browser.showingDiff = true
                 }
             } label: {
-                sectionTab(icon: "arrow.triangle.branch", count: changes.files.count, active: showChanges)
+                sectionTab(icon: "arrow.triangle.branch", count: nil, active: showChanges)
             }.buttonStyle(.plain).accessibilityLabel("Git 改动").help("Git 改动")
             Spacer(minLength: 0)
             HStack(spacing: 2) {
@@ -483,10 +554,10 @@ struct OneFiles: View {
         .padding(.horizontal, 7).padding(.top, 7)
     }
 
-    private func sectionTab(icon: String, count: Int, active: Bool) -> some View {
+    private func sectionTab(icon: String, count: Int?, active: Bool) -> some View {
         HStack(spacing: 5) {
             Image(systemName: icon).font(.system(size: 12, weight: .semibold))
-            Text(verbatim: String(count)).font(NWInk.mono(10, .semibold))
+            if let count { Text(verbatim: String(count)).font(NWInk.mono(10, .semibold)) }
         }
         .foregroundStyle(active ? palette.text : fileMuted)
         .padding(.horizontal, 8).frame(height: 26)
@@ -498,27 +569,32 @@ struct OneFiles: View {
     }
 
     private func index(height: CGFloat) -> some View {
+        let showFiles = filesOpen || !gitOpen
+        let showGit = gitOpen
+        let available = max(34, height - 8)
         let rowsHeight = min(max(40, height * 0.32), CGFloat(max(1, changes.files.count)) * (25 * treeScale + 1) + 13)
-        let gitHeight = gitOpen ? (filesOpen ? min(max(84, height * 0.34), rowsHeight + 42) : max(34, height - 42)) : 34
-        let filesHeight = filesOpen ? max(34, height - gitHeight - 8) : 34
+        let gitHeight = showFiles && showGit ? min(max(84, height * 0.34), rowsHeight + 42) : available
+        let filesHeight = showFiles && showGit ? max(34, height - gitHeight - 8) : available
         return VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 0) {
-                fileSectionHeader
-                if filesOpen && rootOpen {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 1) {
-                            ForEach(visibleRows) { row in fileRow(row) }
-                            if let error = browser.treeError { Text(error).foregroundColor(fileMuted).padding(10) }
-                            else if browser.rows.isEmpty { Text("目录为空").font(.system(size: 11)).foregroundStyle(fileMuted).padding(12) }
-                        }.font(typography.font(size: treeSize))
+            if showFiles {
+                VStack(alignment: .leading, spacing: 0) {
+                    fileSectionHeader
+                    if rootOpen {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 1) {
+                                ForEach(visibleRows) { row in fileRow(row) }
+                                if let error = browser.treeError { Text(error).foregroundColor(fileMuted).padding(10) }
+                                else if browser.rows.isEmpty { Text("目录为空").font(.system(size: 11)).foregroundStyle(fileMuted).padding(12) }
+                            }.font(typography.font(size: treeSize))
+                        }
                     }
-                }
-            }.padding(7).frame(height: filesHeight, alignment: .topLeading)
-                .background(OneStyle.sidebar(theme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.muted.opacity(0.18)))
-            VStack(alignment: .leading, spacing: 0) {
-                gitSectionHeader
-                if gitOpen {
+                }.padding(7).frame(height: filesHeight, alignment: .topLeading)
+                    .background(OneStyle.sidebar(theme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.muted.opacity(0.18)))
+            }
+            if showGit {
+                VStack(alignment: .leading, spacing: 0) {
+                    gitSectionHeader
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 1) {
                             if changes.files.isEmpty {
@@ -528,10 +604,10 @@ struct OneFiles: View {
                             ForEach(changes.files) { file in changeRow(file) }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
-                }
-            }.padding(7).frame(height: gitHeight, alignment: .topLeading)
-                .background(OneStyle.sidebar(theme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.muted.opacity(0.18)))
+                }.padding(7).frame(height: gitHeight, alignment: .topLeading)
+                    .background(OneStyle.sidebar(theme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.muted.opacity(0.18)))
+            }
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 6)
@@ -566,15 +642,19 @@ struct OneFiles: View {
     }
 
     private var gitSectionHeader: some View {
-        Button { gitOpen.toggle() } label: {
+        Button {
+            gitOpen = false
+            filesOpen = true
+            browser.showingDiff = false
+        } label: {
             HStack(spacing: 7) {
-                Image(systemName: gitOpen ? "chevron.down" : "chevron.right").font(.system(size: 8))
+                Image(systemName: "chevron.left").font(.system(size: 8))
                 Image(systemName: "arrow.triangle.branch").font(.system(size: 12)).foregroundStyle(palette.yellow)
                 Text("Git 改动").font(.system(size: 11, weight: .semibold))
                 Spacer()
                 Text(changes.loading ? "…" : String(changes.files.count)).font(NWInk.mono(10)).foregroundStyle(fileMuted)
             }.padding(.horizontal, 5).frame(height: 28).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("Git 改动").accessibilityValue("\(changes.files.count)")
+        }.buttonStyle(.plain).accessibilityLabel("Git 改动")
     }
 
     private func changeRow(_ file: ChangedFile) -> some View {
@@ -643,6 +723,9 @@ struct OneFiles: View {
                 browser.draft = browser.original
             }.disabled(path == nil || path != browser.selection || browser.reading || browser.error != nil)
         }
+        fileButton("格式化文件", icon: "wand.and.stars", compact: compact, accent: palette.green,
+                   action: formatCurrent)
+            .disabled(path == nil || browser.reading || browser.error != nil || showChanges)
         HStack(spacing: 0) {
             zoomButton("minus", label: "缩小字号") { zoom = max(60, zoom - 10) }.disabled(zoom <= 60)
             zoomButton("textformat.size", label: "恢复 100%（当前 \(zoom)%）") { zoom = 100 }
@@ -773,9 +856,19 @@ struct OneFiles: View {
             .padding(.horizontal, 7).padding(.bottom, 3)
     }
 
+    private func hasChange(_ row: FileEntry) -> Bool {
+        if browser.draft != nil, browser.selection == row.path { return true }
+        return changes.files.contains { file in
+            file.path == row.path || (row.directory && file.path.hasPrefix(row.path + "/"))
+        }
+    }
+
     private func fileRow(_ row: FileEntry) -> some View {
         let selected = row.path == (menuTarget?.path ?? (!showChanges ? browser.selection : nil))
         let hovered = row.path == hoveredPath && menuTarget == nil
+        let focused = focusedFilePath == row.path
+        let showReference = hovered || focused
+        let changed = hasChange(row)
         let depth = max(0, row.depth - browser.scope.split(separator: "/").count)
         let symbol = FileSourceSyntax.icon(for: row.name, directory: row.directory, link: row.link, palette: palette)
         return HStack(spacing: 0) {
@@ -797,30 +890,32 @@ struct OneFiles: View {
                     Image(systemName: symbol.0).font(.system(size: 12 * treeScale, weight: .medium)).foregroundColor(symbol.1).frame(width: 14 * treeScale)
                     Text(row.name).lineLimit(1).truncationMode(.middle).foregroundColor(selected || row.directory ? palette.text : palette.text.opacity(0.80))
                     Spacer(minLength: 0)
-                    if let status = changes.files.first(where: { $0.path == row.path })?.status {
-                        Text(status.contains("?") ? "U" : status.trimmingCharacters(in: .whitespaces))
-                            .font(.system(size: 10, weight: .medium)).foregroundColor(status.contains("?") ? palette.purple : palette.yellow)
+                    if changed {
+                        Text("M")
+                            .font(.system(size: 10, weight: .semibold)).foregroundColor(palette.yellow)
                             .padding(.horizontal, 4).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 3))
                     }
                 }.padding(.leading, 10 + CGFloat(min(depth, 8)) * 10 * treeScale).frame(height: treeHeight)
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(FilePressStyle(tint: palette.blue)).help(row.path).accessibilityLabel(row.name)
+                .focused($focusedFilePath, equals: row.path)
             if !row.directory {
                 Button { onReference(row.path) } label: {
                     Text("@").font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundColor(hovered ? palette.blue : fileMuted).frame(width: 21, height: 20)
-                        .background(hovered ? palette.blue.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundColor(palette.blue).frame(width: 21, height: 20)
+                        .background(palette.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
                 }.buttonStyle(FilePressStyle(tint: palette.blue)).help("将路径插入终端").accessibilityLabel("引用 " + row.name)
+                    .opacity(showReference ? 1 : 0).allowsHitTesting(showReference).accessibilityHidden(!showReference)
                     .padding(.leading, 3)
             }
         }
         .padding(.trailing, 8)
-        .background(selected ? palette.blue.opacity(0.12) : hovered ? palette.blue.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(selected ? palette.blue.opacity(0.42) : hovered ? palette.blue.opacity(0.24) : .clear))
+        .background(selected ? palette.blue.opacity(0.12) : focused ? palette.blue.opacity(0.10) : hovered ? palette.blue.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(selected ? palette.blue.opacity(0.42) : focused ? palette.blue.opacity(0.32) : hovered ? palette.blue.opacity(0.24) : .clear))
         .overlay(alignment: .leading) {
-            if selected || hovered { Capsule().fill(palette.blue.opacity(selected ? 1 : 0.7)).frame(width: 2, height: 16).padding(.leading, 3) }
+            if selected || focused || hovered { Capsule().fill(palette.blue.opacity(selected ? 1 : 0.7)).frame(width: 2, height: 16).padding(.leading, 3) }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: hovered)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: hovered || focused)
         .oneSecondaryAction("文件操作", in: "fileBrowser", hover: { inside in
             if inside { hoveredPath = row.path }
             else if hoveredPath == row.path { hoveredPath = nil }
@@ -864,7 +959,9 @@ struct OneFiles: View {
                     let source = try await Task.detached(priority: .userInitiated) {
                         try FileBrowserIO.text(root, path)
                     }.value
-                    let formatted = try FileFormatter.format(source, path: path)
+                    let formatted = try await Task.detached(priority: .userInitiated) {
+                        try FileFormatter.format(source, path: path)
+                    }.value
                     guard root == project else { return }
                     browser.selection = path
                     browser.preview = source
@@ -880,14 +977,91 @@ struct OneFiles: View {
         }
     }
 
+    private func formatCurrent() {
+        guard let path, !browser.reading, browser.error == nil else { return }
+        if let draft = browser.draft {
+            Task {
+                do {
+                    let formatted = try await Task.detached(priority: .userInitiated) {
+                        try FileFormatter.format(draft, path: path)
+                    }.value
+                    guard browser.selection == path else { return }
+                    browser.draft = formatted
+                } catch {
+                    fileActionError = error.localizedDescription
+                }
+            }
+        } else {
+            formatFile(at: path)
+        }
+    }
+
+    private var editorLineRange: ClosedRange<Int>? {
+        guard let selection = editorSelection, selection.length > 0, let draft = browser.draft else { return nil }
+        let start = lineNumber(in: draft, utf16Offset: selection.location)
+        let end = lineNumber(in: draft, utf16Offset: selection.location + selection.length - 1)
+        return start...max(start, end)
+    }
+
+    private func lineNumber(in text: String, utf16Offset: Int) -> Int {
+        let source = text as NSString
+        let offset = min(max(0, utf16Offset), source.length)
+        guard offset > 0 else { return 1 }
+        let prefix = source.substring(with: NSRange(location: 0, length: offset))
+        return prefix.reduce(into: 1) { count, character in
+            if character == "\n" { count += 1 }
+        }
+    }
+
     @ViewBuilder private var preview: some View {
         if browser.draft != nil {
-            VStack(alignment: .leading, spacing: 0) {
-                if let saveError = browser.saveError { Text(saveError).font(.caption).foregroundColor(.orange).padding(8) }
+            ZStack(alignment: .topTrailing) {
+                if let saveError = browser.saveError {
+                    Text(saveError).font(.caption).foregroundColor(.orange)
+                        .padding(8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .zIndex(2)
+                        .allowsHitTesting(false)
+                }
                 FileEditor(text: Binding(get: { browser.draft ?? "" }, set: { browser.draft = $0 }), typography: typography,
                            size: fileSize, wrap: wrap, textColor: NSColor(palette.text), path: browser.selection ?? "",
-                           syntaxTheme: theme, editable: !browser.saving)
+                           syntaxTheme: theme, editable: !browser.saving,
+                           onSelectionChange: { selection in
+                               editorSelection = selection.length > 0 ? selection : nil
+                           })
                     .padding(14)
+                if let path = browser.selection, let lines = editorLineRange {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text((path as NSString).lastPathComponent)
+                                .font(NWInk.mono(10, .semibold)).lineLimit(1)
+                            Text(lines.lowerBound == lines.upperBound ? "L\(lines.lowerBound)" : "L\(lines.lowerBound)-L\(lines.upperBound)")
+                                .font(NWInk.mono(9)).foregroundStyle(fileMuted)
+                        }
+                        Button {
+                            if let onReferenceRange {
+                                onReferenceRange(path, lines.lowerBound, lines.upperBound)
+                            } else {
+                                onReference(path)
+                            }
+                            editorSelection = nil
+                        } label: {
+                            Image(systemName: "at")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(palette.blue)
+                                .frame(width: 26, height: 24)
+                                .background(palette.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(FilePressStyle(tint: palette.blue))
+                        .help("引用选中行")
+                        .accessibilityLabel("引用选中行")
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 6)
+                    .background(OneStyle.sidebar(theme).opacity(0.96), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(palette.blue.opacity(0.35)))
+                    .shadow(color: palette.blue.opacity(0.14), radius: 8, y: 3)
+                    .padding(.top, 12).padding(.trailing, 14)
+                    .transition(.scale(scale: 0.88, anchor: .topTrailing).combined(with: .opacity))
+                }
             }
         } else if showChanges {
             if let error = changes.error { Text(error).foregroundColor(fileMuted).padding() }
@@ -1036,6 +1210,7 @@ struct FileEditor: NSViewRepresentable {
     let path: String
     let syntaxTheme: String
     let editable: Bool
+    let onSelectionChange: (NSRange) -> Void
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var owner: FileEditor
@@ -1052,6 +1227,14 @@ struct FileEditor: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let view = notification.object as? NSTextView, !view.hasMarkedText() else { return }
             owner.text = view.string
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let view = notification.object as? NSTextView else { return }
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view, view.window != nil else { return }
+                self.owner.onSelectionChange(view.selectedRange())
+            }
         }
     }
 

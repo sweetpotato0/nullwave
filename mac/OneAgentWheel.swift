@@ -59,6 +59,7 @@ struct OneAgentWheel: View {
     let onSelect: (WorkbenchTool) -> Void
     let onClose: () -> Void
     var onNewNative: (() -> Void)? = nil
+    var keyboardEnabled = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("oneStill") private var still = false
     @State private var selected = 0
@@ -127,7 +128,7 @@ struct OneAgentWheel: View {
             }
         }
         .onAppear { withAnimation(motion) { appeared = true } }
-        .background(WindowMenuKeyboard(handle: key))
+        .background(WindowMenuKeyboard(enabled: keyboardEnabled, handle: key))
     }
 
     private var dialFace: some View {
@@ -247,18 +248,30 @@ private struct DialPressStyle: ButtonStyle {
 
 /// Scope keyboard navigation to the window containing the transient menu.
 struct WindowMenuKeyboard: NSViewRepresentable {
+    let enabled: Bool
     let handle: (UInt16) -> Bool
+
+    init(enabled: Bool = true, handle: @escaping (UInt16) -> Bool) {
+        self.enabled = enabled
+        self.handle = handle
+    }
 
     final class Monitor: NSView {
         var handle: ((UInt16) -> Bool)?
+        var enabled = true
         private var token: Any?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            restart()
+        }
+
+        func restart() {
             stop()
-            guard window != nil else { return }
+            guard enabled, window != nil else { return }
             token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, let window = self.window, event.window === window,
+                guard let self, self.enabled, let window = self.window,
+                      (event.window == nil || event.window === window),
                       event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
                       self.handle?(event.keyCode) == true else { return event }
                 return nil
@@ -273,7 +286,18 @@ struct WindowMenuKeyboard: NSViewRepresentable {
         deinit { stop() }
     }
 
-    func makeNSView(context: Context) -> Monitor { let view = Monitor(); view.handle = handle; return view }
-    func updateNSView(_ nsView: Monitor, context: Context) { nsView.handle = handle }
+    func makeNSView(context: Context) -> Monitor {
+        let view = Monitor()
+        view.handle = handle
+        view.enabled = enabled
+        return view
+    }
+    func updateNSView(_ nsView: Monitor, context: Context) {
+        nsView.handle = handle
+        if nsView.enabled != enabled {
+            nsView.enabled = enabled
+            nsView.restart()
+        }
+    }
     static func dismantleNSView(_ nsView: Monitor, coordinator: ()) { nsView.stop() }
 }

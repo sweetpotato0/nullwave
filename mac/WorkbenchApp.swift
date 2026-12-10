@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import SwiftUI
 
-private enum StationDestination { case terminal, matrix, dashboard, files }
+private enum StationDestination: Equatable { case terminal, matrix, dashboard, files }
 private enum Layer { case settings, palette, newProject, prompts, wheel, sessionMenu, rename, handoff }
 
 private final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -289,8 +289,6 @@ private struct Desktop: View {
                                            layer = .sessionMenu
                                        })
                                 .frame(width: sideWidth)
-                                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(NWInk.edge))
                             StationColumnDivider(width: $projectIndexWidth, visibleWidth: sideWidth,
                                                  limits: limits, defaultWidth: 244, label: "调整项目与会话列表宽度")
                         }
@@ -311,8 +309,15 @@ private struct Desktop: View {
                 if let layer {
                     popup(layer, in: geometry.size)
                 }
+                // Initialize the radial launcher while the workspace is idle so the first
+                // project click can display its dial without paying the view construction cost.
+                OneAgentWheel(projectName: "", center: .zero, onSelect: { _ in }, onClose: {}, onNewNative: {}, keyboardEnabled: false)
+                    .frame(width: 1, height: 1)
+                    .opacity(0.001)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }.coordinateSpace(name: "oneDesktop")
-                .animation(.spring(response: 0.42, dampingFraction: 0.82), value: detail != nil)
+                .animation(.spring(response: 0.42, dampingFraction: 0.82), value: detail)
                 .oneUsageOverlay(enabled: layer == nil)
         }
         .background(WindowChrome()).ignoresSafeArea()
@@ -341,7 +346,7 @@ private struct Desktop: View {
         }
         .onExitCommand {
             if layer != nil { layer = nil }
-            else if detail != nil { detail = nil }
+            else if detail != nil { closeDetail() }
             else if filesOpen { navigate(.terminal) }
         }
     }
@@ -356,7 +361,8 @@ private struct Desktop: View {
             VStack(spacing: 0) {
                 if filesOpen {
                     StationInspector(workspace: workspace, changes: changes, state: inspectorState,
-                                     onClose: { navigate(.terminal) }, onReference: reference)
+                                     onClose: { navigate(.terminal) }, onReference: reference,
+                                     onReferenceRange: reference)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     OneTerminal(workspace: workspace, draft: draft, onNew: startThread, onOpen: chooseProject,
@@ -382,35 +388,40 @@ private struct Desktop: View {
     }
 
     @ViewBuilder private func detailOverlay(_ destination: StationDestination, in size: CGSize) -> some View {
-        let sidebarInset = sidebar ? CGFloat(projectIndexWidth) + 18 : 18
-        let panelWidth = min(700, max(390, size.width - sidebarInset - 24))
-        let panelX = size.width - panelWidth - 12
-        let panelY = 57.0
+        let limits: ClosedRange<CGFloat> = 176...max(176, min(540, size.width - 540))
+        let sidebarWidth = min(limits.upperBound, max(limits.lowerBound, CGFloat(projectIndexWidth)))
+        let sidebarEdge = sidebar ? 6 + sidebarWidth + 8 : 8
+        let panelWidth = max(320, size.width - sidebarEdge - 12)
+        let panelX = sidebarEdge
+        // Keep the detail sheet below the title bar with a small breathing gap.
+        // Its bottom inset gives the reverse transition visible space as it closes.
+        let panelY = 66.0
+        let panelBottom = 14.0
         let originX = min(1, max(0, (detailOrigin.x - panelX) / panelWidth))
-        let originY = min(1, max(0, (detailOrigin.y - panelY) / max(1, size.height - 78)))
+        let originY = min(1, max(0, (detailOrigin.y - panelY) / max(1, size.height - panelY - panelBottom)))
         Color.black.opacity(0.22)
             .ignoresSafeArea()
             .contentShape(Rectangle())
-            .onTapGesture { detail = nil }
+            .onTapGesture { closeDetail() }
             .transition(.opacity)
         HStack(spacing: 0) {
-            Spacer(minLength: 0)
             ZStack(alignment: .topTrailing) {
                 if destination == .matrix {
                     OneMatrix(shelf: shelf, workspace: workspace, onSelect: select, onNew: startThread,
-                              onReturn: { detail = nil })
+                              onReturn: closeDetail)
                 } else {
                     OneDashboard(shelf: shelf, workspace: workspace)
                 }
             }
             .frame(width: panelWidth,
-                   height: max(270, size.height - 78), alignment: .topLeading)
+                   height: max(270, size.height - panelY - panelBottom), alignment: .topLeading)
             .background(NWInk.panel, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(NWInk.edge))
             .shadow(color: .black.opacity(0.38), radius: 24, y: 12)
         }
-        .padding(.top, 57)
+        .padding(.top, panelY)
+        .padding(.leading, sidebarEdge)
         .padding(.trailing, 12)
         .padding(.bottom, 12)
         .transition(.scale(scale: 0.08, anchor: UnitPoint(x: originX, y: originY)).combined(with: .opacity))
@@ -588,17 +599,30 @@ private struct Desktop: View {
                 guard workspace.projectURL != nil else { return }
             }
             filesOpen = true
-        case .matrix, .dashboard: detail = target
+        case .matrix, .dashboard:
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+                detailOrigin = CGPoint(x: 0, y: 82)
+                detail = target
+            }
         }
     }
 
     private func toggleDetail(_ target: StationDestination, from point: CGPoint) {
         layer = nil
-        if detail == target {
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+            if detail == target {
+                detail = nil
+            } else {
+                detailOrigin = point
+                detail = target
+            }
+        }
+    }
+
+    private func closeDetail() {
+        guard detail != nil else { return }
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
             detail = nil
-        } else {
-            detailOrigin = point
-            detail = target
         }
     }
 
@@ -664,6 +688,28 @@ private struct Desktop: View {
         navigate(.terminal)
     }
 
+    private func reference(_ path: String, _ startLine: Int, _ endLine: Int) {
+        let reference = ComposerFileReference.range(path, startLine: startLine, endLine: endLine)
+        if let terminal = workspace.selectedSlot?.terminal {
+            if terminal.tool == .shell {
+                let quoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+                terminal.paste(" " + quoted + " ")
+            } else {
+                terminal.paste(" " + reference + " ")
+            }
+            navigate(.terminal)
+            return
+        }
+        let insert: (UUID) -> Void = { id in
+            let existing = drafts[id] ?? ""
+            let space = existing.last.map { $0.isWhitespace ? "" : " " } ?? ""
+            drafts[id] = existing + space + reference + " "
+        }
+        if let id = workspace.selectedID, !workspace.session.isReadOnly { insert(id) }
+        else { projectStarts.start(in: workspace, opened: insert) }
+        navigate(.terminal)
+    }
+
     private func launch() {
         guard !started else { return }; started = true
         let args = ProcessInfo.processInfo.arguments
@@ -709,10 +755,10 @@ private struct Desktop: View {
         case .codexCLI: launchTool(.codex)
         case .files:
             navigate(filesOpen ? .terminal : .files)
-        case .dashboard: detail = detail == .dashboard ? nil : .dashboard
-        case .matrix: detail = detail == .matrix ? nil : .matrix
+        case .dashboard: toggleDetail(.dashboard, from: CGPoint(x: 0, y: 82))
+        case .matrix: toggleDetail(.matrix, from: CGPoint(x: 0, y: 82))
         case .terminal:
-            detail = nil
+            closeDetail()
             navigate(.terminal)
         case .previousSession: stepSession(-1)
         case .nextSession: stepSession(1)

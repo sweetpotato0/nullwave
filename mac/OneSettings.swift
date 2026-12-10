@@ -63,63 +63,60 @@ struct OneSettings: View {
     var body: some View {
         GeometryReader { box in
             let width = min(880, max(1, box.size.width - 28))
-            HStack(alignment: .top, spacing: 0) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("设置").font(.system(size: 11, weight: .medium)).foregroundColor(subtle).padding(.horizontal, 9).padding(.bottom, 8)
-                    ForEach(SettingsCategory.allCases) { tab in
-                        Button {
-                            category = tab
-                            if tab == .agents { detect() }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: tab == .appearance ? "sparkles" : tab.icon).frame(width: 14)
-                                Text(tab.rawValue).fontWeight(category == tab ? .semibold : .regular)
-                                Spacer()
-                                if tab == .agents && scanned {
-                                    Text("\(installedTools.count)/\(WorkbenchTool.allCases.count)")
-                                        .font(.system(size: 10, design: .monospaced)).foregroundColor(subtle)
+            VStack(spacing: 0) {
+                ZStack(alignment: .trailing) {
+                    HStack(spacing: 7) {
+                        ForEach(SettingsCategory.allCases) { tab in
+                            Button {
+                                category = tab
+                                if tab == .agents { detect() }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: tab == .appearance ? "sparkles" : tab.icon)
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(tab.rawValue).fontWeight(category == tab ? .semibold : .regular)
+                                    if tab == .agents && scanned {
+                                        Text("\(installedTools.count)/\(WorkbenchTool.allCases.count)")
+                                            .font(.system(size: 10, design: .monospaced)).foregroundColor(subtle)
+                                    }
                                 }
-                            }.padding(.horizontal, 12).frame(height: 36)
-                                .background(category == tab ? accent.opacity(0.11) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
-                                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(category == tab ? accent.opacity(0.38) : .clear))
+                                .padding(.horizontal, 13).frame(height: 34)
+                                .background(category == tab ? accent.opacity(0.13) : Color.white.opacity(0.025),
+                                            in: Capsule())
+                                .overlay(Capsule().strokeBorder(category == tab ? accent.opacity(0.55) : Color.white.opacity(0.10)))
                                 .foregroundColor(category == tab ? NWInk.text : subtle)
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }
-                    Spacer()
-                    HStack(spacing: 8) {
-                        NullwaveMark().frame(width: 27,height: 27)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("NULLWAVE").font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                            Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"))
-                                .font(.system(size: 10, design: .monospaced)).foregroundColor(accent)
-                        }
-                        Spacer(minLength: 0)
-                    }.padding(9).background(accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
-                }.padding(.horizontal, 15).padding(.top, 19).padding(.bottom, 15)
-                    .frame(width: min(192, width * 0.25)).background(OneStyle.sidebar(previewTheme ?? theme))
-                Divider()
-                VStack(spacing: 0) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(category.rawValue).font(.system(size: 16, weight: .semibold))
-                            Text(category.caption).font(.system(size: 12)).foregroundColor(subtle)
-                        }
-                        Spacer()
-                        Button(action: onClose) { Image(systemName: "xmark").frame(width: 26, height: 26) }
-                            .buttonStyle(.plain).help("关闭设置").accessibilityLabel("关闭设置").keyboardShortcut(.cancelAction)
-                    }.padding(.horizontal, 24).frame(height: 80)
-                    Divider()
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
-                            switch category {
-                            case .appearance: appearance
-                            case .general: general
-                            case .agents: agents
+                                .contentShape(Capsule())
                             }
-                        }.padding(.horizontal, 24).padding(.vertical, 18).frame(maxWidth: .infinity, alignment: .leading)
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(category == tab ? .isSelected : [])
+                            .help(tab.caption)
+                        }
                     }
-                }.frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 9)
+                    Button(action: onClose) { Image(systemName: "xmark").frame(width: 26, height: 26) }
+                        .buttonStyle(.plain).help("关闭设置").accessibilityLabel("关闭设置").keyboardShortcut(.cancelAction)
+                        .padding(.trailing, 18)
+                }
+                .frame(height: 54)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        switch category {
+                        case .appearance: appearance
+                        case .general: general
+                        case .agents: agents
+                        }
+                    }
+                    .padding(.horizontal, 24).padding(.vertical, 18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack(spacing: 6) {
+                    Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"))
+                        .font(.system(size: 10, design: .monospaced)).foregroundColor(accent)
+                    Spacer(minLength: 0)
+                    Text("⌘, 打开设置").font(.system(size: 10)).foregroundColor(subtle)
+                }
+                .padding(.horizontal, 24).frame(height: 30)
             }
             .font(.system(size: 12)).foregroundColor(NWInk.text)
             .background(OneStyle.background(previewTheme ?? theme).brightness(-0.017))

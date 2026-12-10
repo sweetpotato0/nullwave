@@ -43,79 +43,75 @@ struct OneSidebar: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 8) {
             InsightDock(overviewOpen: overviewOpen, usageOpen: usageOpen,
                         onOverview: onOverview, onUsage: onUsage)
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 8) {
-                    Image(systemName: "square.stack.3d.up").font(.system(size: 14, weight: .semibold)).foregroundStyle(NWInk.green)
-                    Text("项目索引").font(.system(size: 16, weight: .bold))
-                    Spacer()
-                    Text(String(shelf.projects.count)).font(NWInk.mono(11)).foregroundStyle(NWInk.muted)
-                    Menu {
-                        Picker("列表缩放", selection: $zoomPercent) {
-                            ForEach([85, 100, 115, 130], id: \.self) { value in
-                                Text(verbatim: String(value) + "%").tag(value)
-                            }
-                        }.pickerStyle(.inline)
-                    } label: {
-                        Image(systemName: "textformat.size").font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(NWInk.muted).frame(width: 25, height: 23)
-                            .background(NWInk.raised, in: Capsule())
-                    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                        .accessibilityLabel("项目与会话列表缩放")
-                        .accessibilityValue(String(zoomPercent) + "%").help("调整项目与会话列表的字号和行高")
-                }
-                HStack(spacing: 5) {
-                    projectCommand("打开", action: .open, perform: onOpen)
-                    projectCommand("新建", action: .project, perform: onNew)
-                }
-            }.padding(.horizontal, 11).padding(.vertical, 13)
-            HStack(spacing: 7) {
-                Image(systemName: "line.3.horizontal.decrease").font(.system(size: 11))
-                TextField("筛选项目或会话", text: $search).textFieldStyle(.plain)
-                    .font(.system(size: 11)).accessibilityLabel("筛选项目或会话")
-                if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }
-            }.foregroundStyle(NWInk.muted).padding(.horizontal, 9).frame(height: 28)
-                .background(NWInk.base, in: Capsule()).overlay(Capsule().strokeBorder(NWInk.edge))
-                .padding(.horizontal, 14).padding(.bottom, 14)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    if shelf.projects.isEmpty {
-                        Text("尚未打开项目").foregroundStyle(NWInk.muted)
-                            .font(.system(size: 12)).padding(16)
-                    }
-                    ForEach(ordered, id: \.projectURL) { owner in
-                        if let url = owner.projectURL {
-                            let rows = entries(owner)
-                            let match = search.isEmpty || url.lastPathComponent.localizedStandardContains(search)
-                            let filtered = match ? rows : rows.filter { title($0, owner).localizedStandardContains(search) }
-                            if match || !filtered.isEmpty { project(url, owner, filtered) }
-                        }
-                    }
-                }.padding(.horizontal, 6).padding(.vertical, 3)
-            }
-            if !workspace.slots.isEmpty {
-                NWInk.edge.frame(height: 1)
-                HStack(spacing: 4) {
-                    stepButton(.previousSession, direction: -1)
-                    Spacer(minLength: 1)
-                    stepButton(.nextSession, direction: 1)
-                }.padding(.horizontal, 10).frame(height: 35)
-                    .disabled(workspace.slots.count < 2).opacity(workspace.slots.count < 2 ? 0.56 : 1)
-            }
-        }.foregroundStyle(NWInk.text).background(NWInk.panel)
-    }
 
-    private func projectCommand(_ title: String, action: Action, perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
-            HStack(spacing: 3) {
-                Text(title).font(.system(size: 11, weight: .medium))
-                Spacer(minLength: 0)
-                StationKeycap(text: action.shortcut)
-            }.padding(.horizontal, 5).frame(maxWidth: .infinity).frame(height: 26)
-                .background(NWInk.raised, in: RoundedRectangle(cornerRadius: 7)).contentShape(Rectangle())
-        }.buttonStyle(StationInteraction(tint: NWInk.cyan)).help(action.title + "  " + action.shortcut)
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "square.stack.3d.up").font(.system(size: 14, weight: .semibold)).foregroundStyle(NWInk.green)
+                        Text("项目索引").font(.system(size: 16, weight: .bold))
+                        Spacer()
+                        Text(String(shelf.projects.count)).font(NWInk.mono(11)).foregroundStyle(NWInk.muted)
+                        Menu {
+                            Picker("列表缩放", selection: $zoomPercent) {
+                                ForEach([85, 100, 115, 130], id: \.self) { value in
+                                    Text(verbatim: String(value) + "%").tag(value)
+                                }
+                            }.pickerStyle(.inline)
+                        } label: {
+                            Image(systemName: "textformat.size").font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(NWInk.muted).frame(width: 25, height: 23)
+                                .background(NWInk.raised, in: Capsule())
+                        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                            .accessibilityLabel("项目与会话列表缩放")
+                            .accessibilityValue(String(zoomPercent) + "%").help("调整项目与会话列表的字号和行高")
+                        ChromeButton(symbol: "folder.badge.plus", label: "新建项目  " + Action.project.shortcut,
+                                     action: onNew)
+                    }
+                }.padding(.horizontal, 11).padding(.vertical, 13)
+                HStack(spacing: 7) {
+                    Image(systemName: "line.3.horizontal.decrease").font(.system(size: 11))
+                    TextField("筛选项目或会话", text: $search).textFieldStyle(.plain)
+                        .font(.system(size: 11)).accessibilityLabel("筛选项目或会话")
+                    if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }
+                }.foregroundStyle(NWInk.muted).padding(.horizontal, 9).frame(height: 28)
+                    .background(NWInk.base, in: Capsule()).overlay(Capsule().strokeBorder(NWInk.edge))
+                    .padding(.horizontal, 14).padding(.bottom, 14)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        if shelf.projects.isEmpty {
+                            Text("尚未打开项目").foregroundStyle(NWInk.muted)
+                                .font(.system(size: 12)).padding(16)
+                        }
+                        ForEach(ordered, id: \.projectURL) { owner in
+                            if let url = owner.projectURL {
+                                let rows = entries(owner)
+                                let match = search.isEmpty || url.lastPathComponent.localizedStandardContains(search)
+                                let filtered = match ? rows : rows.filter { title($0, owner).localizedStandardContains(search) }
+                                if match || !filtered.isEmpty { project(url, owner, filtered) }
+                            }
+                        }
+                    }.padding(.horizontal, 6).padding(.vertical, 3)
+                }
+                if !workspace.slots.isEmpty {
+                    Divider().overlay(NWInk.edge)
+                    HStack(spacing: 4) {
+                        stepButton(.previousSession, direction: -1)
+                        Spacer(minLength: 1)
+                        stepButton(.nextSession, direction: 1)
+                    }.padding(.horizontal, 10).frame(height: 35)
+                        .disabled(workspace.slots.count < 2).opacity(workspace.slots.count < 2 ? 0.56 : 1)
+                }
+            }
+            .background(NWInk.panel, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(NWInk.edge.opacity(0.82)))
+        }
+        .padding(6)
+        .foregroundStyle(NWInk.text)
+        .background(NWInk.base.opacity(0.66))
     }
 
     private func stepButton(_ action: Action, direction: Int) -> some View {
@@ -263,19 +259,13 @@ private struct InsightDock: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 14) {
             insightButton(symbol: "square.3.layers.3d", label: "会话总览  ⇧⌘M", active: overviewOpen, action: onOverview)
             insightButton(symbol: "chart.xyaxis.line", label: "用量分析  ⇧⌘U", active: usageOpen, action: onUsage)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12).padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(NWInk.base.opacity(0.72))
-                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(NWInk.edge.opacity(0.8)))
-        )
-        .padding(.horizontal, 7).padding(.top, 7).padding(.bottom, 3)
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .frame(minHeight: 76)
         .onAppear {
             guard !reduceMotion else { return }
             withAnimation(.linear(duration: 9).repeatForever(autoreverses: false)) { rotation = 360 }
@@ -291,7 +281,7 @@ private struct InsightDock: View {
             } label: {
                 Image(systemName: symbol)
                     .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 30, height: 28)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .foregroundStyle(active ? NWInk.base : NWInk.text)
                     .background(active ? NWInk.green : NWInk.raised, in: Capsule())
                     .overlay {
@@ -306,7 +296,14 @@ private struct InsightDock: View {
                     .contentShape(Capsule())
             }
         }
-        .frame(width: 30, height: 28)
+        .frame(width: 62, height: 52)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(NWInk.base.opacity(active ? 0.88 : 0.72))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(active ? NWInk.green.opacity(0.65) : NWInk.edge.opacity(0.9)))
+        )
+        .shadow(color: active ? NWInk.green.opacity(0.24) : NWInk.cyan.opacity(0.10), radius: active ? 11 : 5)
         .buttonStyle(StationInteraction(tint: active ? NWInk.green : NWInk.cyan, radius: 14))
         .accessibilityLabel(label)
         .accessibilityAddTraits(active ? .isSelected : [])

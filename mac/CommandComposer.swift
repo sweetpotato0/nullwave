@@ -10,6 +10,12 @@ enum ComposerFileReference {
         return "@" + path
     }
 
+    static func range(_ path: String, startLine: Int, endLine: Int) -> String {
+        let start = max(1, startLine)
+        let end = max(start, endLine)
+        return text(path) + "#L\(start)-L\(end)"
+    }
+
     static func mentions(in text: String, selected: [String: InlineSkill]) -> [InlineSkill] {
         selected.compactMap { token, entry in
             var range = text.startIndex..<text.endIndex

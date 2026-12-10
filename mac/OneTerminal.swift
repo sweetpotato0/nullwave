@@ -11,6 +11,7 @@ private enum TerminalInk {
     static let line = NWInk.edge
     static let prompt = OneStyle.ink(0x18221a)
     static let input = NWInk.panel
+    static let panel = NWInk.panel
 }
 
 private struct NativeTerminalType: EnvironmentKey {
@@ -1021,21 +1022,21 @@ struct OneMatrix: View {
                             }
                         }.font(.system(size: 14, weight: .semibold)).padding(.bottom, 12)
                         Rectangle().fill(TerminalInk.line).frame(height: 1)
-                        ForEach(owner.slots) { slot in
-                            MatrixChannel(slot: slot, selected: owner === workspace && slot.id == workspace.selectedID) {
-                                shelf.activate(owner)
-                                onSelect(slot.id)
-                            }
-                            Rectangle().fill(TerminalInk.line).frame(height: 1)
-                        }
                         let liveIDs = Set(owner.slots.compactMap(\.nativeID))
-                        ForEach(owner.history.filter { !liveIDs.contains($0.id) }) { thread in
-                            MatrixHistoryChannel(thread: thread, title: owner.displayTitle(for: thread)) {
-                                shelf.activate(owner)
-                                owner.resumeThread(thread.id)
-                                onReturn()
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 430), spacing: 18)], spacing: 18) {
+                            ForEach(owner.slots) { slot in
+                                MatrixChannel(slot: slot, selected: owner === workspace && slot.id == workspace.selectedID) {
+                                    shelf.activate(owner)
+                                    onSelect(slot.id)
+                                }
                             }
-                            Rectangle().fill(TerminalInk.line).frame(height: 1)
+                            ForEach(owner.history.filter { !liveIDs.contains($0.id) }) { thread in
+                                MatrixHistoryChannel(thread: thread, title: owner.displayTitle(for: thread)) {
+                                    shelf.activate(owner)
+                                    owner.resumeThread(thread.id)
+                                    onReturn()
+                                }
+                            }
                         }
                     }
                 }
@@ -1055,32 +1056,52 @@ private struct MatrixHistoryChannel: View {
     let thread: SessionThread
     let title: String
     let open: () -> Void
+    @State private var hovered = false
+
+    private var tilt: Double {
+        let value = abs(thread.id.hashValue % 5) - 2
+        return Double(value) * 0.65
+    }
 
     var body: some View {
         Button(action: open) {
-            HStack(spacing: 12) {
-                Capsule().fill(.clear).frame(width: 2, height: 32)
-                Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(TerminalInk.subtle)
-                VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 13) {
+                HStack(spacing: 9) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(TerminalInk.subtle)
                     Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                    Text(thread.model ?? "Codex")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(TerminalInk.subtle)
+                    Spacer(minLength: 4)
+                    Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
                 }
-                Spacer(minLength: 8)
-                if let date = thread.updatedAt {
-                    Text(date, style: .relative)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(TerminalInk.subtle)
+                Text(thread.model ?? "Codex")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(TerminalInk.subtle)
+                Spacer(minLength: 0)
+                HStack {
+                    Text("历史会话").font(.system(size: 10, weight: .medium)).foregroundStyle(TerminalInk.subtle)
+                    Spacer()
+                    if let date = thread.updatedAt {
+                        Text(date, style: .relative)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(TerminalInk.subtle)
+                    }
                 }
-                Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
             }
-            .frame(height: 48)
+            .padding(16)
+            .frame(minHeight: 148, alignment: .topLeading)
+            .background(TerminalInk.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(MatrixOrbit(tint: TerminalInk.subtle, phase: hovered ? 0.8 : 0.28)
+                .padding(-5).allowsHitTesting(false))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(hovered ? TerminalInk.text.opacity(0.65) : TerminalInk.line, lineWidth: hovered ? 1.1 : 0.8))
+            .shadow(color: hovered ? TerminalInk.subtle.opacity(0.22) : .black.opacity(0.22), radius: hovered ? 18 : 8, y: 7)
+            .rotationEffect(.degrees(hovered ? 0 : tilt))
+            .scaleEffect(hovered ? 1.015 : 1)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MatrixCardPressStyle())
+        .onHover { hovered = $0 }
     }
 }
 
@@ -1089,6 +1110,11 @@ private struct MatrixChannel: View {
     let selected: Bool
     let open: () -> Void
     @State private var hovered = false
+
+    private var tilt: Double {
+        let value = abs(slot.id.uuidString.hashValue % 5) - 2
+        return Double(value) * 0.65
+    }
 
     private var state: String {
         slot.terminal?.statusText ?? slot.claude?.statusText ?? slot.phase.terminalLabel
@@ -1110,22 +1136,65 @@ private struct MatrixChannel: View {
 
     var body: some View {
         Button(action: open) {
-            HStack(spacing: 12) {
-                Capsule().fill(selected ? TerminalInk.green : .clear).frame(width: 2, height: 32)
-                OneToolGlyph(tool: slot.tool, size: 22)
-                VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 13) {
+                HStack(spacing: 9) {
+                    OneToolGlyph(tool: slot.tool, size: 22)
                     Text(slot.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                    Text(verbatim: latest.flatMap { $0.isEmpty ? nil : String($0.prefix(180)) } ?? slot.tool.title)
-                        .lineLimit(1).font(.system(size: 11, design: .monospaced)).foregroundStyle(TerminalInk.subtle)
+                    Spacer(minLength: 4)
+                    Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
                 }
-                Spacer(minLength: 8)
-                Circle().fill(tint).frame(width: 5, height: 5)
-                Text(state).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(tint)
-                Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
+                Text(verbatim: latest.flatMap { $0.isEmpty ? nil : String($0.prefix(180)) } ?? slot.tool.title)
+                    .lineLimit(2).font(.system(size: 11, design: .monospaced)).foregroundStyle(TerminalInk.subtle)
+                Spacer(minLength: 0)
+                HStack(spacing: 7) {
+                    Circle().fill(tint).frame(width: 5, height: 5)
+                    Text(state).font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(tint)
+                    Spacer()
+                    if let model = slot.claude?.model ?? slot.session.model {
+                        Text(model).font(.system(size: 10, design: .monospaced)).foregroundStyle(TerminalInk.subtle).lineLimit(1)
+                    }
+                }
             }
-            .padding(.trailing, 12).frame(height: 66)
-            .background(TerminalInk.green.opacity(hovered ? 0.07 : selected ? 0.03 : 0), in: RoundedRectangle(cornerRadius: 9))
+            .padding(16)
+            .frame(minHeight: 148, alignment: .topLeading)
+            .background(TerminalInk.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(MatrixOrbit(tint: tint, phase: selected ? 1 : hovered ? 0.72 : 0.2)
+                .padding(-5).allowsHitTesting(false))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(selected ? tint.opacity(0.9) : hovered ? tint.opacity(0.65) : TerminalInk.line,
+                              lineWidth: selected || hovered ? 1.2 : 0.8))
+            .shadow(color: tint.opacity(hovered ? 0.24 : selected ? 0.14 : 0.04), radius: hovered ? 18 : 8, y: 7)
+            .rotationEffect(.degrees(hovered ? 0 : tilt))
+            .scaleEffect(hovered ? 1.015 : 1)
             .contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover { hovered = $0 }
+        }
+        .buttonStyle(MatrixCardPressStyle())
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct MatrixOrbit: View {
+    let tint: Color
+    let phase: Double
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: reduceMotion ? nil : 0.08)) { context in
+            let seconds = context.date.timeIntervalSinceReferenceDate
+            let rotation = reduceMotion ? phase * 360 : seconds * 34 + phase * 360
+            RoundedRectangle(cornerRadius: 17, style: .continuous)
+                .strokeBorder(
+                    AngularGradient(colors: [tint.opacity(0), tint.opacity(0.85), tint.opacity(0.08), tint.opacity(0)],
+                                    center: .center, angle: .degrees(rotation)),
+                    lineWidth: 2
+                )
+                .shadow(color: tint.opacity(0.32), radius: 7)
+        }
+    }
+}
+
+private struct MatrixCardPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.78 : 1)
     }
 }

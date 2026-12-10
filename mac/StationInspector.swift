@@ -19,12 +19,13 @@ struct StationInspector: View {
     let state: StationInspectorState
     let onClose: () -> Void
     let onReference: (String) -> Void
+    let onReferenceRange: (String, Int, Int) -> Void
 
     var body: some View {
         if let project = workspace.projectURL {
             OneFiles(project: project, changes: changes, browser: state.files(for: project),
                      referenceTarget: workspace.selectedSlot?.tool.title ?? "Codex",
-                     onClose: onClose, onReference: onReference)
+                     onClose: onClose, onReference: onReference, onReferenceRange: onReferenceRange)
                 .id(project)
         }
     }
