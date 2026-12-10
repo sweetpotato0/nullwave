@@ -62,11 +62,26 @@ final class Workspace: ObservableObject {
     private var sequence = 0
     private var pendingRestore: SavedProject?
     private var previousNativeSelection: String?
+    private var uiUpdateScheduled = false
+
+    // Child sessions can publish many times while a streamed response or PTY
+    // output is arriving. Coalesce those notifications into one SwiftUI
+    // invalidation per main run-loop turn so sidebar, top bar, and terminal do
+    // not all rebuild for every packet.
+    private func scheduleUIUpdate() {
+        guard !uiUpdateScheduled else { return }
+        uiUpdateScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.uiUpdateScheduled = false
+            self.objectWillChange.send()
+        }
+    }
 
     init() {
         browser.historyDidLoad = { [weak self] rows in self?.restoreTabs(from: rows) }
         browserObserver = browser.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
+            self?.scheduleUIUpdate()
         }
     }
 
@@ -194,7 +209,7 @@ final class Workspace: ObservableObject {
         let slot = WorkspaceSlot(id: id, session: Session(), target: nil, sequence: sequence,
                                  terminal: terminal, customTitle: name)
         slots.append(slot)
-        observers[id] = terminal.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        observers[id] = terminal.objectWillChange.sink { [weak self] _ in self?.scheduleUIUpdate() }
         if select { selectSlot(id) }
         terminal.start(initialPrompt: initialPrompt, restoring: restoring)
         return id
@@ -228,7 +243,7 @@ final class Workspace: ObservableObject {
         let claude = ClaudeSession(projectURL: projectURL, resumeID: sessionID)
         slots.append(WorkspaceSlot(id: spec.id, session: Session(), target: nil, sequence: sequence,
                                    claude: claude, customTitle: spec.name))
-        observers[spec.id] = claude.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        observers[spec.id] = claude.objectWillChange.sink { [weak self] _ in self?.scheduleUIUpdate() }
     }
 
     func newCodexSession(whenReady action: @escaping (Session) -> Void) {
@@ -285,9 +300,7 @@ final class Workspace: ObservableObject {
         let slot = WorkspaceSlot(id: UUID(), session: client, target: target, sequence: sequence)
         slots.append(slot)
         if select { selectSlot(slot.id) }
-        observers[slot.id] = client.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }
+        observers[slot.id] = client.objectWillChange.sink { [weak self] _ in self?.scheduleUIUpdate() }
         client.openProject(projectURL, destination: target.map(SessionDestination.resume) ?? .newThread)
     }
 
