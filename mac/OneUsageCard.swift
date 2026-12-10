@@ -260,7 +260,7 @@ struct OneUsageBadge: View {
         Button { visible.toggle() } label: {
             HStack(spacing: 6) {
                 Circle().fill(tint).frame(width: 6, height: 6)
-                Image(systemName: "command").foregroundStyle(CardInk.body)
+                OneToolGlyph(tool: .codex, size: 15).foregroundStyle(CardInk.body)
                 Text(verbatim: modelOverride ?? data.model ?? "Codex").font(.system(size: 13, weight: .bold)).truncationMode(.tail)
                 if let effort = data.effort {
                     Text(verbatim: effort.uppercased()).font(.system(size: 9, weight: .bold))
@@ -342,7 +342,7 @@ private struct OneUsageCard: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: "command").font(.system(size: 17, weight: .semibold)).frame(width: 32, height: 32)
+                OneToolGlyph(tool: .codex, size: 20).frame(width: 32, height: 32)
                     .background(CardInk.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(CardInk.blue.opacity(0.48)))
                 VStack(alignment: .leading, spacing: 4) {

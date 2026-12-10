@@ -19,11 +19,14 @@ struct OneToolGlyph: View {
     private var symbol: String {
         switch tool {
         case .claude: return "sun.max.fill"
-        case .codex: return "command"
-        case .shell: return "terminal"
-        case .kimi: return "moon.fill"
-        case .grok: return "bolt"
-        case .antigravity: return "triangle"
+        // SF Symbols keep the tool marks consistent everywhere in the app.
+        // Codex uses the platform asterisk mark everywhere its identity is
+        // shown, which stays crisp at both sidebar and overview sizes.
+        case .codex: return "asterisk"
+        case .shell: return "terminal.fill"
+        case .kimi: return "moon.stars.fill"
+        case .grok: return "bolt.fill"
+        case .antigravity: return "triangle.fill"
         }
     }
 
@@ -197,7 +200,10 @@ struct OneAgentWheel: View {
                 Text(verbatim: projectName).font(NWInk.mono(9, .medium)).foregroundStyle(NWInk.muted)
                     .lineLimit(1).truncationMode(.middle).frame(width: 72)
                 if onNewNative != nil {
-                    Label("Codex", systemImage: "plus").font(.system(size: 13, weight: .bold))
+                    HStack(spacing: 6) {
+                        OneToolGlyph(tool: .codex, size: 15)
+                        Text("Codex").font(.system(size: 13, weight: .bold))
+                    }
                     Text(verbatim: Action.new.shortcut).font(NWInk.mono(10, .semibold))
                         .foregroundStyle(activeTint)
                 } else {

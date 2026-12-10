@@ -505,7 +505,7 @@ struct OneDashboard: View {
 
     private var menus: some View {
         HStack(spacing: 6) {
-            Label("Codex", systemImage: "terminal").dashControl()
+            HStack(spacing: 6) { OneToolGlyph(tool: .codex, size: 14); Text("Codex") }.dashControl()
             Menu {
                 Button("全部项目") { filterProject = nil }
                 ForEach(shelf.projects, id: \.projectURL) { owner in

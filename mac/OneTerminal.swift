@@ -412,7 +412,9 @@ private struct LiveTerminal: View {
                     HStack {
                         Button("重试写入连接") { session.retryWriting() }
                             .disabled(!session.canNavigate)
-                        Button("新建 Codex 会话", action: onNew).disabled(!canOpenThread)
+                        Button(action: onNew) {
+                            HStack(spacing: 6) { OneToolGlyph(tool: .codex, size: 15); Text("新建 Codex 会话") }
+                        }.disabled(!canOpenThread)
                     }.controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
@@ -1023,7 +1025,7 @@ struct OneMatrix: View {
                         }.font(.system(size: 14, weight: .semibold)).padding(.bottom, 12)
                         Rectangle().fill(TerminalInk.line).frame(height: 1)
                         let liveIDs = Set(owner.slots.compactMap(\.nativeID))
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 430), spacing: 18)], spacing: 18) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 360, maximum: 560), spacing: 22)], spacing: 22) {
                             ForEach(owner.slots) { slot in
                                 MatrixChannel(slot: slot, selected: owner === workspace && slot.id == workspace.selectedID) {
                                     shelf.activate(owner)
@@ -1041,7 +1043,10 @@ struct OneMatrix: View {
                     }
                 }
                 Button(action: onNew) {
-                    Label("新建 Codex 会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))
+                    HStack(spacing: 7) {
+                        OneToolGlyph(tool: .codex, size: 16)
+                        Text("新建 Codex 会话").font(.system(size: 13, weight: .semibold))
+                    }
                         .padding(.horizontal, 12).frame(height: 35)
                 }
                 .buttonStyle(SignalLaunchStyle()).disabled(!workspace.canOpenThread)
@@ -1074,10 +1079,8 @@ private struct MatrixHistoryChannel: View {
                     Spacer(minLength: 4)
                     Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
                 }
-                Text(thread.model ?? "Codex")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(TerminalInk.subtle)
-                Spacer(minLength: 0)
+                MatrixPreviewLines(lines: ["历史会话", thread.model ?? "Codex", title], tint: TerminalInk.subtle)
+                Spacer(minLength: 3)
                 HStack {
                     Text("历史会话").font(.system(size: 10, weight: .medium)).foregroundStyle(TerminalInk.subtle)
                     Spacer()
@@ -1089,7 +1092,7 @@ private struct MatrixHistoryChannel: View {
                 }
             }
             .padding(16)
-            .frame(minHeight: 148, alignment: .topLeading)
+            .frame(minHeight: 238, alignment: .topLeading)
             .background(TerminalInk.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(MatrixOrbit(tint: TerminalInk.subtle, phase: hovered ? 0.8 : 0.28)
                 .padding(-5).allowsHitTesting(false))
@@ -1143,9 +1146,8 @@ private struct MatrixChannel: View {
                     Spacer(minLength: 4)
                     Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
                 }
-                Text(verbatim: latest.flatMap { $0.isEmpty ? nil : String($0.prefix(180)) } ?? slot.tool.title)
-                    .lineLimit(2).font(.system(size: 11, design: .monospaced)).foregroundStyle(TerminalInk.subtle)
-                Spacer(minLength: 0)
+                MatrixPreviewLines(lines: previewLines, tint: tint)
+                Spacer(minLength: 3)
                 HStack(spacing: 7) {
                     Circle().fill(tint).frame(width: 5, height: 5)
                     Text(state).font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(tint)
@@ -1156,7 +1158,7 @@ private struct MatrixChannel: View {
                 }
             }
             .padding(16)
-            .frame(minHeight: 148, alignment: .topLeading)
+            .frame(minHeight: 238, alignment: .topLeading)
             .background(TerminalInk.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(MatrixOrbit(tint: tint, phase: selected ? 1 : hovered ? 0.72 : 0.2)
                 .padding(-5).allowsHitTesting(false))
@@ -1170,6 +1172,59 @@ private struct MatrixChannel: View {
         }
         .buttonStyle(MatrixCardPressStyle())
         .onHover { hovered = $0 }
+    }
+
+    private var previewLines: [String] {
+        if let tty = slot.terminal {
+            let lines = tty.preview
+                .split(whereSeparator: \.isNewline)
+                .suffix(5)
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return lines.isEmpty ? [slot.tool.title, "等待输出…"] : lines
+        }
+        let lines = slot.messages
+            .suffix(5)
+            .map { message in
+                let prefix = message.role == "user" ? "› " : "• "
+                let text = message.text.replacingOccurrences(of: "\n", with: " ")
+                return prefix + String(text.prefix(120))
+            }
+            .filter { $0.count > 2 }
+        return lines.isEmpty ? [slot.tool.title, "等待第一条消息…"] : lines
+    }
+}
+
+private struct MatrixPreviewLines: View {
+    let lines: [String]
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                Circle().fill(TerminalInk.pink.opacity(0.75)).frame(width: 6, height: 6)
+                Circle().fill(TerminalInk.amber.opacity(0.75)).frame(width: 6, height: 6)
+                Circle().fill(tint.opacity(0.9)).frame(width: 6, height: 6)
+                Spacer()
+            }
+            ForEach(Array(lines.prefix(5).enumerated()), id: \.offset) { index, line in
+                Text(verbatim: line)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(index == lines.count - 1 ? tint.opacity(0.95) : TerminalInk.subtle)
+            }
+            if lines.count < 3 {
+                ForEach(0..<(3 - lines.count), id: \.self) { _ in
+                    Text(verbatim: " ")
+                        .font(.system(size: 11, design: .monospaced))
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(TerminalInk.input.opacity(0.34), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(TerminalInk.line.opacity(0.72)))
     }
 }
 

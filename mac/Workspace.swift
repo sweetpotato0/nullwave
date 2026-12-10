@@ -108,7 +108,10 @@ final class Workspace: ObservableObject {
             if spec.tool == .claude, spec.presentation != .console, let id = spec.sessionID, UUID(uuidString: id) != nil {
                 restoreClaudeTranscript(spec, sessionID: id)
             } else {
-                openTerminal(spec.tool, id: spec.id, name: spec.name, select: false, restoring: true)
+                // Restored terminals are live workspace items. Start them as
+                // soon as the project is available so their rows never sit in
+                // a manual "waiting to launch" state.
+                openTerminal(spec.tool, id: spec.id, name: spec.name, select: false, restoring: false)
             }
         }
         if let chosen = saved.selectedTerminal { selectSlot(chosen) }
@@ -289,9 +292,14 @@ final class Workspace: ObservableObject {
     }
 
     func selectSlot(_ id: UUID) {
-        guard slots.contains(where: { $0.id == id }) else { return }
+        guard let slot = slots.first(where: { $0.id == id }) else { return }
         previousNativeSelection = selectedSlot?.nativeID ?? previousNativeSelection
         selectedID = id
+        // A restored terminal from an older saved layout may still carry the
+        // pre-launch marker. Selecting it should attach immediately.
+        if let terminal = slot.terminal, terminal.statusText == "等待启动" {
+            terminal.start()
+        }
     }
 
     func closeSlot(_ id: UUID) {

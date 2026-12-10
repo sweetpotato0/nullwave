@@ -44,7 +44,7 @@ enum Action: String, CaseIterable {
         switch self {
         case .open: return "folder"
         case .project: return "folder.badge.plus"
-        case .new: return "camera.aperture"
+        case .new: return "sparkles"
         case .newClaude: return "sparkle"
         case .newShell: return "terminal"
         case .codexCLI: return "chevron.left.forwardslash.chevron.right"
@@ -391,12 +391,15 @@ private struct Desktop: View {
         let limits: ClosedRange<CGFloat> = 176...max(176, min(540, size.width - 540))
         let sidebarWidth = min(limits.upperBound, max(limits.lowerBound, CGFloat(projectIndexWidth)))
         let sidebarEdge = sidebar ? 6 + sidebarWidth + 8 : 8
-        let panelWidth = max(320, size.width - sidebarEdge - 12)
+        // The detail surface owns the complete work area. Extending it to the
+        // window edge avoids a visible strip of the terminal behind usage and
+        // overview panels.
+        let panelWidth = max(320, size.width - sidebarEdge)
         let panelX = sidebarEdge
-        // Keep the detail sheet below the title bar with a small breathing gap.
-        // Its bottom inset gives the reverse transition visible space as it closes.
-        let panelY = 66.0
-        let panelBottom = 14.0
+        // The title bar and the workbench's five point body inset end at 54pt.
+        // Starting there makes the sheet line up with the right work area.
+        let panelY = 54.0
+        let panelBottom = 0.0
         let originX = min(1, max(0, (detailOrigin.x - panelX) / panelWidth))
         let originY = min(1, max(0, (detailOrigin.y - panelY) / max(1, size.height - panelY - panelBottom)))
         Color.black.opacity(0.22)
@@ -415,15 +418,16 @@ private struct Desktop: View {
             }
             .frame(width: panelWidth,
                    height: max(270, size.height - panelY - panelBottom), alignment: .topLeading)
-            .background(NWInk.panel, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            // Use a rectangular fill so the overlay fully covers the work area
+            // at every corner. Keep the rounded border as a visual treatment.
+            .background(NWInk.panel)
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(NWInk.edge))
             .shadow(color: .black.opacity(0.38), radius: 24, y: 12)
         }
         .padding(.top, panelY)
         .padding(.leading, sidebarEdge)
-        .padding(.trailing, 12)
-        .padding(.bottom, 12)
+        .padding(.trailing, 0)
+        .padding(.bottom, 0)
         .transition(.scale(scale: 0.08, anchor: UnitPoint(x: originX, y: originY)).combined(with: .opacity))
     }
 
@@ -840,7 +844,7 @@ private struct Palette: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
-                Image(systemName: "command").font(.system(size: 15, weight: .medium)).foregroundColor(popBlue)
+                OneToolGlyph(tool: .codex, size: 17).foregroundColor(popBlue)
                 PaletteSearch(query: $query, move: move, execute: execute, close: close)
                 badge("\(choices.count)")
             }.padding(.horizontal, 16).frame(height: 47)
@@ -1029,7 +1033,7 @@ private struct ProjectLauncher: View {
             }.font(.system(size: 11)).foregroundColor(popMuted).padding(.top, 6)
             Text("启动工具").font(.system(size: 11, weight: .medium)).foregroundColor(popMuted).padding(.top, 14)
             VStack(spacing: 5) {
-                Image(systemName: "camera.aperture").font(.system(size: 16))
+                OneToolGlyph(tool: .codex, size: 19)
                 Text("Codex").font(.system(size: 10, weight: .medium))
             }.frame(width: 52, height: 50)
                 .background(popBlue.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))

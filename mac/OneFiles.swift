@@ -92,7 +92,9 @@ private enum FileBrowserIO {
             let name = withUnsafeBytes(of: &entry.pointee.d_name) {
                 String(bytes: $0.prefix(while: { $0 != 0 }), encoding: .utf8)
             }
-            guard let name, name != ".", name != "..", name != ".git" else { continue }
+            // Keep dot files in the model. The view filters them until the eye
+            // control is enabled, which also makes `.git` browsable on demand.
+            guard let name, name != ".", name != ".." else { continue }
             var info = stat()
             guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
             entries.append(FileEntry(path: relative.isEmpty ? name : relative + "/" + name, name: name,
@@ -539,10 +541,6 @@ struct OneFiles: View {
                 tool(includeHidden ? "eye.fill" : "eye", "显示或隐藏点文件") { includeHidden.toggle() }
                 tool("arrow.clockwise", "刷新文件和改动") { refresh() }
             }
-            .padding(3)
-            .background(palette.muted.opacity(0.065), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(palette.muted.opacity(0.2)))
         }
         .padding(.horizontal, 7).padding(.vertical, 6)
         .frame(height: 42)

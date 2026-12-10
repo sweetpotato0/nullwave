@@ -241,7 +241,10 @@ struct OneSidebar: View {
                 }
                 Spacer(minLength: 2)
                 if selected { Image(systemName: "chevron.right").font(NWInk.mono(10)).foregroundStyle(NWInk.green) }
-            }.padding(.horizontal, 8).frame(height: 43 * scale)
+            }
+            .padding(.leading, 27 * scale)
+            .padding(.trailing, 8)
+            .frame(height: 43 * scale)
                 .background(selected ? NWInk.green.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
                 .overlay(alignment: .leading) { if selected { Capsule().fill(NWInk.green).frame(width: 2, height: 21 * scale) } }
                 .contentShape(RoundedRectangle(cornerRadius: 7))
@@ -259,13 +262,18 @@ private struct InsightDock: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 17) {
             insightButton(symbol: "square.3.layers.3d", label: "会话总览  ⇧⌘M", active: overviewOpen, action: onOverview)
             insightButton(symbol: "chart.xyaxis.line", label: "用量分析  ⇧⌘U", active: usageOpen, action: onUsage)
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
-        .frame(minHeight: 76)
+        .padding(.horizontal, 15).padding(.vertical, 11)
+        .frame(maxWidth: .infinity, minHeight: 78, alignment: .center)
+        .background(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(NWInk.panel.opacity(0.84))
+                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(NWInk.edge.opacity(0.9)))
+        )
         .onAppear {
             guard !reduceMotion else { return }
             withAnimation(.linear(duration: 9).repeatForever(autoreverses: false)) { rotation = 360 }
@@ -280,31 +288,25 @@ private struct InsightDock: View {
                 action(CGPoint(x: frame.midX, y: frame.midY))
             } label: {
                 Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .semibold))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 50, height: 50)
                     .foregroundStyle(active ? NWInk.base : NWInk.text)
-                    .background(active ? NWInk.green : NWInk.raised, in: Capsule())
+                    .background(active ? NWInk.green : NWInk.raised, in: Circle())
                     .overlay {
-                        Capsule().strokeBorder(
+                        Circle().strokeBorder(
                             AngularGradient(colors: [NWInk.green, NWInk.cyan, NWInk.green], center: .center,
                                             angle: .degrees(rotation)),
-                            lineWidth: active ? 1.5 : 0.9
+                            lineWidth: active ? 1.4 : 0.85
                         )
                     }
                     .shadow(color: active ? NWInk.green.opacity(0.36) : NWInk.cyan.opacity(0.12),
                             radius: active ? 9 : 4)
-                    .contentShape(Capsule())
+                    .contentShape(Circle())
             }
         }
-        .frame(width: 62, height: 52)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(NWInk.base.opacity(active ? 0.88 : 0.72))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(active ? NWInk.green.opacity(0.65) : NWInk.edge.opacity(0.9)))
-        )
+        .frame(width: 50, height: 50)
         .shadow(color: active ? NWInk.green.opacity(0.24) : NWInk.cyan.opacity(0.10), radius: active ? 11 : 5)
-        .buttonStyle(StationInteraction(tint: active ? NWInk.green : NWInk.cyan, radius: 14))
+        .buttonStyle(StationInteraction(tint: active ? NWInk.green : NWInk.cyan, radius: 25))
         .accessibilityLabel(label)
         .accessibilityAddTraits(active ? .isSelected : [])
         .help(label)
