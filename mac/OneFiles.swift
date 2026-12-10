@@ -2,6 +2,46 @@ import SwiftUI
 import AppKit
 import Darwin
 import QuickLook
+import CoreServices
+
+/// FSEvents batches filesystem writes from the shell, other editors, and Git.
+/// A single recursive stream follows the currently visible project.
+private final class ProjectFileEvents {
+    let updates: AsyncStream<Void>
+    private let continuation: AsyncStream<Void>.Continuation
+    private var stream: FSEventStreamRef?
+
+    init(_ project: URL) {
+        var sink: AsyncStream<Void>.Continuation!
+        updates = AsyncStream(bufferingPolicy: .bufferingNewest(1)) { sink = $0 }
+        continuation = sink
+        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+                                           retain: nil, release: nil, copyDescription: nil)
+        let callback: FSEventStreamCallback = { _, pointer, _, _, _, _ in
+            guard let pointer else { return }
+            Unmanaged<ProjectFileEvents>.fromOpaque(pointer).takeUnretainedValue().continuation.yield(())
+        }
+        stream = FSEventStreamCreate(nil, callback, &context, [project.path] as CFArray,
+                                     FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 1.6, 0)
+        guard let stream else { continuation.finish(); return }
+        FSEventStreamSetDispatchQueue(stream, .main)
+        if !FSEventStreamStart(stream) {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            self.stream = nil
+            continuation.finish()
+        }
+    }
+
+    deinit {
+        if let stream {
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
+        continuation.finish()
+    }
+}
 
 struct FileEntry: Identifiable {
     let path: String
@@ -141,12 +181,23 @@ final class FileBrowserState: ObservableObject {
     @Published var error: String?
     @Published var reading = false
     @Published var treeError: String?
+    @Published var draft: String?
+    @Published var saving = false
+    @Published var saveError: String?
+    @Published var showingDocument = false
+    @Published var showingDiff = false
+    var original = ""
+    var selectedDiffID: ChangedFile.ID?
+    private(set) var root: URL?
+    private let selectFirst: Bool
+    init(selectFirst: Bool = true) { self.selectFirst = selectFirst }
     private var children: [String: [FileEntry]] = [:]
     private var loading: Set<String> = []
     private var generation = UUID()
     private var selectionRevision = UUID()
 
     func browse(_ directory: String, root: URL) {
+        self.root = root
         scope = directory
         refresh(root, preserve: false)
     }
@@ -154,14 +205,14 @@ final class FileBrowserState: ObservableObject {
     func refresh(_ root: URL, preserve: Bool) {
         generation = UUID()
         loading = []
-        children = [:]
         treeError = nil
-        rows = []
-        if !preserve { expanded = []; selection = nil; reading = false; error = nil; preview = "" }
-        if !preserve { code = [] }
+        if !preserve {
+            children = [:]; rows = []; expanded = []; selection = nil
+            reading = false; error = nil; preview = ""; code = []
+        }
         load(scope, root: root)
         for dir in expanded { load(dir, root: root) }
-        if let path = selection { select(path, root: root) }
+        if let path = selection, draft == nil, !showingDiff { select(path, root: root) }
     }
 
     private func load(_ path: String, root: URL) {
@@ -174,7 +225,7 @@ final class FileBrowserState: ObservableObject {
             switch result {
             case .success(let entries):
                 children[path] = entries
-                if path == scope && selection == nil {
+                if selectFirst && path == scope && selection == nil {
                     let candidates = entries.filter(\.regular)
                     if let first = candidates.first(where: { $0.name.lowercased() == "readme.md" }) ?? candidates.first {
                         ComposerCatalog.rememberFile(relative: first.path, project: root)
@@ -210,14 +261,16 @@ final class FileBrowserState: ObservableObject {
     }
 
     private func select(_ path: String, root: URL) {
+        if selection != path || (preview.isEmpty && code.isEmpty) {
+            preview = ""
+            error = nil
+            reading = true
+            code = []
+        }
         selection = path
         selectionRevision = UUID()
         let revision = selectionRevision
         let dataset = generation
-        preview = ""
-        error = nil
-        reading = true
-        code = []
         Task {
             let result = await Task.detached(priority: .userInitiated) { Result {
                 let text = try FileBrowserIO.text(root, path)
@@ -227,6 +280,7 @@ final class FileBrowserState: ObservableObject {
             reading = false
             switch result {
             case .success(let document):
+                error = nil
                 preview = document.0
                 code = document.1
             case .failure(let problem): error = problem.localizedDescription
@@ -242,22 +296,18 @@ struct OneFiles: View {
     @ObservedObject var changes: GitChanges
     let onClose: () -> Void
     let onReference: (String) -> Void
-    @AppStorage("oneTheme") private var theme = "Catppuccin Mocha"
+    @AppStorage("oneTheme") private var theme = "Phosphor"
     @OneTypographyPreference private var typography
-    @StateObject private var browser = FileBrowserState()
-    @State private var showChanges = false
+    @StateObject private var browser: FileBrowserState
+    private let docked: Bool
+    private let expanded: Bool
     @State private var markdownSource = false
-    @State private var copied = false
-    @State private var treeVisible = true
     @State private var rootOpen = true
     @State private var branch: String?
     @State private var includeHidden = false
     @State private var wrap = true
     @State private var zoom = 100
-    @State private var draft: String?
-    @State private var original = ""
-    @State private var saving = false
-    @State private var saveError: String?
+    @State private var gitOpen = true
     @State private var pendingAction: (() -> Void)?
     @State private var askDiscard = false
     @State private var refreshBranch = 0
@@ -266,22 +316,28 @@ struct OneFiles: View {
     @State private var hoveredPath: String?
     @State private var quickLookURL: URL?
     @State private var fileActionError: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var fileSize: CGFloat { typography.pointSize * CGFloat(zoom) / 100 }
     private var treeSize: CGFloat { typography.pointSize * (2.0 / 3.0) }
     private var treeHeight: CGFloat { max(31, typography.lineHeight(size: treeSize) + 6) }
 
     private var palette: FileSyntaxPalette { FileSyntaxPalette(theme) }
-    private var fileAccent: Color { palette.blue }
     private var fileMuted: Color { palette.muted }
 
-    init(project: URL, changes: GitChanges, onClose: @escaping () -> Void, onReference: @escaping (String) -> Void) {
+    @MainActor init(project: URL, changes: GitChanges, browser: FileBrowserState? = nil, expanded: Bool = true,
+                    onClose: @escaping () -> Void, onReference: @escaping (String) -> Void) {
+        self.docked = browser != nil
+        self.expanded = expanded
+        _browser = StateObject(wrappedValue: browser ?? FileBrowserState())
+
         self.project = project
         self.changes = changes
         self.onClose = onClose
         self.onReference = onReference
     }
 
+    private var showChanges: Bool { browser.showingDiff }
     private var path: String? { showChanges ? changes.selected?.path : browser.selection }
     private var markdown: Bool {
         guard let path, !showChanges else { return false }
@@ -290,63 +346,21 @@ struct OneFiles: View {
 
     var body: some View {
         GeometryReader { box in
-            HStack(spacing: 0) {
-                if treeVisible {
-                    VStack(spacing: 0) {
-                        HStack(spacing: 5) {
-                            HStack(spacing: 1) {
-                                tab("Files", changesTab: false)
-                                tab("Changes", changesTab: true)
-                            }.padding(2).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.1)))
-                            Spacer(minLength: 0)
-                            tool(includeHidden ? "eye.fill" : "eye", "显示或隐藏点文件") { includeHidden.toggle() }
-                            tool("arrow.clockwise", "刷新") { navigate { refresh() } }
-                        }.padding(.horizontal, 10).frame(height: 48)
-                        Divider()
-                        tree
-                    }.frame(width: min(252, max(144, box.size.width * 0.30))).background(OneStyle.sidebar(theme))
-                    Divider()
+            VStack(spacing: 0) {
+                filesHeader
+                NWInk.edge.frame(height: 1)
+                if box.size.width >= 510, browser.showingDocument || !docked {
+                    HStack(spacing: 0) {
+                        index(height: box.size.height - 44)
+                            .frame(width: min(234, box.size.width * 0.37))
+                        NWInk.edge.frame(width: 1)
+                        document
+                    }
+                } else if browser.showingDocument {
+                    document
+                } else {
+                    index(height: box.size.height - 44)
                 }
-                VStack(spacing: 0) {
-                    HStack(spacing: 9) {
-                        tool("sidebar.left", treeVisible ? "隐藏目录" : "显示目录") { treeVisible.toggle() }
-                        let symbol = FileSourceSyntax.icon(for: path ?? "", directory: false, link: false, palette: palette)
-                        Image(systemName: symbol.0).font(.system(size: 13)).foregroundColor(symbol.1)
-                        Text(path ?? project.lastPathComponent).font(typography.font(size: typography.pointSize * 0.76, weight: .semibold))
-                            .lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 0)
-                        if box.size.width > 1060, path != nil, !showChanges, browser.error == nil, !browser.reading {
-                            Text(previewInfo)
-                                .font(.system(size: 10, design: .monospaced)).foregroundColor(fileMuted)
-                                .padding(.horizontal, 6).padding(.vertical, 3).background(.white.opacity(0.045), in: Capsule())
-                        }
-                        if markdown && box.size.width > 560 {
-                            Picker("视图", selection: $markdownSource) {
-                                Text("阅读").tag(false); Text("源码").tag(true)
-                            }.labelsHidden().pickerStyle(.segmented).frame(width: 95).controlSize(.small)
-                        } else if markdown {
-                            tool(markdownSource ? "doc.richtext" : "chevron.left.forwardslash.chevron.right",
-                                 markdownSource ? "阅读" : "源码") { markdownSource.toggle() }
-                        }
-                        options(compact: box.size.width < 990)
-                        Menu {
-                            Button(showChanges ? "复制 Diff 内容" : "复制文件内容") {
-                                copy(showChanges ? changes.diff : browser.preview)
-                            }.disabled(showChanges ? changes.diff.isEmpty : browser.error != nil || browser.reading || path == nil)
-                            if let path { Button("复制项目相对路径") { copy(path) } }
-                        } label: {
-                            Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().font(.system(size: 11))
-                            .disabled(path == nil).help("复制")
-                        Button { if let path { navigate { onReference(path) } } } label: {
-                            if box.size.width > 620 { Text("＠ 抛给 Codex").font(.system(size: 11)) }
-                            else { Image(systemName: "at") }
-                        }.buttonStyle(.bordered).controlSize(.small).disabled(path == nil).help("发送文件引用")
-                        tool("xmark", "关闭文件") { navigate(onClose) }
-                    }.padding(.horizontal, 14).frame(height: 48)
-                    Divider()
-                    preview.frame(maxWidth: .infinity, maxHeight: .infinity)
-                }.frame(maxWidth: .infinity)
             }
             .overlay {
                 if let menuTarget {
@@ -364,137 +378,194 @@ struct OneFiles: View {
         } message: { Text(fileActionError ?? "") }
         .background(OneStyle.background(theme))
         .preferredColorScheme(.dark)
-        .onAppear { browser.browse("", root: project); changes.refresh(project) }
-        .onChange(of: project) { root in browser.browse("", root: root); changes.refresh(root) }
-        .onChange(of: path) { _ in copied = false; markdownSource = false }
-        .task(id: project) { branch = await branchName(at: project) }
+        .onAppear { activate() }
+        .onChange(of: project) { _ in activate() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refresh()
+        }
+        .onChange(of: path) { _ in markdownSource = false }
+        .task(id: project) {
+            let monitor = ProjectFileEvents(project)
+            branch = await branchName(at: project)
+            for await _ in monitor.updates {
+                guard !Task.isCancelled else { break }
+                if NSApp.isActive { refresh() }
+            }
+            withExtendedLifetime(monitor) {}
+        }
         .onChange(of: refreshBranch) { _ in Task { let root = project; let updated = await branchName(at: root); if root == project { branch = updated } } }
         .alert("放弃未保存的修改？", isPresented: $askDiscard) {
             Button("继续编辑", role: .cancel) { pendingAction = nil }
             Button("放弃修改", role: .destructive) {
                 let action = pendingAction
                 pendingAction = nil
-                draft = nil
-                saveError = nil
+                browser.draft = nil
+                browser.saveError = nil
                 action?()
             }
         }
     }
 
-    private var previewInfo: String {
-        let bytes = browser.preview.utf8.count
-        let size = bytes < 1_024 ? "\(bytes) B" : ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-        return (markdown ? "Markdown" : path.flatMap(FileSourceSyntax.language(for:)) ?? "文本") + " · " + size + " · 约 \(max(1, (browser.preview.count + 899) / 900)) 分钟"
+    private func activate() {
+        if browser.root != project {
+            browser.browse("", root: project)
+        } else { browser.refresh(project, preserve: true) }
+        changes.refresh(project, selectFirst: !docked || browser.showingDiff, preferredID: browser.showingDiff ? browser.selectedDiffID : nil)
+    }
+
+    private var filesHeader: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "folder").font(.system(size: 13, weight: .medium)).foregroundStyle(palette.blue)
+            Text("项目文件").font(.system(size: 13, weight: .bold))
+            Spacer(minLength: 0)
+            tool(includeHidden ? "eye.fill" : "eye", "显示或隐藏点文件") { includeHidden.toggle() }
+            tool("arrow.clockwise", "刷新文件和改动") { refresh() }
+            Button { if docked { onClose() } else { navigate(onClose) } } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: docked ? (expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") : "xmark")
+                    if docked { Text("⌘O").font(NWInk.mono(9, .medium)) }
+                }.fixedSize().frame(minWidth: 33, minHeight: 26).contentShape(Rectangle()).foregroundStyle(fileMuted)
+            }.buttonStyle(.plain).accessibilityLabel(docked ? (expanded ? "收窄文件栏" : "加宽文件栏") : "关闭文件")
+                .help(docked ? "调整文件栏宽度  ⌘O" : "关闭文件")
+        }.padding(.horizontal, 12).frame(height: 39).background(NWInk.panel)
+    }
+
+    private func index(height: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            treeRoot.padding(.top, 6)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(visibleRows) { row in fileRow(row) }
+                    if let error = browser.treeError { Text(error).foregroundColor(fileMuted).padding(10) }
+                    else if browser.rows.isEmpty && rootOpen {
+                        Text("目录为空").font(.system(size: 11)).foregroundStyle(fileMuted).padding(12)
+                    }
+                }.font(typography.font(size: treeSize))
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            NWInk.edge.frame(height: 1)
+            Button { gitOpen.toggle() } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: gitOpen ? "chevron.down" : "chevron.right").font(.system(size: 8))
+                    Image(systemName: "arrow.triangle.branch").font(.system(size: 12)).foregroundStyle(palette.yellow)
+                    Text("Git 改动").font(.system(size: 12, weight: .semibold))
+                    Spacer()
+                    Text(changes.loading ? "…" : String(changes.files.count)).font(NWInk.mono(11)).foregroundStyle(fileMuted)
+                }.padding(.horizontal, 12).frame(height: 34).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Git 改动").accessibilityValue("\(changes.files.count)")
+            if gitOpen {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        if changes.files.isEmpty {
+                            Text(changes.error ?? (changes.loading ? "正在读取…" : "工作区干净"))
+                                .font(.system(size: 11)).foregroundStyle(fileMuted).padding(.horizontal, 14).padding(.vertical, 4)
+                        }
+                        ForEach(changes.files) { file in changeRow(file) }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(height: min(max(40, height * 0.32), CGFloat(max(1, changes.files.count)) * 26 + 13))
+            }
+        }.background(NWInk.panel)
+    }
+
+    private func changeRow(_ file: ChangedFile) -> some View {
+        Button {
+            navigate {
+                browser.showingDiff = true
+                browser.showingDocument = true
+                browser.selectedDiffID = file.id
+                changes.select(file, in: project)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                let status = file.status.trimmingCharacters(in: .whitespaces)
+                Text(status == "??" ? "U" : status).font(NWInk.mono(10, .bold))
+                    .foregroundStyle(status.contains("D") ? palette.pink : status.contains("?") ? palette.green : palette.yellow)
+                    .frame(width: 17)
+                Text(verbatim: file.path).lineLimit(1).truncationMode(.middle)
+                    .font(typography.font(size: treeSize))
+                Spacer(minLength: 0)
+            }.padding(.horizontal, 12).frame(height: 25).contentShape(Rectangle())
+                .background(browser.showingDiff && file.id == changes.selected?.id ? NWInk.raised : .clear)
+        }.buttonStyle(.plain).help(file.path).accessibilityLabel("查看改动 " + file.path)
+    }
+
+    private var document: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 5) {
+                tool("chevron.left", "返回文件树") {
+                    navigate { browser.showingDocument = false; browser.showingDiff = false }
+                }
+                Image(systemName: showChanges ? "plus.forwardslash.minus" : FileSourceSyntax.icon(for: path ?? "", directory: false, link: false, palette: palette).0)
+                    .font(.system(size: 11)).foregroundStyle(showChanges ? palette.yellow : palette.blue)
+                Text(verbatim: path ?? project.lastPathComponent).font(NWInk.mono(11, .semibold))
+                    .lineLimit(1).truncationMode(.middle).help(path ?? "")
+                Spacer(minLength: 0)
+            }.padding(.horizontal, 7).frame(height: 32).background(NWInk.raised)
+            HStack(spacing: 8) {
+                if browser.draft != nil {
+                    Button(browser.saving ? "正在保存" : "保存 ⌘S", action: save)
+                        .keyboardShortcut("s", modifiers: .command).disabled(browser.saving)
+                        .foregroundStyle(palette.green)
+                    Button("取消") { navigate {} }.disabled(browser.saving)
+                } else if !showChanges {
+                    Button { browser.original = browser.preview; browser.draft = browser.original } label: {
+                        Label("编辑", systemImage: "pencil")
+                    }.disabled(path == nil || browser.error != nil || browser.reading)
+                } else { Text("Diff").font(NWInk.mono(10)).foregroundStyle(palette.yellow) }
+                Spacer(minLength: 0)
+                tool("at", "引用文件到当前会话") { if let path { onReference(path) } }.disabled(path == nil)
+                Menu {
+                    if markdown { Button(markdownSource ? "显示阅读视图" : "显示 Markdown 源码") { markdownSource.toggle() } }
+                    Button(wrap ? "关闭折行" : "开启折行") { wrap.toggle() }
+                    Button("减小字号") { zoom = max(60, zoom - 10) }.disabled(zoom <= 60)
+                    Button("恢复字号") { zoom = 100 }
+                    Button("增大字号") { zoom = min(180, zoom + 10) }.disabled(zoom >= 180)
+                    Divider()
+                    Button(showChanges ? "复制 Diff" : "复制文件内容") { copy(showChanges ? changes.diff : browser.preview) }
+                        .disabled(showChanges ? changes.diff.isEmpty : browser.reading || browser.error != nil)
+                    if let path { Button("复制项目相对路径") { copy(path) } }
+                } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("预览选项")
+            }.buttonStyle(.plain).font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 11).frame(height: 32)
+            NWInk.edge.frame(height: 1)
+            preview.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     private func navigate(_ action: @escaping () -> Void) {
-        guard !saving else { return }
-        if let draft, draft != original { pendingAction = action; askDiscard = true }
-        else { draft = nil; saveError = nil; action() }
-    }
-
-    @ViewBuilder private func options(compact: Bool) -> some View {
-        if draft != nil {
-            Button(saving ? "正在保存" : "保存") { save() }.disabled(saving).keyboardShortcut("s", modifiers: .command)
-                .buttonStyle(.borderedProminent).controlSize(.small)
-            Button("取消") { navigate {} }.disabled(saving).controlSize(.small)
-        } else if !showChanges {
-            Button { original = browser.preview; draft = original } label: {
-                Label("编辑", systemImage: "pencil").labelStyle(.titleAndIcon)
-            }.disabled(path == nil || browser.error != nil || browser.reading).controlSize(.small)
-        }
-        if compact {
-            Menu {
-                Button(wrap ? "关闭折行" : "开启折行") { wrap.toggle() }
-                Button("减小字号") { zoom = max(60, zoom - 10) }.disabled(zoom <= 60)
-                Button("恢复 100%") { zoom = 100 }
-                Button("增大字号") { zoom = min(180, zoom + 10) }.disabled(zoom >= 180)
-            } label: { Image(systemName: "textformat.size") }
-                .menuStyle(.borderlessButton).fixedSize().help("折行与字号")
-        } else {
-            HStack(spacing: 1) {
-                Button(wrap ? "折行" : "不折行") { wrap.toggle() }.help("切换折行")
-                Button("A−") { zoom = max(60, zoom - 10) }.disabled(zoom <= 60)
-                Button("\(zoom)%") { zoom = 100 }.help("恢复默认字号")
-                Button("A+") { zoom = min(180, zoom + 10) }.disabled(zoom >= 180)
-            }.controlSize(.small).font(.system(size: 11))
-        }
+        guard !browser.saving else { return }
+        if let draft = browser.draft, draft != browser.original { pendingAction = action; askDiscard = true }
+        else { browser.draft = nil; browser.saveError = nil; action() }
     }
 
     private func save() {
-        guard let path, let draft, !saving else { return }
+        guard let path, let draft = browser.draft, !browser.saving else { return }
         let root = project
-        let baseline = original
-        saving = true; saveError = nil
+        let baseline = browser.original
+        browser.saving = true; browser.saveError = nil
         Task {
             do {
                 try await Task.detached { try FileBrowserIO.save(root, path: path, original: baseline, edited: draft) }.value
-                self.draft = nil; original = ""
-                if root == project { refresh() }
-            } catch { saveError = error.localizedDescription }
-            saving = false
+                browser.draft = nil; browser.original = ""
+                browser.refresh(root, preserve: true)
+                changes.refreshIfActive(root, selectFirst: !docked)
+            } catch { browser.saveError = error.localizedDescription }
+            browser.saving = false
         }
     }
 
     private func copy(_ value: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
-        copied = true
     }
     private func refresh() {
         refreshBranch += 1
         browser.refresh(project, preserve: true)
-        changes.refresh(project)
-    }
-    private func tab(_ text: String, changesTab: Bool) -> some View {
-        Button { if showChanges != changesTab { navigate { showChanges = changesTab } } } label: {
-            HStack(spacing: 4) {
-                Text(text)
-                if changesTab && !changes.files.isEmpty {
-                    Text("\(changes.files.count)").font(.system(size: 10)).foregroundColor(.orange)
-                }
-            }.font(.system(size: 12, weight: showChanges == changesTab ? .semibold : .regular))
-                .foregroundColor(showChanges == changesTab ? .primary : fileMuted)
-                .padding(.horizontal, 7).padding(.vertical, 4)
-                .background(showChanges == changesTab ? Color.white.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 4))
-        }.buttonStyle(.plain)
+        changes.refresh(project, selectFirst: !docked || browser.showingDiff, preferredID: browser.showingDiff ? browser.selectedDiffID : nil)
     }
     private func tool(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: icon).frame(width: 20, height: 23).contentShape(Rectangle()) }
             .buttonStyle(.plain).font(.system(size: 11)).foregroundColor(fileMuted).help(label).accessibilityLabel(label)
-    }
-    private var tree: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                if showChanges {
-                    ForEach(changes.files) { file in
-                        Button {
-                            changes.select(file, in: project)
-                            if FileManager.default.fileExists(atPath: project.appendingPathComponent(file.path).path) {
-                                ComposerCatalog.rememberFile(relative: file.path, project: project)
-                            }
-                        } label: {
-                            HStack(spacing: 7) {
-                                Text(file.status.trimmingCharacters(in: .whitespaces)).font(.system(size: 10, design: .monospaced))
-                                    .foregroundColor(file.status.contains("D") ? .red : file.status.contains("?") ? .green : .orange)
-                                Text(file.path).lineLimit(1).truncationMode(.middle)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 10).frame(height: max(25, typography.lineHeight(size: treeSize) + 3))
-                            .background(file.id == changes.selected?.id ? fileAccent.opacity(0.14) : .clear)
-                            .contentShape(Rectangle())
-                        }.buttonStyle(.plain).help(file.path)
-                    }
-                    if changes.files.isEmpty {
-                        Text(changes.error ?? (changes.loading ? "Loading…" : "No changes")).foregroundColor(fileMuted).padding(10)
-                    }
-                } else {
-                    treeRoot
-                    ForEach(visibleRows) { row in fileRow(row) }
-                    if let error = browser.treeError { Text(error).foregroundColor(fileMuted).padding(10) }
-                }
-            }.padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading)
-        }.background(OneStyle.sidebar(theme)).font(typography.font(size: treeSize))
     }
     private var visibleRows: [FileEntry] {
         guard rootOpen else { return [] }
@@ -530,14 +601,20 @@ struct OneFiles: View {
     }
 
     private func fileRow(_ row: FileEntry) -> some View {
-        let selected = row.path == (menuTarget?.path ?? browser.selection)
+        let selected = row.path == (menuTarget?.path ?? (browser.showingDocument && !showChanges ? browser.selection : nil))
         let hovered = row.path == hoveredPath && menuTarget == nil
         let depth = max(0, row.depth - browser.scope.split(separator: "/").count)
         let symbol = FileSourceSyntax.icon(for: row.name, directory: row.directory, link: row.link, palette: palette)
         return HStack(spacing: 0) {
             Button {
                 if row.directory { browser.tap(row, root: project) }
-                else { navigate { browser.tap(row, root: project) } }
+                else {
+                    navigate {
+                        browser.showingDiff = false
+                        browser.showingDocument = true
+                        browser.tap(row, root: project)
+                    }
+                }
             } label: {
                 HStack(spacing: 6) {
                     Group {
@@ -554,22 +631,23 @@ struct OneFiles: View {
                     }
                 }.padding(.leading, 25 + CGFloat(depth) * 12).frame(height: treeHeight)
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(.plain).help(row.path)
-            if hovered && !row.directory {
-                Button { navigate { onReference(row.path) } } label: {
+            }.buttonStyle(FilePressStyle(tint: palette.blue)).help(row.path)
+            if (docked || hovered) && !row.directory {
+                Button { onReference(row.path) } label: {
                     Text("@").font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white).frame(width: 21, height: 20)
-                        .background(palette.blue, in: RoundedRectangle(cornerRadius: 5))
-                }.buttonStyle(.plain).help("将路径插入终端").accessibilityLabel("引用 " + row.name)
+                        .foregroundColor(hovered ? palette.blue : fileMuted).frame(width: 21, height: 20)
+                        .background(hovered ? palette.blue.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 4))
+                }.buttonStyle(FilePressStyle(tint: palette.blue)).help("将路径插入终端").accessibilityLabel("引用 " + row.name)
                     .padding(.leading, 3)
             }
         }
         .padding(.trailing, 8)
-        .background(selected ? palette.blue.opacity(0.12) : hovered ? palette.text.opacity(0.045) : .clear, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(selected ? palette.blue.opacity(0.32) : .clear))
+        .background(selected ? palette.blue.opacity(0.12) : hovered ? palette.blue.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(selected ? palette.blue.opacity(0.42) : hovered ? palette.blue.opacity(0.24) : .clear))
         .overlay(alignment: .leading) {
-            if selected { Capsule().fill(palette.blue).frame(width: 2, height: 16).padding(.leading, 3) }
+            if selected || hovered { Capsule().fill(palette.blue.opacity(selected ? 1 : 0.7)).frame(width: 2, height: 16).padding(.leading, 3) }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: hovered)
         .oneSecondaryAction("文件操作", in: "fileBrowser", hover: { inside in
             if inside { hoveredPath = row.path }
             else if hoveredPath == row.path { hoveredPath = nil }
@@ -591,7 +669,7 @@ struct OneFiles: View {
         switch action {
         case .quickLook: quickLookURL = url
         case .browse: navigate { browse(row.path) }
-        case .reference: navigate { onReference(row.path) }
+        case .reference: onReference(row.path)
         case .copyName: copy(row.name)
         case .copyRelative: copy(row.path)
         case .copyAbsolute: copy(url.path)
@@ -606,17 +684,18 @@ struct OneFiles: View {
     @ViewBuilder private var preview: some View {
         if showChanges {
             if let error = changes.error { Text(error).foregroundColor(fileMuted).padding() }
-            else if changes.selected == nil { hint("No changes to preview") }
-            else if changes.diff.isEmpty { ProgressView().controlSize(.small) }
+            else if changes.selected == nil { hint("没有可预览的改动") }
+            else if changes.loadingDiff { ProgressView().controlSize(.small) }
+            else if changes.diff.isEmpty { hint("没有文本差异") }
             else { FileCodeView(lines: FileSourceSyntax.plainLines(changes.diff, diff: true), diff: true, wrap: wrap, size: fileSize, typography: typography, palette: palette) }
-        } else if draft != nil {
+        } else if browser.draft != nil {
             VStack(alignment: .leading, spacing: 0) {
-                if let saveError { Text(saveError).font(.caption).foregroundColor(.orange).padding(8) }
-                FileEditor(text: Binding(get: { draft ?? "" }, set: { draft = $0 }), typography: typography,
-                           size: fileSize, wrap: wrap, textColor: NSColor(palette.text), editable: !saving)
+                if let saveError = browser.saveError { Text(saveError).font(.caption).foregroundColor(.orange).padding(8) }
+                FileEditor(text: Binding(get: { browser.draft ?? "" }, set: { browser.draft = $0 }), typography: typography,
+                           size: fileSize, wrap: wrap, textColor: NSColor(palette.text), editable: !browser.saving)
                     .padding(14)
             }
-        } else if browser.selection == nil { hint("Select a file to preview") }
+        } else if browser.selection == nil { hint("选择文件以预览") }
         else if browser.reading { ProgressView().controlSize(.small) }
         else if let error = browser.error { Text(error).foregroundColor(fileMuted).padding() }
         else if markdown && !markdownSource { MarkdownFilePreview(text: browser.preview, size: fileSize, wrap: wrap, typography: typography) }
@@ -624,6 +703,18 @@ struct OneFiles: View {
     }
     private func hint(_ label: String) -> some View {
         Text(label).font(.system(size: 12)).foregroundColor(fileMuted)
+    }
+}
+
+private struct FilePressStyle: ButtonStyle {
+    let tint: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? tint.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 4))
+            .opacity(configuration.isPressed ? 0.80 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: configuration.isPressed)
     }
 }
 

@@ -5,120 +5,243 @@ struct OneToolGlyph: View {
     let tool: WorkbenchTool
     let size: CGFloat
 
-    private static let images: [WorkbenchTool: NSImage] = {
-        guard let url = Bundle.main.url(forResource: "ToolGlyphs", withExtension: "png"),
-              let data = try? Data(contentsOf: url),
-              let cg = NSBitmapImageRep(data: data)?.cgImage else { return [:] }
-        let side = cg.height
-        guard side > 0, cg.width == side * OneAgentWheel.tools.count else { return [:] }
-        var icons: [WorkbenchTool: NSImage] = [:]
-        for (index, tool) in OneAgentWheel.tools.enumerated() {
-            if let crop = cg.cropping(to: CGRect(x: index * side, y: 0, width: side, height: side)) {
-                icons[tool] = NSImage(cgImage: crop, size: NSSize(width: side / 2, height: side / 2))
-            }
+    static func tint(for tool: WorkbenchTool) -> Color {
+        switch tool {
+        case .claude: return NWInk.amber
+        case .codex: return NWInk.green
+        case .shell: return OneStyle.ink(0x8ee7ce)
+        case .kimi: return OneStyle.ink(0x9cd7ff)
+        case .grok: return OneStyle.ink(0xf3dfa0)
+        case .antigravity: return OneStyle.ink(0xcab7f8)
         }
-        return icons
-    }()
+    }
+
+    private var symbol: String {
+        switch tool {
+        case .claude: return "sun.max.fill"
+        case .codex: return "command"
+        case .shell: return "terminal"
+        case .kimi: return "moon.fill"
+        case .grok: return "bolt"
+        case .antigravity: return "triangle"
+        }
+    }
 
     var body: some View {
-        Group {
-            if let image = Self.images[tool] {
-                Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
-            } else {
-                Image(systemName: tool == .shell ? "terminal" : "terminal.fill")
-                    .resizable().scaledToFit().foregroundColor(.white)
-            }
-        }.frame(width: size, height: size).accessibilityHidden(true)
+        Image(systemName: symbol).font(.system(size: size * 0.88, weight: .semibold))
+            .frame(width: size, height: size).foregroundStyle(Self.tint(for: tool)).accessibilityHidden(true)
+    }
+}
+
+private struct DialSector: Shape {
+    let index: Int
+    let inner: CGFloat
+    let outer: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let bearing = Double(index) * 60 - 90
+        let start = Angle.degrees(bearing - 28.9)
+        let end = Angle.degrees(bearing + 28.9)
+        var segment = Path()
+        segment.addArc(center: center, radius: outer, startAngle: start, endAngle: end, clockwise: false)
+        segment.addArc(center: center, radius: inner, startAngle: end, endAngle: start, clockwise: true)
+        segment.closeSubpath()
+        return segment
     }
 }
 
 @MainActor
 struct OneAgentWheel: View {
-    static let tools: [WorkbenchTool] = [.antigravity, .codex, .claude, .kimi, .grok, .shell]
+    static let tools: [WorkbenchTool] = [.shell, .claude, .codex, .kimi, .grok, .antigravity]
     let projectName: String
     let center: CGPoint
     let onSelect: (WorkbenchTool) -> Void
     let onClose: () -> Void
-    @State private var highlighted: WorkbenchTool?
-    private let blue = Color(red: 0.52, green: 0.67, blue: 0.92)
-    private let text = Color(red: 0.80, green: 0.83, blue: 0.94)
+    var onNewNative: (() -> Void)? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("oneStill") private var still = false
+    @State private var selected = 0
+    @State private var appeared = false
 
-    /// Mouse activation uses the pressed title button as the hub, including at the window edges.
-    static func fittedCenter(_ point: CGPoint, in size: CGSize, radius: CGFloat = 124) -> CGPoint {
-        func fit(_ n: CGFloat, _ span: CGFloat) -> CGFloat {
-            guard span > radius * 2 + 8 else { return span / 2 }
-            return min(span - radius - 4, max(radius + 4, n))
-        }
-        return CGPoint(x: fit(point.x, size.width), y: fit(point.y, size.height))
+    private static let diameter: CGFloat = 310
+    private static let footer: CGFloat = 34
+
+    /// Keep the complete dial and its shortcut bar inside the active window.
+    static func fittedCenter(_ origin: CGPoint, in size: CGSize) -> CGPoint {
+        let radius = diameter / 2
+        let halfHeight = (diameter + footer) / 2
+        let inset: CGFloat = 10
+        let x = min(size.width - radius - inset, max(radius + inset, origin.x))
+        let y = min(size.height - halfHeight - inset, max(halfHeight + inset, origin.y + footer / 2))
+        return CGPoint(x: size.width < diameter + inset * 2 ? size.width / 2 : x,
+                       y: size.height < halfHeight * 2 + inset * 2 ? size.height / 2 : y)
     }
 
-    static func toolPosition(at index: Int) -> CGPoint {
-        let angle = (CGFloat(index) / 6) * 2 * .pi - .pi / 2
-        return CGPoint(x: 124 + 90 * cos(angle), y: 124 + 90 * sin(angle))
+    private func hoveredIndex(at point: CGPoint) -> Int? {
+        let x = point.x - Self.diameter / 2
+        let y = point.y - Self.diameter / 2
+        guard (55...143).contains(hypot(x, y)) else { return nil }
+        let radians = atan2(y, x) + CGFloat.pi / 2
+        let step = CGFloat.pi / 3
+        return (Int((radians / step).rounded()) + Self.tools.count) % Self.tools.count
     }
+
+    private var active: WorkbenchTool { Self.tools[selected] }
+    private var activeTint: Color { OneToolGlyph.tint(for: active) }
+    private var motion: Animation? { reduceMotion || still ? nil : .easeOut(duration: 0.16) }
 
     var body: some View {
-        GeometryReader { proxy in
+        GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                Color.clear.contentShape(Rectangle()).onTapGesture(perform: onClose)
-                ZStack {
-                    Circle().fill(Color(red: 0.083, green: 0.084, blue: 0.119).opacity(0.98))
-                        .overlay(Circle().strokeBorder(blue.opacity(0.31), lineWidth: 1))
-                        .shadow(color: .black.opacity(0.27), radius: 14, y: 5)
-                    Circle().fill(Color(red: 0.107, green: 0.113, blue: 0.163))
-                        .overlay(Circle().strokeBorder(blue.opacity(0.25), style: StrokeStyle(lineWidth: 1.2, dash: [7, 7])))
-                        .frame(width: 181, height: 181)
-                    Circle().fill(Color(red: 0.06, green: 0.06, blue: 0.086))
-                        .overlay(Circle().strokeBorder(.white.opacity(0.11)))
-                        .frame(width: 96, height: 96)
-                    VStack(spacing: 7) {
-                        Text(highlighted?.title ?? projectName)
-                            .font(.system(size: 12, weight: .semibold)).foregroundColor(text)
-                            .lineLimit(1).truncationMode(.middle).frame(width: 83)
-                        Button(action: onClose) {
-                            Image(systemName: "xmark").font(.system(size: 8, weight: .medium))
-                                .foregroundColor(text.opacity(0.66)).frame(width: 22, height: 22)
-                                .background(Circle().fill(.white.opacity(0.052)))
-                                .overlay(Circle().strokeBorder(.white.opacity(0.095)))
-                        }.buttonStyle(.plain).help("关闭工具轮盘").accessibilityLabel("关闭工具轮盘")
-                    }
-                    ForEach(Array(Self.tools.enumerated()), id: \.element.id) { index, tool in
-                        Button { onSelect(tool) } label: {
-                            OneToolGlyph(tool: tool, size: 21)
-                                .frame(width: 44, height: 44)
-                                .background(Circle().fill(tool == .shell ? Color(red: 0.045, green: 0.045, blue: 0.062)
-                                    : Color(red: 0.098, green: 0.098, blue: 0.137)))
-                                .overlay(Circle().strokeBorder(highlighted == tool ? blue : .white.opacity(tool == .shell ? 0.23 : 0.13),
-                                            style: StrokeStyle(lineWidth: highlighted == tool ? 1.5 : 1,
-                                                dash: tool == .shell ? [4, 4] : [])))
-                                .contentShape(Circle())
-                        }.buttonStyle(.plain)
-                            .accessibilityLabel("启动 " + tool.title)
-                            .help("在独立终端窗口打开 " + tool.title)
-                            .onHover { over in
-                                if over { highlighted = tool } else if highlighted == tool { highlighted = nil }
+                Color.black.opacity(0.41).onTapGesture(perform: onClose).accessibilityHidden(true)
+                VStack(spacing: 0) {
+                    ZStack {
+                        dialFace
+                        ForEach(Array(Self.tools.enumerated()), id: \.element.id) { index, tool in
+                            sector(index, tool: tool)
+                        }
+                        hub
+                    }.frame(width: Self.diameter, height: Self.diameter)
+                        .onContinuousHover { phase in
+                            if case .active(let location) = phase, let index = hoveredIndex(at: location) {
+                                highlight(index)
                             }
-                            .position(Self.toolPosition(at: index))
+                        }
+                    HStack(spacing: 9) {
+                        Text("1–6 直达")
+                        Rectangle().fill(NWInk.edge).frame(width: 1, height: 10)
+                        Text("← → 选择 · ↵ 启动")
+                        Button(action: onClose) { Text("Esc 关闭") }
+                            .buttonStyle(.plain).foregroundStyle(NWInk.text).accessibilityLabel("关闭工具轮盘")
                     }
-                }.frame(width: 248, height: 248)
-                    .position(Self.fittedCenter(center, in: proxy.size))
+                    .font(NWInk.mono(10, .medium)).foregroundStyle(NWInk.muted)
+                    .padding(.horizontal, 11).frame(height: 24)
+                    .background(Capsule().fill(NWInk.base))
+                    .overlay(Capsule().strokeBorder(NWInk.edge))
+                    .frame(height: Self.footer)
+                }
+                .scaleEffect(appeared || reduceMotion || still ? 1 : 0.965)
+                .opacity(appeared || reduceMotion || still ? 1 : 0)
+                .position(Self.fittedCenter(center, in: geo.size))
             }
         }
-        .background(WindowMenuKeyboard { key in
-            switch key {
-            case 53: onClose()
-            case 36, 76: onSelect(highlighted ?? .codex)
-            case 48, 123, 124, 125, 126:
-                let forward = key == 124 || key == 125 || (key == 48 && !NSEvent.modifierFlags.contains(.shift))
-                if let highlighted, let index = Self.tools.firstIndex(of: highlighted) {
-                    self.highlighted = Self.tools[(index + (forward ? 1 : 5)) % 6]
-                } else {
-                    self.highlighted = .codex
+        .onAppear { withAnimation(motion) { appeared = true } }
+        .background(WindowMenuKeyboard(handle: key))
+    }
+
+    private var dialFace: some View {
+        ZStack {
+            Circle()
+                .fill(RadialGradient(colors: [NWInk.raised, NWInk.panel, NWInk.base],
+                                     center: .center, startRadius: 28, endRadius: Self.diameter / 2))
+                .overlay(Circle().strokeBorder(NWInk.text.opacity(0.28)))
+                .shadow(color: .black.opacity(0.7), radius: 15, y: 6)
+            Canvas { ctx, size in
+                let mid = CGPoint(x: size.width / 2, y: size.height / 2)
+                let edge = size.width / 2 - 4
+                for step in 0..<96 {
+                    let theta = CGFloat(step) * .pi / 48 - .pi / 2
+                    let isIndex = step.isMultiple(of: 16)
+                    let radius = edge - (isIndex ? 6 : 2.8)
+                    var mark = Path()
+                    mark.move(to: CGPoint(x: mid.x + edge * cos(theta), y: mid.y + edge * sin(theta)))
+                    mark.addLine(to: CGPoint(x: mid.x + radius * cos(theta), y: mid.y + radius * sin(theta)))
+                    ctx.stroke(mark, with: .color(isIndex ? NWInk.text : NWInk.muted.opacity(0.44)),
+                               lineWidth: isIndex ? 1.6 : 0.7)
                 }
-            default: return false
             }
-            return true
-        })
+        }.accessibilityHidden(true)
+    }
+
+    private func sector(_ index: Int, tool: WorkbenchTool) -> some View {
+        let highlighted = selected == index
+        let tint = OneToolGlyph.tint(for: tool)
+        let segment = DialSector(index: index, inner: 55, outer: 143)
+        let bearing = CGFloat(index) * .pi / 3 - .pi / 2
+        return Button { onSelect(tool) } label: {
+            ZStack {
+                segment
+                    .fill(LinearGradient(colors: [tint.opacity(highlighted ? 0.22 : 0.07), tint.opacity(highlighted ? 0.11 : 0.02)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .overlay(segment.stroke(tint.opacity(highlighted ? 0.85 : 0.19), lineWidth: highlighted ? 1.2 : 0.7))
+                if highlighted {
+                    DialSector(index: index, inner: 140, outer: 143).fill(tint)
+                        .shadow(color: tint.opacity(0.55), radius: 3)
+                    DialSector(index: index, inner: 53, outer: 55).fill(tint)
+                    Circle().fill(tint).frame(width: 5, height: 5)
+                        .offset(x: 138 * cos(bearing), y: 138 * sin(bearing))
+                }
+                VStack(spacing: 4) {
+                    HStack(spacing: 4) {
+                        OneToolGlyph(tool: tool, size: 17)
+                        Text(verbatim: "\(index + 1)").font(NWInk.mono(9,.semibold)).foregroundStyle(tint)
+                            .padding(.horizontal, 3).overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(tint.opacity(0.36)))
+                    }
+                    Text(verbatim: tool == .codex ? "Codex CLI" : tool.title).font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(highlighted ? NWInk.text : NWInk.text.opacity(0.86))
+                }.offset(x: 99 * cos(bearing), y: 99 * sin(bearing))
+            }.frame(width: Self.diameter, height: Self.diameter)
+                .contentShape(segment)
+        }.buttonStyle(DialPressStyle(staticMode: reduceMotion || still)).contentShape(segment)
+            .accessibilityLabel("启动 " + tool.title).accessibilityHint("快捷键 \(index + 1)")
+            .accessibilityAddTraits(highlighted ? .isSelected : [])
+    }
+
+    private var hub: some View {
+        Button {
+            if let onNewNative { onNewNative() } else { onSelect(active) }
+        } label: {
+            VStack(spacing: 4) {
+                Text(verbatim: projectName).font(NWInk.mono(9, .medium)).foregroundStyle(NWInk.muted)
+                    .lineLimit(1).truncationMode(.middle).frame(width: 72)
+                if onNewNative != nil {
+                    Label("Codex", systemImage: "plus").font(.system(size: 13, weight: .bold))
+                    Text(verbatim: Action.new.shortcut).font(NWInk.mono(10, .semibold))
+                        .foregroundStyle(activeTint)
+                } else {
+                    Text(verbatim: active.title).font(.system(size: 12, weight: .bold))
+                    Text("↵ 启动").font(.system(size: 10)).foregroundStyle(activeTint)
+                }
+            }.frame(width: 99, height: 99)
+                .background(Circle().fill(RadialGradient(colors: [activeTint.opacity(0.10), NWInk.base],
+                                                         center: .center, startRadius: 0, endRadius: 49)))
+                .overlay(Circle().strokeBorder(activeTint.opacity(0.55)))
+                .contentShape(Circle())
+        }.buttonStyle(DialPressStyle(staticMode: reduceMotion || still))
+            .accessibilityLabel(onNewNative == nil ? "启动所选工具 " + active.title : "新建 Codex 工作台会话")
+            .help("在 " + projectName + " 中" + (onNewNative == nil ? "启动 " + active.title : Action.new.title))
+    }
+
+    private func highlight(_ index: Int) {
+        guard index != selected else { return }
+        withAnimation(motion) { selected = index }
+    }
+
+    private func key(_ code: UInt16) -> Bool {
+        switch code {
+        case 53: onClose()
+        case 36, 76: onSelect(active)
+        case 48, 123, 124, 125, 126:
+            let forward = code == 124 || code == 125 || (code == 48 && !NSEvent.modifierFlags.contains(.shift))
+            highlight((selected + (forward ? 1 : Self.tools.count - 1)) % Self.tools.count)
+        case 18, 19, 20, 21, 23, 22:
+            let digitCodes: [UInt16] = [18, 19, 20, 21, 23, 22]
+            if let index = digitCodes.firstIndex(of: code) { onSelect(Self.tools[index]) }
+        default: return false
+        }
+        return true
+    }
+}
+
+private struct DialPressStyle: ButtonStyle {
+    let staticMode: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .brightness(configuration.isPressed ? 0.17 : 0)
+            .scaleEffect(configuration.isPressed && !staticMode ? 0.988 : 1)
+            .animation(staticMode ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
     }
 }
 

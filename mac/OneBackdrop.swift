@@ -155,7 +155,7 @@ struct OneBackdrop: View {
     }
 }
 
-private struct BackdropWindowObserver: NSViewRepresentable {
+struct BackdropWindowObserver: NSViewRepresentable {
     let update: (Bool) -> Void
 
     final class Observer: NSView {

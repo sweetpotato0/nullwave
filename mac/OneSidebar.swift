@@ -1,17 +1,6 @@
 import SwiftUI
 import AppKit
 
-private enum SidebarInk {
-    static let text = Color(red: 0.81, green: 0.82, blue: 0.90)
-    static let quiet = Color(red: 0.65, green: 0.66, blue: 0.75)
-    static let muted = Color(red: 0.48, green: 0.49, blue: 0.59)
-    static let branch = Color(red: 0.94, green: 0.56, blue: 0.69)
-    static let lilac = Color(red: 0.77, green: 0.65, blue: 0.91)
-    static let blue = Color(red: 0.53, green: 0.69, blue: 0.94)
-    static let green = Color(red: 0.64, green: 0.86, blue: 0.64)
-    static let border = Color.white.opacity(0.085)
-}
-
 enum SidebarEntry: Identifiable {
     case live(WorkspaceSlot)
     case saved(SessionThread)
@@ -28,471 +17,209 @@ enum SidebarEntry: Identifiable {
 struct OneSidebar: View {
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var workspace: Workspace
-    let branch: String?
-    let page: OnePage
-    let onNavigate: (OnePage) -> Void
+    let onFiles: () -> Void
     let onOpen: () -> Void
     let onNew: () -> Void
     let onSelect: (UUID) -> Void
     let onResume: (String) -> Void
-    let onPalette: () -> Void
-    let onSettings: () -> Void
-    let onToggleSidebar: () -> Void
+    let onStep: (Int) -> Void
     var onWheel: (Workspace, CGPoint) -> Void
     var onSessionMenu: (Workspace, SidebarEntry, CGPoint) -> Void
 
-    @AppStorage("onePinnedProjects") private var pinnedData = Data()
-    private var pinnedPaths: [String] {
-        (try? JSONDecoder().decode([String].self, from: pinnedData)) ?? []
+    @AppStorage("onePinnedProjects") private var pins = Data()
+    @State private var folded = Set<String>()
+    @State private var search = ""
+    private var pinned: [String] { (try? JSONDecoder().decode([String].self, from: pins)) ?? [] }
+    private var ordered: [Workspace] {
+        pinned.compactMap { path in shelf.projects.first { $0.projectURL?.path == path } } +
+            shelf.projects.filter { !pinned.contains($0.projectURL?.path ?? "") }
     }
-
-    private var displayedProjects: [Workspace] {
-        let projects = shelf.projects
-        let pins = pinnedPaths
-        return pins.compactMap { path in projects.first { $0.projectURL?.path == path } }
-            + projects.filter { !pins.contains($0.projectURL?.path ?? "") }
-    }
-
-    private func togglePin(_ path: String) {
-        var pins = pinnedPaths
-        if let i = pins.firstIndex(of: path) { pins.remove(at: i) }
-        else { pins.append(path) }
-        if let encoded = try? JSONEncoder().encode(pins) { pinnedData = encoded }
-    }
-
-    @AppStorage("oneTheme") private var theme = "Catppuccin Mocha"
-    @AppStorage("oneDismissedDiscovery") private var dismissedDiscovery = false
-    @AppStorage("oneDiscoverySteps") private var discoverySteps = 0
-    @State private var foldedProjects = Set<String>()
-    @State private var showGuide = false
-    @State private var hovering: String?
-    private static let mark = Bundle.main.url(forResource: "OneWordmark", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
-
-    private func entries(in workspace: Workspace) -> [SidebarEntry] {
-        let opened = Set(workspace.slots.compactMap(\.nativeID))
-        return workspace.slots.map(SidebarEntry.live) + workspace.history.filter { !opened.contains($0.id) }.map(SidebarEntry.saved)
-    }
-    private var sessionCount: Int { shelf.projects.reduce(0) { $0 + entries(in: $1).count } }
-    private var allSlots: [WorkspaceSlot] { shelf.projects.flatMap(\.slots) }
-    private var active: Int { allSlots.filter { $0.session.phase == .running || $0.session.phase == .waiting }.count }
-    private var waiting: Int { allSlots.filter { $0.session.phase == .waiting }.count }
-    private var discoveryProgress: Int { (discoverySteps & 15).nonzeroBitCount }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            wordmark
-            HStack(spacing: 5) {
-                navigation("Dashboard", symbol: "square.grid.2x2", target: .dashboard, trailing: nil)
-                navigation("Matrix", symbol: "square.3.layers.3d", target: .matrix, trailing: "\(sessionCount) · ⌘M")
-            }.padding(.horizontal, 12)
-            sectionHeader
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Image(systemName: "square.stack.3d.up").font(.system(size: 14, weight: .semibold)).foregroundStyle(NWInk.green)
+                    Text("项目索引").font(.system(size: 16, weight: .bold))
+                    Spacer()
+                    Text(String(shelf.projects.count)).font(NWInk.mono(12)).foregroundStyle(NWInk.muted)
+                }
+                HStack(spacing: 5) {
+                    projectCommand("打开", action: .open, perform: onOpen)
+                    projectCommand("新建", action: .project, perform: onNew)
+                }
+            }.padding(.horizontal, 11).padding(.vertical, 13)
+            HStack(spacing: 7) {
+                Image(systemName: "line.3.horizontal.decrease").font(.system(size: 11))
+                TextField("筛选项目或会话", text: $search).textFieldStyle(.plain)
+                    .font(.system(size: 11)).accessibilityLabel("筛选项目或会话")
+                if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }
+            }.foregroundStyle(NWInk.muted).padding(.horizontal, 9).frame(height: 28)
+                .background(NWInk.base).overlay(Rectangle().strokeBorder(NWInk.edge))
+                .padding(.horizontal, 14).padding(.bottom, 14)
+            NWInk.edge.frame(height: 1)
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    if !shelf.projects.isEmpty {
-                        ForEach(displayedProjects, id: \.projectURL) { owner in
-                            if let project = owner.projectURL { projectGroup(project, owner: owner) }
-                        }
-                    } else {
-                        Button(action: onOpen) {
-                            Label("打开项目文件夹", systemImage: "folder.badge.plus")
-                                .font(.system(size: 13)).frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(12).contentShape(Rectangle())
-                        }.buttonStyle(.plain).foregroundColor(SidebarInk.text)
-                            .background(RoundedRectangle(cornerRadius: 9).fill(.white.opacity(0.025)))
-                            .overlay(RoundedRectangle(cornerRadius: 9).stroke(SidebarInk.border))
-                    }
-                }.padding(.horizontal, 7).padding(.bottom, 5)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            if !dismissedDiscovery { discovery }
-            footer
-        }
-        .background(OneStyle.sidebar(theme).opacity(0.94))
-        .onAppear { recordVisit(page) }
-        .onChange(of: page) { recordVisit($0) }
-        .overlay(alignment: .trailing) { Rectangle().fill(SidebarInk.border).frame(width: 1) }
-
-    }
-
-    private func recordVisit(_ page: OnePage) {
-        let index: Int
-        switch page { case .terminal: index = 0; case .files: index = 1; case .matrix: index = 2; case .dashboard: index = 3 }
-        discoverySteps |= 1 << index
-    }
-
-    private var wordmark: some View {
-        ZStack(alignment: .top) {
-            Canvas { context, size in
-                let left: CGFloat = 11, right = size.width - 11, bottom = size.height - 12
-                let width = max(1, right - left)
-                for i in 0..<2 {
-                    let y = bottom - CGFloat(i) * 2.5
-                    var p = Path()
-                    p.move(to: CGPoint(x: left, y: y))
-                    p.addQuadCurve(to: CGPoint(x: right, y: y), control: CGPoint(x: size.width/2, y: y - 27 + CGFloat(i)*3))
-                    context.stroke(p, with: .linearGradient(Gradient(colors: [.clear, SidebarInk.quiet.opacity(i == 0 ? 0.6 : 0.22), .clear]),
-                                                            startPoint: CGPoint(x: left - 10, y: 0), endPoint: CGPoint(x: right + 10, y: 0)),
-                                   lineWidth: i == 0 ? 1 : 0.6)
-                }
-                for i in 1...13 {
-                    let t = CGFloat(i) / 14
-                    let x = left + width * t, y = bottom - 54 * (1 - t) * t
-                    var tick = Path()
-                    let h: CGFloat = i.isMultiple(of: 3) ? 2 : 1
-                    tick.move(to: CGPoint(x: x, y: y - h)); tick.addLine(to: CGPoint(x: x, y: y + h))
-                    context.stroke(tick, with: .color(SidebarInk.quiet.opacity(0.48)), lineWidth: 0.8)
-                }
-            }.accessibilityHidden(true)
-            if let image = Self.mark {
-                Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
-                    .frame(width: 120, height: 46).padding(.top, 6).accessibilityLabel("One · All agents in one.")
-            } else {
-                VStack(spacing: 0) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "chevron.right.2").font(.system(size: 19, weight: .black)).foregroundColor(SidebarInk.blue)
-                        Text("One").font(.system(size: 25, weight: .semibold))
-                    }
-                    Text("All agents in one.").font(.system(size: 9)).foregroundColor(SidebarInk.quiet)
-                }.padding(.top, 7).foregroundColor(.white)
-            }
-        }.frame(height: 93)
-    }
-
-    private func navigation(_ title: String, symbol: String, target: OnePage, trailing: String?) -> some View {
-        let selected = page == target
-        return Button { onNavigate(target) } label: {
-            HStack(spacing: 5) {
-                if trailing == nil { Spacer(minLength: 0) }
-                Image(systemName: symbol).font(.system(size: 12))
-                Text(title).font(.system(size: 12))
-                Spacer(minLength: 0)
-                if let trailing {
-                    Text(trailing).font(.system(size: 9, design: .monospaced)).lineLimit(1).foregroundColor(SidebarInk.muted)
-                }
-            }.padding(.horizontal, 8).frame(maxWidth: .infinity).frame(height: 32)
-                .background(RoundedRectangle(cornerRadius: 7).fill(selected ? SidebarInk.blue.opacity(0.19) : Color.white.opacity(0.013)))
-                .overlay(RoundedRectangle(cornerRadius: 7).stroke(selected ? SidebarInk.blue.opacity(0.66) : SidebarInk.border))
-                .foregroundColor(selected ? SidebarInk.blue : SidebarInk.quiet).contentShape(Rectangle())
-        }.buttonStyle(.plain).help(title == "Matrix" ? "打开 Matrix (⌘M)" : "打开 Dashboard")
-    }
-
-    private var sectionHeader: some View {
-        HStack(spacing: 5) {
-            Text("当前项目").font(.system(size: 12, weight: .medium))
-            Text(String(shelf.projects.count)).font(.system(size: 10, weight: .semibold))
-                .padding(.horizontal, 5).padding(.vertical, 1).background(Capsule().fill(.white.opacity(0.055)))
-            Spacer()
-            Text("\(sessionCount) 会话").font(.system(size: 11)).foregroundColor(SidebarInk.quiet)
-            Button(action: onNew) {
-                Label("新建", systemImage: "plus").font(.system(size: 11, weight: .medium))
-                    .padding(.horizontal, 6).frame(height: 20)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(SidebarInk.blue.opacity(0.08)))
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(SidebarInk.blue.opacity(0.48)))
-                    .contentShape(Rectangle())
-            }.buttonStyle(.plain).foregroundColor(SidebarInk.text)
-                .help("新建项目或打开已有文件夹")
-        }.foregroundColor(SidebarInk.quiet).padding(.horizontal, 12).padding(.top, 4).frame(height: 39)
-    }
-
-    private func projectGroup(_ project: URL, owner: Workspace) -> some View {
-        let expanded = !foldedProjects.contains(project.path)
-        let current = shelf.current === owner
-        let branchName = shelf.branch(for: owner) ?? (current ? branch : nil)
-        let marker = shelf.projects.first === owner ? SidebarInk.lilac : SidebarInk.green
-        let pinned = pinnedPaths.contains(project.path)
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 5) {
-                Button {
-                    if current {
-                        if expanded { foldedProjects.insert(project.path) }
-                        else { foldedProjects.remove(project.path) }
-                    } else {
-                        shelf.activate(owner)
-                        foldedProjects.remove(project.path)
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right").frame(width: 10).font(.system(size: 8, weight: .semibold)).foregroundColor(SidebarInk.quiet)
-                        Image(systemName: "folder").font(.system(size: 12)).foregroundColor(marker)
-                        Text(project.lastPathComponent).font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.middle).layoutPriority(1)
-                        if let branch = branchName {
-                            HStack(spacing: 3) {
-                                Image(systemName: "point.topleft.down.to.point.bottomright.curvepath").font(.system(size: 8))
-                                Text(branch).font(.system(size: 10, design: .monospaced)).lineLimit(1).truncationMode(.middle)
-                            }.padding(.horizontal, 4).frame(height: 17)
-                                .foregroundColor(SidebarInk.branch)
-                                .background(RoundedRectangle(cornerRadius: 4).fill(SidebarInk.branch.opacity(0.095)))
-                        }
-                        Spacer(minLength: 0)
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain).help(project.path)
-                GeometryReader { geo in
-                    Button {
-                        let rect = geo.frame(in: .named("oneDesktop"))
-                        onWheel(owner, CGPoint(x: rect.midX, y: rect.midY))
-                    } label: {
-                        ZStack {
-                            Circle().strokeBorder(SidebarInk.blue.opacity(0.86), lineWidth: 1.2).frame(width: 11, height: 11)
-                            Circle().fill(SidebarInk.blue.opacity(0.85)).frame(width: 3.8, height: 3.8)
-                        }.frame(width: 21, height: 21)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(SidebarInk.blue.opacity(0.09)))
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(SidebarInk.blue.opacity(0.33)))
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel("打开工具轮盘，" + project.lastPathComponent)
-                        .help("打开项目工具轮盘")
-                }.frame(width: 21, height: 21)
-                Button { togglePin(project.path) } label: {
-                    Image(systemName: pinned ? "pin.fill" : "pin")
-                        .rotationEffect(.degrees(40)).font(.system(size: 10))
-                        .foregroundColor(pinned ? marker : SidebarInk.muted.opacity(0.65))
-                        .frame(width: 20, height: 23).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel((pinned ? "取消固定" : "固定项目") + "，" + project.lastPathComponent)
-                    .help(pinned ? "取消固定项目" : "固定项目至顶部")
-            }.padding(.horizontal, 10).frame(height: 36)
-                .background(marker.opacity(current ? 0.105 : 0.068))
-                .overlay(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 1.5).fill(marker.opacity(0.92)).frame(width: 3, height: 22)
-                }.contextMenu { projectActions(project, owner: owner) }
-            if expanded {
-                SidebarFilesRow(project: project, selected: current && page == .files, marker: marker) {
-                    shelf.activate(owner)
-                    onNavigate(.files)
-                }
-                let entries = entries(in: owner)
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(entries.enumerated()), id: \.element.id) { i, entry in
-                        treeRow(entry, last: i == entries.count - 1, owner: owner)
+                    if shelf.projects.isEmpty {
+                        Text("尚未打开项目").foregroundStyle(NWInk.muted)
+                            .font(.system(size: 12)).padding(16)
                     }
-                }.padding(.bottom, entries.isEmpty ? 0 : 3)
+                    ForEach(ordered, id: \.projectURL) { owner in
+                        if let url = owner.projectURL {
+                            let rows = entries(owner)
+                            let match = search.isEmpty || url.lastPathComponent.localizedStandardContains(search)
+                            let filtered = match ? rows : rows.filter { title($0, owner).localizedStandardContains(search) }
+                            if match || !filtered.isEmpty { project(url, owner, filtered) }
+                        }
+                    }
+                }
             }
-        }.foregroundColor(SidebarInk.text)
-            .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.022)))
-            .clipShape(RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(current ? marker.opacity(0.36) : marker.opacity(0.19)))
+            if !workspace.slots.isEmpty {
+                NWInk.edge.frame(height: 1)
+                HStack(spacing: 4) {
+                    stepButton(.previousSession, direction: -1)
+                    Spacer(minLength: 1)
+                    stepButton(.nextSession, direction: 1)
+                }.padding(.horizontal, 10).frame(height: 35)
+                    .disabled(workspace.slots.count < 2).opacity(workspace.slots.count < 2 ? 0.56 : 1)
+            }
+        }.foregroundStyle(NWInk.text).background(NWInk.panel)
+            .overlay(alignment: .trailing) { NWInk.edge.frame(width: 1) }
     }
 
-    private func start(in owner: Workspace) {
-        shelf.activate(owner)
-        owner.newThread()
-        onNavigate(.terminal)
+    private func projectCommand(_ title: String, action: Action, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            HStack(spacing: 3) {
+                Text(title).font(.system(size: 11, weight: .medium))
+                Spacer(minLength: 0)
+                StationKeycap(text: action.shortcut)
+            }.padding(.horizontal, 5).frame(maxWidth: .infinity).frame(height: 26)
+                .background(NWInk.raised, in: RoundedRectangle(cornerRadius: 4)).contentShape(Rectangle())
+        }.buttonStyle(StationInteraction(tint: NWInk.cyan)).help(action.title + "  " + action.shortcut)
     }
 
-    @ViewBuilder private func projectActions(_ project: URL, owner: Workspace) -> some View {
-        Button("新建 Codex 会话") { start(in: owner) }.disabled(!owner.canOpenThread)
-        Button("打开项目文件夹…", action: onOpen)
-        Button("在访达中显示") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: project.path) }
-        Button("刷新历史会话") { owner.refreshHistory(); shelf.refreshBranch(for: owner) }
+    private func stepButton(_ action: Action, direction: Int) -> some View {
+        Button { onStep(direction) } label: {
+            HStack(spacing: 4) {
+                Image(systemName: direction < 0 ? "arrow.left" : "arrow.right").font(.system(size: 10))
+                StationKeycap(text: action.shortcut)
+            }.padding(.vertical, 3).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(action.title).help(action.title + "  " + action.shortcut)
     }
 
-    private func treeRow(_ entry: SidebarEntry, last: Bool, owner: Workspace) -> some View {
-        let title: String, model: String?, date: Date?, state: String, dot: Color, selected: Bool
-        let tool: WorkbenchTool
-        let marker = shelf.projects.first === owner ? SidebarInk.lilac : SidebarInk.green
+    private func entries(_ owner: Workspace) -> [SidebarEntry] {
+        let ids = Set(owner.slots.compactMap(\.nativeID))
+        return owner.slots.map(SidebarEntry.live) + owner.history.filter { !ids.contains($0.id) }.map(SidebarEntry.saved)
+    }
+
+    private func title(_ entry: SidebarEntry, _ owner: Workspace) -> String {
+        switch entry {
+        case .live(let slot): return slot.title
+        case .saved(let thread): return owner.displayTitle(for: thread)
+        }
+    }
+
+    private func project(_ url: URL, _ owner: Workspace, _ rows: [SidebarEntry]) -> some View {
+        let current = shelf.current === owner
+        let open = !folded.contains(url.path) || !search.isEmpty
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                Button {
+                    if !current { shelf.activate(owner); folded.remove(url.path) }
+                    else if open { folded.insert(url.path) } else { folded.remove(url.path) }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: open ? "chevron.down" : "chevron.right").font(NWInk.mono(9))
+                        Text(verbatim: url.lastPathComponent).font(NWInk.mono(13,.semibold)).lineLimit(1)
+                        if pinned.contains(url.path) { Image(systemName: "pin.fill").font(.system(size: 9)) }
+                        Spacer(minLength: 0)
+                    }.contentShape(Rectangle()).foregroundStyle(current ? NWInk.green : NWInk.text)
+                }.buttonStyle(.plain).help(url.path)
+                GeometryReader { geo in
+                    ChromeButton(symbol: "plus", label: "启动工具，" + url.lastPathComponent) {
+                        let rect = geo.frame(in: .named("oneDesktop"))
+                        onWheel(owner, .init(x: rect.midX, y: rect.midY))
+                    }
+                }.frame(width: 29,height: 28)
+            }.padding(.leading, 14).padding(.trailing, 7).frame(height: 40)
+                .background(current ? NWInk.raised : NWInk.panel)
+                .contextMenu {
+                    Button(pinned.contains(url.path) ? "取消固定" : "固定项目") {
+                        var paths = pinned
+                        if paths.contains(url.path) { paths.removeAll { $0 == url.path } } else { paths.append(url.path) }
+                        if let bytes = try? JSONEncoder().encode(paths) { pins = bytes }
+                    }
+                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                    Button("刷新会话列表") { owner.refreshHistory(); shelf.refreshBranch(for: owner) }
+                    Button("新建 Codex 原生会话") { shelf.activate(owner); owner.newThread() }
+                        .disabled(!owner.canOpenThread)
+                }
+            if open {
+                SidebarFilesRow(branch: shelf.branch(for: owner)) {
+                    shelf.activate(owner); onFiles()
+                }
+                ForEach(rows) { entry in session(entry, owner) }
+            }
+            NWInk.edge.frame(height: 1)
+        }
+    }
+
+    private func session(_ entry: SidebarEntry, _ owner: Workspace) -> some View {
+        let selected: Bool, selectedTool: WorkbenchTool, state: String, statusColor: Color
         switch entry {
         case .live(let slot):
-            tool = slot.tool; title = slot.title; model = slot.claude?.model ?? slot.session.model
-            date = slot.claude?.lastUpdatedAt ?? slot.session.threads.first(where: { $0.id == slot.session.threadID })?.updatedAt
-            if let terminal = slot.terminal {
-                state = terminal.statusText
-                dot = terminal.isRunning ? SidebarInk.green : SidebarInk.muted
-            } else {
-                (state, dot) = phaseInfo(slot.phase)
+            selected = owner === shelf.current && slot.id == owner.selectedID
+            selectedTool = slot.tool
+            if let term = slot.terminal { state = term.statusText; statusColor = term.isRunning ? NWInk.green : NWInk.muted }
+            else {
+                switch slot.phase {
+                case .running: state = "运行中"; statusColor = NWInk.green
+                case .ready: state = "就绪"; statusColor = NWInk.green
+                case .waiting: state = "等待输入"; statusColor = NWInk.amber
+                case .failed: state = "错误"; statusColor = NWInk.amber
+                case .readOnly: state = "只读"; statusColor = NWInk.muted
+                case .connecting: state = "连接中"; statusColor = NWInk.muted
+                case .idle: state = "空闲"; statusColor = NWInk.muted
+                }
             }
-            selected = shelf.current === owner && owner.selectedID == slot.id && page == .terminal
-        case .saved(let thread):
-            tool = .codex; title = owner.displayTitle(for: thread); model = thread.model; date = thread.updatedAt
-            state = "历史会话"; dot = SidebarInk.muted; selected = false
+        case .saved:
+            selected = false; selectedTool = .codex; state = "历史"; statusColor = NWInk.muted
         }
         return Button {
             shelf.activate(owner)
-            switch entry {
-            case .live(let slot): onSelect(slot.id)
-            case .saved(let row): onResume(row.id)
-            }
+            switch entry { case .live(let slot): onSelect(slot.id); case .saved(let row): onResume(row.id) }
         } label: {
-            HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7).fill(tool == .shell ? Color.black.opacity(0.23) : Color.white.opacity(0.035))
-                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(selected ? SidebarInk.blue.opacity(0.45) : SidebarInk.border))
-                    OneToolGlyph(tool: tool, size: 16)
-                }.frame(width: 26, height: 26)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular)).foregroundColor(selected ? .white : SidebarInk.text)
-                        .lineLimit(1).truncationMode(.tail)
+            HStack(spacing: 9) {
+                OneToolGlyph(tool: selectedTool, size: 15).frame(width: 19)
+                VStack(alignment: .leading,spacing: 4) {
+                    Text(verbatim: title(entry,owner)).font(.system(size: 12, weight: selected ? .semibold : .regular)).lineLimit(1)
                     HStack(spacing: 5) {
-                        Circle().fill(dot).frame(width: 5, height: 5)
-                        Text(state).font(.system(size: 10))
-                        if let model {
-                            Text(model).font(.system(size: 9, design: .monospaced)).lineLimit(1).truncationMode(.middle)
-                                .foregroundColor(SidebarInk.blue.opacity(0.85))
-                        }
-                    }.foregroundColor(SidebarInk.quiet).lineLimit(1)
+                        Rectangle().fill(statusColor).frame(width: 4,height: 4)
+                        Text(verbatim: selectedTool.title + " / " + state).lineLimit(1)
+                    }.font(NWInk.mono(9)).foregroundStyle(NWInk.muted)
                 }
-                Spacer(minLength: 0)
-                if let date { Text(age(date)).font(.system(size: 9, design: .monospaced)).foregroundColor(SidebarInk.muted).frame(maxHeight: .infinity, alignment: .top).padding(.top, 13) }
-            }.padding(.leading, 33).padding(.trailing, 11).frame(height: 61).frame(maxWidth: .infinity, alignment: .leading)
-                .background(alignment: .leading) {
-                    Canvas { ctx, size in
-                        let x: CGFloat = 16, y = size.height / 2
-                        var p = Path(); p.move(to: CGPoint(x: x, y: 0))
-                        if !last { p.addLine(to: CGPoint(x: x, y: size.height)); p.move(to: CGPoint(x: x, y: y - 8)) }
-                        else { p.addLine(to: CGPoint(x: x, y: y - 8)) }
-                        p.addQuadCurve(to: CGPoint(x: x + 8, y: y), control: CGPoint(x: x, y: y))
-                        p.addLine(to: CGPoint(x: 32, y: y))
-                        ctx.stroke(p, with: .color(marker.opacity(selected ? 0.72 : 0.34)), lineWidth: selected ? 1.4 : 1)
-                    }
-                }
-                .background {
-                    RoundedRectangle(cornerRadius: 8).fill(
-                        LinearGradient(colors: selected ? [SidebarInk.blue.opacity(0.19), SidebarInk.blue.opacity(0.10)]
-                                       : [.white.opacity(hovering == entry.id ? 0.042 : 0), .white.opacity(hovering == entry.id ? 0.042 : 0)],
-                                       startPoint: .top, endPoint: .bottom))
-                }
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? SidebarInk.blue.opacity(0.43) : .clear))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).padding(.horizontal, 3)
-            .onHover { inside in if inside { hovering = entry.id } else if hovering == entry.id { hovering = nil } }
-            .help(title)
-            .oneSecondaryAction("会话操作", in: "oneDesktop") { point in
-                onSessionMenu(owner, entry, point)
-            }
-    }
-
-    private func phaseInfo(_ phase: SessionPhase) -> (String, Color) {
-        switch phase {
-        case .idle: return ("空闲", SidebarInk.muted)
-        case .connecting: return ("连接中", SidebarInk.blue)
-        case .ready: return ("Ready", SidebarInk.green)
-        case .readOnly: return ("只读", .yellow)
-        case .running: return ("Running", SidebarInk.blue)
-        case .waiting: return ("Waiting", .yellow)
-        case .failed: return ("Failed", SidebarInk.branch)
-        }
-    }
-
-    private func age(_ date: Date) -> String {
-        let minutes = Int(max(0, Date().timeIntervalSince(date)) / 60)
-        if minutes < 1 { return "刚刚" }
-        if minutes < 60 { return "\(minutes)m" }
-        if minutes < 1440 { return "\(minutes / 60)h" }
-        return "\(minutes / 1440)d"
-    }
-
-    private var discovery: some View {
-        HStack(spacing: 0) {
-            Button { showGuide.toggle() } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "sparkle.magnifyingglass").font(.system(size: 10)).foregroundColor(SidebarInk.blue)
-                    Text("探索 One").font(.system(size: 11, weight: .medium))
-                    Text("\(discoveryProgress)/4").font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundColor(SidebarInk.blue)
-                    Spacer()
-                    HStack(spacing: 2) {
-                        ForEach(0..<4, id: \.self) { i in
-                            Capsule().fill(i < discoveryProgress ? SidebarInk.blue : SidebarInk.border).frame(width: 7, height: 2)
-                        }
-                    }.accessibilityHidden(true)
-                }.contentShape(Rectangle()).padding(.leading, 9).padding(.trailing, 6).frame(height: 29)
-            }.buttonStyle(.plain)
-                .popover(isPresented: $showGuide, arrowEdge: .top) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("探索 One").font(.headline)
-                        guide("square.3.layers.3d", "Matrix", "查看并行会话，点击卡片进入对话。")
-                        guide("square.grid.2x2", "Dashboard", "查看项目活动和 Codex 用量。")
-                        guide("sidebar.left", "Files", "浏览文件，查看当前项目的 Git 改动。")
-                    }.padding(17).frame(width: 290)
-                }
-            Button { dismissedDiscovery = true } label: {
-                Image(systemName: "xmark").font(.system(size: 8)).foregroundColor(SidebarInk.muted).frame(width: 22, height: 29)
-            }.buttonStyle(.plain).help("关闭探索 One").accessibilityLabel("关闭探索 One")
-        }.foregroundColor(SidebarInk.text)
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(SidebarInk.border))
-            .padding(.horizontal, 7).padding(.bottom, 5)
-    }
-
-    private func guide(_ symbol: String, _ title: String, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: symbol).frame(width: 17).foregroundColor(SidebarInk.blue)
-            VStack(alignment: .leading, spacing: 2) { Text(title).font(.system(size: 12, weight: .semibold)); Text(text).font(.system(size: 11)).foregroundColor(.secondary) }
-        }
-    }
-
-    private var footer: some View {
-        HStack(spacing: 7) {
-            Circle().fill(waiting > 0 ? .yellow : active > 0 ? SidebarInk.blue : SidebarInk.green).frame(width: 6, height: 6)
-            Text(status).font(.system(size: 10)).foregroundColor(SidebarInk.quiet).lineLimit(1)
-            Spacer()
-            footerButton("command", help: "命令面板", action: onPalette)
-            footerButton("sidebar.left", help: "折叠侧边栏", action: onToggleSidebar)
-            footerButton("slider.horizontal.3", help: "设置", action: onSettings)
-        }.padding(.horizontal, 10).frame(height: 37)
-            .overlay(alignment: .top) { Rectangle().fill(SidebarInk.border).frame(height: 1) }
-    }
-
-    private var status: String {
-        if waiting > 0 { return "\(waiting) 个会话等待处理" }
-        if active > 0 { return "\(active) 个会话运行中" }
-        if allSlots.contains(where: { $0.session.phase == .failed }) { return "会话出现错误" }
-        if workspace.session.phase == .connecting { return "正在连接" }
-        return workspace.projectURL == nil ? "未打开项目" : "全部就绪"
-    }
-
-    private func footerButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Image(systemName: symbol).font(.system(size: 11)).frame(width: 17, height: 24) }
-            .buttonStyle(.plain).foregroundColor(SidebarInk.quiet).help(help).accessibilityLabel(help)
+                Spacer(minLength: 2)
+                if selected { Image(systemName: "chevron.right").font(NWInk.mono(10)).foregroundStyle(NWInk.green) }
+            }.padding(.horizontal, 15).frame(height: 45)
+                .background(selected ? NWInk.green.opacity(0.075) : .clear)
+                .overlay(alignment: .leading) { if selected { NWInk.green.frame(width: 2) } }.contentShape(Rectangle())
+        }.buttonStyle(StationInteraction(tint: NWInk.green, radius: 0)).help(title(entry,owner))
+            .oneSecondaryAction("会话操作", in:"oneDesktop") { point in onSessionMenu(owner,entry,point) }
     }
 }
 
 private struct SidebarFilesRow: View {
-    let project: URL
-    let selected: Bool
-    let marker: Color
+    let branch: String?
     let open: () -> Void
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var summary = GitChangeSummary.empty
-
     var body: some View {
-        let dirty = summary.count > 0
         Button(action: open) {
-            HStack(spacing: 7) {
-                if dirty {
-                    Circle().fill(SidebarInk.blue).frame(width: 6, height: 6).frame(width: 12)
-                } else {
-                    Image(systemName: "sidebar.left").font(.system(size: 12)).foregroundColor(marker)
-                }
-                Text(dirty ? "Files & Diff" : "Files").font(.system(size: 12, weight: dirty ? .semibold : .medium))
+            HStack(spacing: 6) {
+                Image(systemName: branch == nil ? "folder" : "arrow.triangle.branch")
+                Text(verbatim: branch ?? "项目文件").lineLimit(1)
                 Spacer(minLength: 0)
-                if summary.additions > 0 {
-                    Text("+\(summary.additions)").font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundColor(SidebarInk.green)
-                }
-                if summary.deletions > 0 {
-                    Text("−\(summary.deletions)").font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundColor(SidebarInk.branch)
-                }
-                if dirty {
-                    Text(String(summary.count)).font(.system(size: 10, weight: .semibold)).foregroundColor(.yellow.opacity(0.88))
-                        .padding(.horizontal, 5).frame(height: 17)
-                        .background(RoundedRectangle(cornerRadius: 4).fill(.yellow.opacity(0.10)))
-                        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.yellow.opacity(0.27)))
-                }
-                Text("⌘ O").font(.system(size: 10, weight: .medium)).padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(.white.opacity(0.045)))
-                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(SidebarInk.border))
-            }.padding(.horizontal, 12).frame(height: 32).contentShape(Rectangle())
-        }.buttonStyle(.plain).foregroundColor(SidebarInk.text)
-            .background(selected ? SidebarInk.blue.opacity(0.18) : Color.white.opacity(0.039))
-            .overlay(alignment: .leading) {
-                if selected { RoundedRectangle(cornerRadius: 1.5).fill(SidebarInk.blue).frame(width: 3, height: 21) }
-            }
-            .overlay(alignment: .bottom) { Rectangle().fill(SidebarInk.border).frame(height: 1) }
-            .task(id: scenePhase) {
-                guard scenePhase != .background else { return }
-                while !Task.isCancelled {
-                    let result = (try? await GitChanges.summary(in: project)) ?? .empty
-                    guard !Task.isCancelled else { return }
-                    if result != summary { summary = result }
-                    do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
-                }
-            }
-            .help(dirty ? "\(summary.count) 个变更文件；已跟踪文件增加 \(summary.additions) 行、删除 \(summary.deletions) 行" : "打开项目文件")
+                Text(verbatim: Action.files.shortcut)
+            }.font(NWInk.mono(10)).foregroundStyle(NWInk.muted)
+                .padding(.horizontal, 14).frame(height: 27).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel("项目文件与改动").help("展开文件栏  " + Action.files.shortcut)
     }
 }

@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import SwiftUI
 
-enum OnePage: String { case terminal, matrix, dashboard, files }
+private enum StationDestination { case terminal, matrix, dashboard, files }
 private enum Layer { case settings, palette, newProject, prompts, wheel, sessionMenu, rename, handoff }
 
 private final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -13,20 +13,27 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
-private enum Action: String, CaseIterable {
-    case open, project, new, newClaude, files, matrix, dashboard, terminal, sidebar, palette, settings, prompts
+enum Action: String, CaseIterable {
+    case open, project, new, newClaude, newShell, codexCLI, files, matrix, dashboard, terminal
+    case previousSession, nextSession, splitTerminal, launcher, sidebar, palette, settings, prompts
 
     var title: String {
         switch self {
         case .open: return "打开已有项目…"
         case .project: return "新建或打开项目…"
         case .new: return "新建 Codex 工作台会话"
-        case .newClaude: return "新建 Claude Code 工作台会话"
-        case .files: return "打开 Files 与 Changes"
-        case .matrix: return "打开 Mission Control"
-        case .dashboard: return "打开 Dashboard"
-        case .terminal: return "返回当前终端"
-        case .sidebar: return "切换侧栏"
+        case .newClaude: return "打开 Claude Code"
+        case .newShell: return "打开 Shell"
+        case .codexCLI: return "打开 Codex CLI"
+        case .files: return "展开或收起文件栏"
+        case .matrix: return "打开会话总览"
+        case .dashboard: return "打开用量面板"
+        case .terminal: return "聚焦当前会话"
+        case .launcher: return "新会话启动轮盘"
+        case .splitTerminal: return "分屏终端"
+        case .previousSession: return "上一个会话"
+        case .nextSession: return "下一个会话"
+        case .sidebar: return "显示或隐藏项目索引"
         case .palette: return "命令面板"
         case .settings: return "设置…"
         case .prompts: return "提示词足迹"
@@ -38,15 +45,58 @@ private enum Action: String, CaseIterable {
         case .open: return "folder"
         case .project: return "folder.badge.plus"
         case .new: return "camera.aperture"
-        case .newClaude: return "message"
-        case .files: return "sidebar.left"
+        case .newClaude: return "sparkle"
+        case .newShell: return "terminal"
+        case .codexCLI: return "chevron.left.forwardslash.chevron.right"
+        case .files: return "sidebar.right"
         case .matrix: return "square.3.layers.3d"
         case .dashboard: return "square.grid.2x2"
-        case .terminal: return "return"
+        case .terminal: return "scope"
+        case .launcher: return "plus.circle"
+        case .splitTerminal: return "rectangle.split.1x2"
+        case .previousSession: return "arrow.left"
+        case .nextSession: return "arrow.right"
         case .sidebar: return "sidebar.leading"
         case .palette: return "command"
         case .settings: return "slider.horizontal.3"
         case .prompts: return "clock.arrow.circlepath"
+        }
+    }
+
+    var key: KeyEquivalent {
+        switch self {
+        case .new, .project: return "n"
+        case .newShell, .codexCLI: return "t"
+        case .newClaude: return "c"
+        case .open, .files: return "o"
+        case .matrix: return "m"
+        case .dashboard: return "u"
+        case .launcher: return "p"
+        case .splitTerminal: return "j"
+        case .terminal: return "1"
+        case .previousSession: return .leftArrow
+        case .nextSession: return .rightArrow
+        case .sidebar: return "\\"
+        case .palette: return "k"
+        case .settings: return ","
+        case .prompts: return "d"
+        }
+    }
+
+    var modifiers: EventModifiers {
+        switch self {
+        case .project, .newClaude, .codexCLI, .open, .matrix, .dashboard, .splitTerminal, .launcher: return [.shift, .command]
+        case .previousSession, .nextSession: return [.option, .command]
+        default: return .command
+        }
+    }
+
+    var shortcut: String {
+        let prefix = modifiers.contains(.option) ? "⌥⌘" : modifiers.contains(.shift) ? "⇧⌘" : "⌘"
+        switch self {
+        case .previousSession: return prefix + "←"
+        case .nextSession: return prefix + "→"
+        default: return prefix + String(key.character).uppercased()
         }
     }
 }
@@ -58,8 +108,10 @@ private let launchCLI = Notification.Name("local.codexworkbench.launchCLI")
 struct WorkbenchApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
+    init() { NullwavePreferences.importEditorPreferences() }
+
     var body: some Scene {
-        Window("Codex Workbench", id: "workbench") {
+        Window("Nullwave", id: "station") {
             Desktop().preferredColorScheme(.dark)
         }
         .defaultSize(width: 1340, height: 824)
@@ -67,34 +119,42 @@ struct WorkbenchApp: App {
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {
-                item(.new).keyboardShortcut("n")
-                item(.open).keyboardShortcut("o", modifiers: [.command, .shift])
+                item(.launcher)
+                item(.new)
+                item(.newShell)
+                item(.newClaude)
+                item(.codexCLI)
+                Divider()
+                item(.open)
+                item(.project)
             }
-            CommandGroup(replacing: .appSettings) { item(.settings).keyboardShortcut(",") }
-            CommandMenu("外观") {
-                item(.sidebar).keyboardShortcut("\\")
-                item(.matrix).keyboardShortcut("m")
-                item(.dashboard)
+            CommandGroup(replacing: .appSettings) { item(.settings) }
+            CommandMenu("工作区") {
+                item(.palette)
                 item(.terminal)
-                item(.files).keyboardShortcut("o")
+                item(.previousSession)
+                item(.nextSession)
+                Divider()
+                item(.files)
+                item(.splitTerminal)
+                item(.matrix)
+                item(.dashboard)
+                item(.sidebar)
+                item(.prompts)
             }
             CommandMenu("Agents") {
-                Menu("在终端中打开") {
+                Menu("在 Nullwave 中启动 CLI") {
                     ForEach(OneAgentWheel.tools) { tool in
                         Button(tool.title) { NotificationCenter.default.post(name: launchCLI, object: tool.rawValue) }
                     }
                 }
-                Divider()
-                item(.new)
-                item(.newClaude)
-                item(.prompts).keyboardShortcut("d")
             }
-            CommandMenu("快捷键") { item(.palette).keyboardShortcut("k") }
         }
     }
 
     private func item(_ action: Action) -> some View {
         Button(action.title) { NotificationCenter.default.post(name: performAction, object: action.rawValue) }
+            .keyboardShortcut(action.key, modifiers: action.modifiers)
     }
 }
 
@@ -109,7 +169,7 @@ private struct WindowChrome: NSViewRepresentable {
             window.titleVisibility = .hidden
             window.isMovableByWindowBackground = false
             for kind: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
-                window.standardWindowButton(kind)?.isHidden = true
+                window.standardWindowButton(kind)?.isHidden = false
             }
             if ProcessInfo.processInfo.arguments.contains("--match-display"), let screen = window.screen ?? NSScreen.main {
                 DispatchQueue.main.async { window.setFrame(screen.visibleFrame, display: true) }
@@ -146,16 +206,16 @@ private final class ProjectStarts: ObservableObject {
         if owner.canOpenThread {
             owner.newThread()
             finish(project, id: owner.selectedID)
-        } else if owner.session.phase == .connecting {
+        } else if owner.browser.phase == .connecting {
             // The project manager publishes ready before its stored phase changes.
             // Defer delivery so newThread sees the completed handshake.
-            pendingStarts[project] = owner.session.$phase
+            pendingStarts[project] = owner.browser.$phase
                 .first(where: { $0 == .ready || $0 == .failed })
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self, weak owner] phase in
                     self?.pendingStarts[project] = nil
                     if phase == .ready, let owner {
-                        if owner.selectedID == nil { owner.newThread() }
+                        owner.newThread()
                         self?.finish(project, id: owner.selectedID)
                     } else { self?.finish(project, id: nil) }
                 }
@@ -173,10 +233,15 @@ private struct Desktop: View {
     @StateObject private var telemetry = OneTelemetry()
     @StateObject private var changes = GitChanges()
     @AppStorage("oneRestore") private var restore = true
-    @AppStorage("oneTheme") private var theme = "Catppuccin Mocha"
-    @AppStorage("oneBackdrop") private var backdrop = "电影雷雨夜"
+    @AppStorage("oneTheme") private var theme = "Phosphor"
+    @AppStorage("oneBackdrop") private var backdrop = "纯净深色"
     @AppStorage("oneStill") private var still = false
-    @State private var page: OnePage = .terminal
+    @State private var detail: StationDestination?
+    @State private var inspectorExpanded = false
+    @State private var splitProjects = Set<URL>()
+    @State private var splitFraction: CGFloat = 0.33
+    @State private var detailFraction: CGFloat = 0.42
+    @StateObject private var inspectorState = StationInspectorState()
     @State private var layer: Layer?
     @State private var sidebar = true
     @State private var started = false
@@ -187,7 +252,6 @@ private struct Desktop: View {
     @State private var renameText = ""
     @State private var renameProblem: String?
     @State private var renaming = false
-    @State private var launchIssue: String?
     @StateObject private var projectStarts = ProjectStarts()
     private var workspace: Workspace { shelf.current }
     private var draft: Binding<String> {
@@ -199,20 +263,23 @@ private struct Desktop: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let sideWidth = min(540, max(224, (geometry.size.width * 0.2).rounded()))
+            let width = geometry.size.width
+            let sideWidth = min(246, max(176, width * 0.183))
+            let available = width - (sidebar ? sideWidth : 0)
+            let fileWidth = inspectorExpanded
+                ? min(available * 0.52, max(248, available - 370))
+                : min(330, max(202, width * 0.218))
             ZStack {
                 OneStyle.background(theme)
                 VStack(spacing: 0) {
-                    OneTopBar(shelf: shelf, workspace: workspace, branch: shelf.branch(for: workspace), page: page, telemetry: telemetry,
-                              onOpen: { show(.newProject) }, onSidebar: { sidebar.toggle() },
-                              onPrompts: { show(.prompts) }, onDashboard: { navigate(.dashboard) }, onHandoff: openHandoff)
-                        .background(TitleDrag())
+                    OneTopBar(sidebar: sidebar, run: run).background(TitleDrag())
+                    StationStatus(shelf: shelf, workspace: workspace, telemetry: telemetry,
+                                  onPrompts: { show(.prompts) }, onHandoff: openHandoff, onDashboard: { navigate(.dashboard) })
                     HStack(spacing: 0) {
                         if sidebar {
-                            OneSidebar(shelf: shelf, workspace: workspace, branch: shelf.branch(for: workspace), page: page,
-                                       onNavigate: navigate, onOpen: chooseProject, onNew: { show(.newProject) },
-                                       onSelect: select, onResume: resumeThread, onPalette: { show(.palette) },
-                                       onSettings: { show(.settings) }, onToggleSidebar: { sidebar.toggle() },
+                            OneSidebar(shelf: shelf, workspace: workspace,
+                                       onFiles: { navigate(.files) }, onOpen: chooseProject, onNew: { show(.newProject) },
+                                       onSelect: select, onResume: resumeThread, onStep: stepSession,
                                        onWheel: { owner, point in wheelProject = owner; wheelCenter = point; layer = .wheel },
                                        onSessionMenu: { owner, entry, point in
                                            menuTarget = TargetSessionMenu(owner: owner, entry: entry, point: point)
@@ -220,74 +287,115 @@ private struct Desktop: View {
                                        })
                                 .frame(width: sideWidth)
                         }
-                        content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        GeometryReader { space in
+                            VStack(spacing: 0) {
+                                HStack(spacing: 0) {
+                                    consoleColumn
+                                    StationInspector(workspace: workspace, changes: changes, state: inspectorState,
+                                                     expanded: inspectorExpanded, onExpand: { inspectorExpanded.toggle() },
+                                                     onReference: reference)
+                                        .frame(width: fileWidth)
+                                }
+                                if let detail {
+                                    StationResizeHandle(fraction: $detailFraction, available: space.size.height, limits: 0.3...0.58)
+                                    detailPanel(detail)
+                                        .frame(height: max(138, space.size.height * detailFraction))
+                                }
+                            }
+                        }
                     }
+                    StationToolStrip(shelf: shelf, splitOpen: splitVisible,
+                                  overviewOpen: detail == .matrix, usageOpen: detail == .dashboard, run: run)
                 }.disabled(layer != nil)
                 OneBackdrop(scene: backdrop, still: still).allowsHitTesting(false).accessibilityHidden(true)
                 if let layer {
-                    popup(layer, in: geometry.size, sideWidth: sideWidth)
+                    popup(layer, in: geometry.size)
                 }
             }.coordinateSpace(name: "oneDesktop").oneUsageOverlay(enabled: layer == nil)
         }
         .background(WindowChrome()).ignoresSafeArea()
-        .frame(minWidth: 720, minHeight: 490)
-        .foregroundStyle(Color(red: 0.80, green: 0.83, blue: 0.92))
+        .frame(minWidth: 800, minHeight: 510)
+        .tint(NWInk.green).foregroundStyle(NWInk.text)
         .onAppear { launch(); telemetry.start() }
         .onDisappear { telemetry.stop() }
         .onChange(of: shelf.snapshot) { _ in shelf.save(enabled: restore) }
         .onChange(of: restore) { enabled in shelf.save(enabled: enabled) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             shelf.save(enabled: restore)
-        }
-        .onChange(of: workspace.session.phase) { phase in
-            if phase == .ready, page == .files, let url = workspace.projectURL { changes.refresh(url) }
+            for project in shelf.projects {
+                for slot in project.slots { slot.terminal?.close() }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             shelf.refreshBranches()
             if workspace.canOpenThread { workspace.refreshHistory() }
-            if page == .files, let url = workspace.projectURL { changes.refresh(url) }
         }
         .onReceive(NotificationCenter.default.publisher(for: performAction)) { note in
             if let text = note.object as? String, let action = Action(rawValue: text) { run(action) }
         }
         .onReceive(NotificationCenter.default.publisher(for: launchCLI)) { note in
             guard let raw = note.object as? String, let tool = WorkbenchTool(rawValue: raw) else { return }
-            if workspace.projectURL == nil { pickProject(startCodex: false) }
-            openInTerminal(tool, in: workspace)
+            launchTool(tool)
         }
-        .alert("无法打开终端", isPresented: Binding(get: { launchIssue != nil }, set: { if !$0 { launchIssue = nil } })) {
-            Button("好") { launchIssue = nil }
-        } message: { Text(launchIssue ?? "") }
         .onExitCommand {
             if layer != nil { layer = nil }
-            else if page == .terminal, let claude = workspace.selectedSlot?.claude { claude.stop() }
-            else if page == .terminal, workspace.selectedSlot?.terminal == nil,
-                    workspace.session.phase == .running || workspace.session.phase == .waiting {
-                workspace.session.stop()
-            } else { navigate(.terminal) }
+            else if detail != nil { detail = nil }
+            else if inspectorExpanded { inspectorExpanded = false }
         }
     }
 
-    @ViewBuilder private var content: some View {
-        switch page {
-        case .terminal:
-            OneTerminal(workspace: workspace, draft: draft, onNew: startThread, onOpen: chooseProject)
-        case .matrix:
-            OneMatrix(shelf: shelf, workspace: workspace, onSelect: select, onNew: startThread, onReturn: { navigate(.terminal) })
-        case .dashboard:
-            OneDashboard(shelf: shelf, workspace: workspace)
-        case .files:
-            if let url = workspace.projectURL {
-                OneFiles(project: url, changes: changes, onClose: { navigate(.terminal) }, onReference: reference)
-                    .id(url)
+    private var splitVisible: Bool {
+        guard let project = workspace.projectURL else { return false }
+        return splitProjects.contains(project) && workspace.splitTerminal != nil && workspace.splitTerminalID != workspace.selectedID
+    }
+
+    private var consoleColumn: some View {
+        GeometryReader { space in
+            VStack(spacing: 0) {
+                OneTerminal(workspace: workspace, draft: draft, onNew: startThread, onOpen: chooseProject,
+                            onLaunchTool: launchTool, onStartPrompt: { prompt in
+                                workspace.newCodexSession { $0.send(prompt) }
+                            }, onOpenRecent: { url in openProject(url) }, onStartDraft: { text in
+                                projectStarts.start(in: workspace) { drafts[$0] = text }
+                            })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if splitVisible, let shell = workspace.splitTerminal {
+                    StationResizeHandle(fraction: $splitFraction, available: space.size.height, limits: 0.22...0.59)
+                    ToolTerminalView(terminal: shell, isPrimary: false)
+                        .id(shell.id)
+                        .frame(height: max(82, space.size.height * splitFraction))
+                }
             }
         }
     }
 
-    @ViewBuilder private func popup(_ which: Layer, in size: CGSize, sideWidth: CGFloat) -> some View {
+    @ViewBuilder private func detailPanel(_ destination: StationDestination) -> some View {
+        ZStack(alignment: .topTrailing) {
+            if destination == .matrix {
+                OneMatrix(shelf: shelf, workspace: workspace, onSelect: select, onNew: startThread,
+                          onReturn: { detail = nil })
+            } else {
+                OneDashboard(shelf: shelf, workspace: workspace)
+                Button { detail = nil } label: {
+                    Label("收起用量", systemImage: "chevron.down")
+                        .font(NWInk.mono(11)).padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(NWInk.panel, in: Capsule())
+                }.buttonStyle(.plain).padding(6)
+            }
+        }
+    }
+
+    @ViewBuilder private func popup(_ which: Layer, in size: CGSize) -> some View {
         if which == .wheel, let owner = wheelProject {
-            OneAgentWheel(projectName: owner.projectURL?.lastPathComponent ?? "", center: wheelCenter,
-                          onSelect: { openInTerminal($0, in: owner) }, onClose: { layer = nil })
+            OneAgentWheel(projectName: owner.projectURL?.lastPathComponent ?? "", center: wheelCenter == .zero ? CGPoint(x: size.width * 0.5, y: size.height * 0.5) : wheelCenter,
+                          onSelect: { tool in
+                              if owner.projectURL != nil { openInTerminal(tool, in: owner) }
+                              else { layer = nil; launchTool(tool) }
+                          }, onClose: { layer = nil }, onNewNative: {
+                              if owner.projectURL != nil { shelf.activate(owner) }
+                              layer = nil
+                              startThread()
+                          })
         } else if which == .sessionMenu, let menuTarget {
             SessionContextMenu(target: menuTarget, select: menuAction, dismiss: { layer = nil })
         } else if which == .prompts {
@@ -325,14 +433,9 @@ private struct Desktop: View {
                     Spacer(minLength: 0)
                 }.padding(.top, min(83, max(12, size.height - 458)))
             case .newProject:
-                VStack {
-                    HStack {
-                        ProjectLauncher(project: workspace.projectURL, choose: { pickProject(startCodex: true) },
-                                        create: createProject, close: { layer = nil })
-                        Spacer(minLength: 0)
-                    }
-                    Spacer(minLength: 0)
-                }.padding(.leading, sidebar ? min(sideWidth + 10, size.width - 380) : 12).padding(.top, sidebar ? 174 : 42)
+                ProjectLauncher(project: workspace.projectURL, choose: { pickProject(startCodex: true) },
+                                create: createProject, close: { layer = nil })
+                    .padding(20)
             case .prompts, .wheel, .sessionMenu: EmptyView()
             }
         }
@@ -375,11 +478,15 @@ private struct Desktop: View {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
+    private func launchTool(_ tool: WorkbenchTool) {
+        if workspace.projectURL == nil { pickProject(startCodex: false) }
+        openInTerminal(tool, in: workspace)
+    }
+
     private func openInTerminal(_ tool: WorkbenchTool, in owner: Workspace) {
-        layer = nil
-        guard let directory = owner.projectURL else { return }
+        guard owner.openTerminal(tool) != nil else { return }
         shelf.activate(owner)
-        ToolTerminal.openExternal(tool, projectURL: directory) { launchIssue = $0 }
+        navigate(.terminal)
     }
 
     private func startWithPrompt(_ tool: WorkbenchTool, in owner: Workspace, prompt: String) {
@@ -413,6 +520,12 @@ private struct Desktop: View {
             }
         case .close:
             if case .live(let slot) = target.entry { owner.requestClose(slot.id); drafts[slot.id] = nil }
+        case .split:
+            if case .live(let slot) = target.entry, slot.terminal != nil, let project = owner.projectURL {
+                shelf.activate(owner)
+                owner.placeInSplit(slot.id)
+                splitProjects.insert(project)
+            }
         case .review(let tool):
             shelf.activate(owner)
             navigate(.terminal)
@@ -431,14 +544,54 @@ private struct Desktop: View {
             if case .prompts = choice { layer = .prompts } else { openHandoff() }
         }
     }
-    private func navigate(_ target: OnePage) {
+    private func navigate(_ target: StationDestination) {
         layer = nil
-        if target == .files && workspace.projectURL == nil { chooseProject(); return }
-        page = target
+        switch target {
+        case .terminal: focusConsole()
+        case .files:
+            if workspace.projectURL == nil {
+                chooseProject()
+                guard workspace.projectURL != nil else { return }
+            }
+            inspectorExpanded = true
+        case .matrix, .dashboard: detail = target
+        }
+    }
+
+    private func focusConsole() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Notification.Name("nullwave.focusConsole"), object: nil)
+        }
+    }
+
+    private func stepSession(_ offset: Int) {
+        let slots = workspace.slots
+        guard !slots.isEmpty else { return }
+        let start = slots.firstIndex { $0.id == workspace.selectedID } ?? (offset > 0 ? -1 : 0)
+        select(slots[(start + offset + slots.count) % slots.count].id)
+    }
+
+    private func toggleSplit() {
+        if workspace.projectURL == nil { chooseProject() }
+        guard let project = workspace.projectURL else { return }
+        if splitVisible {
+            splitProjects.remove(project)
+        } else {
+            workspace.prepareSplitShell()
+            splitProjects.insert(project)
+        }
+    }
+
+    private func openProject(_ url: URL) {
+        shelf.open(url)
+        if workspace.projectURL == url.standardizedFileURL.resolvingSymlinksInPath() {
+            NSDocumentController.shared.noteNewRecentDocumentURL(url)
+        }
+        navigate(.terminal)
     }
     private func startThread() {
         guard let project = workspace.projectURL else { pickProject(startCodex: true); return }
-        if !workspace.canOpenThread, workspace.session.phase == .failed { shelf.open(project) }
+        if workspace.browser.phase == .failed { shelf.open(project) }
         projectStarts.start(in: workspace)
         navigate(.terminal)
     }
@@ -452,7 +605,8 @@ private struct Desktop: View {
     }
     private func reference(_ path: String) {
         if let terminal = workspace.selectedSlot?.terminal {
-            terminal.paste(terminal.tool == .shell ? "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "' " : ComposerFileReference.text(path) + " ")
+            let reference = terminal.tool == .shell ? "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'" : ComposerFileReference.text(path)
+            terminal.paste(" " + reference + " ")
             navigate(.terminal)
             return
         }
@@ -484,7 +638,7 @@ private struct Desktop: View {
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
         panel.directoryURL = workspace.projectURL; panel.prompt = "打开项目"
         if panel.runModal() == .OK, let url = panel.url {
-            shelf.open(url)
+            openProject(url)
             if startCodex { projectStarts.start(in: workspace) }
             navigate(.terminal)
         }
@@ -493,7 +647,7 @@ private struct Desktop: View {
         let folder = parent.appendingPathComponent(name, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-            shelf.open(folder)
+            openProject(folder)
             projectStarts.start(in: workspace)
             navigate(.terminal)
             return nil
@@ -506,13 +660,23 @@ private struct Desktop: View {
         case .open: chooseProject()
         case .project: show(.newProject)
         case .new: startThread()
-        case .newClaude:
-            if workspace.projectURL == nil { chooseProject() }
-            if workspace.openTerminal(.claude) != nil { navigate(.terminal) }
-        case .files: navigate(.files)
-        case .dashboard: navigate(.dashboard)
-        case .matrix: navigate(page == .matrix ? .terminal : .matrix)
-        case .terminal: navigate(.terminal)
+        case .newClaude: launchTool(.claude)
+        case .newShell: launchTool(.shell)
+        case .codexCLI: launchTool(.codex)
+        case .files:
+            if inspectorExpanded { inspectorExpanded = false } else { navigate(.files) }
+        case .dashboard: detail = detail == .dashboard ? nil : .dashboard
+        case .matrix: detail = detail == .matrix ? nil : .matrix
+        case .terminal:
+            detail = nil
+            focusConsole()
+        case .previousSession: stepSession(-1)
+        case .nextSession: stepSession(1)
+        case .splitTerminal: toggleSplit()
+        case .launcher:
+            wheelProject = workspace
+            wheelCenter = .zero
+            layer = .wheel
         case .sidebar: sidebar.toggle()
         case .palette: break
         case .settings: show(.settings)
@@ -521,41 +685,35 @@ private struct Desktop: View {
     }
 }
 
-private let popColor = Color(red: 0.094, green: 0.090, blue: 0.145)
-private let popText = Color(red: 0.82, green: 0.85, blue: 0.95)
-private let popMuted = Color(red: 0.55, green: 0.56, blue: 0.66)
-private let popBlue = Color(red: 0.54, green: 0.71, blue: 0.98)
+private let popColor = NWInk.panel
+private let popText = NWInk.text
+private let popMuted = NWInk.muted
+private let popBlue = NWInk.green
 
 private extension Action {
     var detail: String {
         switch self {
         case .new: return "在工作台中打开当前项目的 Codex 对话"
-        case .newClaude: return "在工作台中打开当前项目的 Claude Code 对话"
+        case .newClaude: return "在当前项目中启动 Claude Code 交互终端"
+        case .newShell: return "在当前项目中打开交互式命令行"
+        case .codexCLI: return "在当前项目中启动 Codex 官方交互终端"
         case .project: return "创建新项目目录或选择已有文件夹并启动首个会话"
         case .open: return "选择目录并查看该项目的会话历史"
         case .matrix: return "查看多个项目的会话与运行状态"
         case .dashboard: return "按项目、模型和时间查看用量"
         case .files: return "查看项目文件、编辑文本与检查 Git 差异"
-        case .terminal: return "继续当前 Codex 会话"
+        case .terminal: return "收起会话总览或用量，将焦点返回当前会话"
+        case .launcher: return "从轮盘启动原生 Codex 对话或交互终端"
+        case .splitTerminal: return "在会话下方打开或收起项目终端"
+        case .previousSession: return "切到当前项目上一个已打开的会话"
+        case .nextSession: return "切到当前项目下一个已打开的会话"
         case .prompts: return "查看当前会话的输入并填回草稿"
         case .sidebar: return "显示或隐藏项目侧栏"
-        case .settings: return "设置主题、雨夜氛围、启动恢复与 Agents"
+        case .settings: return "设置主题、字体、启动恢复与 Agents"
         case .palette: return ""
         }
     }
 
-    var shortcut: String? {
-        switch self {
-        case .new: return "⌘N"
-        case .open: return "⇧⌘O"
-        case .matrix: return "⌘M"
-        case .files: return "⌘O"
-        case .prompts: return "⌘D"
-        case .sidebar: return "⌘\\"
-        case .settings: return "⌘,"
-        default: return nil
-        }
-    }
 }
 
 private struct Palette: View {
@@ -566,17 +724,18 @@ private struct Palette: View {
     @State private var selected: Action? = .new
     @State private var hovered: Action?
     private let groups: [(name: String, actions: [Action])] = [
-        ("快速启动", [.new, .newClaude]),
-        ("工作区与视图", [.project, .open, .matrix, .dashboard, .files, .terminal]),
-        ("工具与外观", [.prompts, .sidebar, .settings])
+        ("快速启动", [.launcher, .new, .newClaude, .newShell, .codexCLI]),
+        ("项目与面板", [.open, .project, .files, .splitTerminal, .matrix, .dashboard]),
+        ("会话", [.terminal, .previousSession, .nextSession, .prompts]),
+        ("视图与设置", [.sidebar, .settings])
     ]
 
     private var sections: [(name: String, actions: [Action])] {
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return groups.compactMap { group in
             let results = group.actions.filter { action in
-                if !hasProject && [.files, .terminal, .prompts].contains(action) { return false }
-                let names = [action.title, action.rawValue, description(action), group.name, action == .new ? "Agent" : ""]
+                if !hasProject && [.terminal, .previousSession, .nextSession, .prompts].contains(action) { return false }
+                let names = [action.title, action.rawValue, action.shortcut, description(action), group.name, action == .new ? "Agent" : ""]
                 return key.isEmpty || names.contains { $0.localizedCaseInsensitiveContains(key) }
             }
             return results.isEmpty ? nil : (group.name, results)
@@ -610,7 +769,7 @@ private struct Palette: View {
                                         Text(action.title).font(.system(size: 13, weight: selected == action ? .semibold : .regular))
                                         Text(description(action)).font(.system(size: 11)).foregroundColor(popMuted).lineLimit(1)
                                         Spacer(minLength: 4)
-                                        if let shortcut = action.shortcut { badge(shortcut) }
+                                        StationKeycap(text: action.shortcut)
                                     }
                                     .padding(.horizontal, 9).frame(height: 36)
                                     .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(selected == action ? 0.10 : (hovered == action ? 0.045 : 0))))
@@ -636,7 +795,7 @@ private struct Palette: View {
             HStack {
                 Text("↑↓ 选择 · ↵ 执行 · Esc 关闭")
                 Spacer()
-                Text("⌘K")
+                Text(Action.palette.shortcut)
             }.font(.system(size: 11)).foregroundColor(popMuted).padding(.horizontal, 15).frame(height: 29)
         }
         .foregroundColor(popText)
@@ -714,7 +873,7 @@ private struct PaletteSearch: NSViewRepresentable {
         field.focusRingType = .none
         field.font = .systemFont(ofSize: 14)
         field.textColor = NSColor(popText)
-        field.placeholderString = "输入命令、Agent、主题、雨夜或视图…"
+        field.placeholderString = "搜索命令、工具或快捷键…"
         field.delegate = context.coordinator
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return field

@@ -2,17 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleExecutable</key><string>CodexWorkbench</string>
-  <key>CFBundleIdentifier</key><string>local.codexworkbench.desktop</string>
-  <key>CFBundleName</key><string>Codex Workbench</string>
-  <key>CFBundleDisplayName</key><string>Codex Workbench</string>
+  <key>CFBundleExecutable</key><string>Nullwave</string>
+  <key>CFBundleIdentifier</key><string>local.nullwave.desktop</string>
+  <key>CFBundleName</key><string>Nullwave</string>
+  <key>CFBundleDisplayName</key><string>Nullwave</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.1</string>
+  <key>CFBundleShortVersionString</key><string>1.1.0</string>
   <key>CFBundleVersion</key><string>2</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
-  <key>NSAppleEventsUsageDescription</key><string>在所选的 iTerm2 或 Terminal.app 中新建项目窗口，并切换至对应会话。</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

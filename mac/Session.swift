@@ -346,8 +346,8 @@ final class Session: ObservableObject {
                 self.fail(diagnostic ?? "Codex 已退出（状态码 \(child.terminationStatus)），请重新打开项目。")
             }
         }
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.1"
-        request("initialize", ["clientInfo": ["name": "codex_workbench", "title": "Codex Workbench", "version": version],
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+        request("initialize", ["clientInfo": ["name": "nullwave", "title": "Nullwave", "version": version],
                                "capabilities": ["experimentalApi": true]]) { [weak self] _, problem in
             guard let self else { return }
             if let problem { self.disconnect(); self.fail(problem); return }

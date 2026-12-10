@@ -10,6 +10,7 @@ enum OneStyle {
         var id: String { name }
     }
     fileprivate static let schemes: [Scheme] = [
+        .init(name: "Phosphor", bg: 0x0b100e, side: 0x101612, swatches: [0xb1a5ec, 0x82cdb9, 0xb5ff69, 0xeac484, 0xf39c74]),
         .init(name: "Catppuccin Mocha", bg: 0x1e1e2e, side: 0x1b1b29, swatches: [0xcba6f7, 0x89b4fa, 0xa6e3a1, 0xf9e2af, 0xf38ba8]),
         .init(name: "Tokyo Night Night", bg: 0x1a1b26, side: 0x16161e, swatches: [0xbb9af7, 0x7aa2f7, 0x9ece6a, 0xe0af68, 0xf7768e]),
         .init(name: "Dracula", bg: 0x282a36, side: 0x21222c, swatches: [0xbd93f9, 0x8be9fd, 0x50fa7b, 0xf1fa8c, 0xff79c6]),
@@ -38,27 +39,26 @@ private enum SettingsCategory: String, CaseIterable, Identifiable {
     }
     var caption: String {
         switch self {
-        case .appearance: return "深色主题、背景氛围与终端字体"
+        case .appearance: return "控制台配色、背景与终端字体"
         case .general: return "工作区与会话偏好"
-        case .agents: return "项目轮盘中的本机工具与可执行文件路径"
+        case .agents: return "启动器中的本机工具与可执行文件路径"
         }
     }
 }
 
 struct OneSettings: View {
     let onClose: () -> Void
-    @AppStorage("oneTheme") private var theme = "Catppuccin Mocha"
-    @AppStorage("oneBackdrop") private var backdrop = "电影雷雨夜"
+    @AppStorage("oneTheme") private var theme = "Phosphor"
+    @AppStorage("oneBackdrop") private var backdrop = "纯净深色"
     @AppStorage("oneStill") private var still = false
     @AppStorage("oneRestore") private var restore = true
-    @AppStorage(ExternalTerminalApp.preferenceKey) private var terminalApp: ExternalTerminalApp = .iTerm2
     @State private var category = SettingsCategory.appearance
     @State private var previewTheme: String?
     @State private var installedTools: [WorkbenchTool: String] = [:]
     @State private var scanned = false
     @State private var checking = false
-    private let subtle = OneStyle.ink(0x9da1b5)
-    private let accent = OneStyle.ink(0x94b4f9)
+    private let subtle = NWInk.muted
+    private let accent = NWInk.green
 
     var body: some View {
         GeometryReader { box in
@@ -80,22 +80,22 @@ struct OneSettings: View {
                                         .font(.system(size: 10, design: .monospaced)).foregroundColor(subtle)
                                 }
                             }.padding(.horizontal, 12).frame(height: 36)
-                                .background(category == tab ? accent.opacity(0.11) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(category == tab ? accent.opacity(0.38) : .clear))
-                                .foregroundColor(category == tab ? OneStyle.ink(0xcdd6f4) : subtle)
+                                .background(category == tab ? accent.opacity(0.11) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+                                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(category == tab ? accent.opacity(0.38) : .clear))
+                                .foregroundColor(category == tab ? NWInk.text : subtle)
                                 .contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     }
                     Spacer()
                     HStack(spacing: 8) {
-                        Image(systemName: "chevron.right.2").foregroundColor(accent)
+                        NullwaveMark().frame(width: 27,height: 27)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Codex Workbench").font(.system(size: 11, weight: .semibold)).lineLimit(1)
+                            Text("NULLWAVE").font(.system(size: 11, weight: .semibold)).lineLimit(1)
                             Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"))
                                 .font(.system(size: 10, design: .monospaced)).foregroundColor(accent)
                         }
                         Spacer(minLength: 0)
-                    }.padding(9).background(accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
+                    }.padding(9).background(accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
                 }.padding(.horizontal, 15).padding(.top, 19).padding(.bottom, 15)
                     .frame(width: min(192, width * 0.25)).background(OneStyle.sidebar(previewTheme ?? theme))
                 Divider()
@@ -121,10 +121,10 @@ struct OneSettings: View {
                     }
                 }.frame(maxWidth: .infinity)
             }
-            .font(.system(size: 12)).foregroundColor(OneStyle.ink(0xd9dceb))
+            .font(.system(size: 12)).foregroundColor(NWInk.text)
             .background(OneStyle.background(previewTheme ?? theme).brightness(-0.017))
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.13)))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.white.opacity(0.13)))
             .shadow(color: Color.black.opacity(0.40), radius: 24, y: 12)
             .frame(width: width, height: min(634, max(1, box.size.height - 28)))
             .position(x: box.size.width / 2, y: box.size.height / 2)
@@ -143,8 +143,8 @@ struct OneSettings: View {
     private func panel<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 19, content: content)
             .padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 11))
-            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(.white.opacity(0.083)))
+            .background(.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.white.opacity(0.083)))
     }
 
     private func themeCard(_ scheme: OneStyle.Scheme) -> some View {
@@ -167,8 +167,8 @@ struct OneSettings: View {
                     if theme == scheme.name { Image(systemName: "checkmark").font(.system(size: 9)).foregroundColor(accent) }
                 }
             }.padding(8).frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
-                .background(OneStyle.ink(scheme.bg), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme == scheme.name || previewTheme == scheme.name ? accent : .white.opacity(0.09)))
+                .background(OneStyle.ink(scheme.bg), in: RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(theme == scheme.name || previewTheme == scheme.name ? accent : .white.opacity(0.09)))
         }.buttonStyle(.plain).onHover { inside in
             if inside { previewTheme = scheme.name } else if previewTheme == scheme.name { previewTheme = nil }
         }
@@ -184,7 +184,7 @@ struct OneSettings: View {
             }
             panel {
                 HStack {
-                    Text("Living Backdrop 应用氛围").fontWeight(.semibold)
+                    Text("窗口背景").fontWeight(.semibold)
                     Spacer()
                     Button("纯净深色 (0 fps)") { backdrop = "纯净深色" }.controlSize(.small)
                 }
@@ -204,8 +204,8 @@ struct OneSettings: View {
                                 Text(name).fontWeight(.semibold)
                                 Text(detail).font(.system(size: 10)).foregroundColor(subtle).lineLimit(1)
                             }.padding(10).frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
-                                .background(tint.opacity(0.065), in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(backdrop == name ? accent : .white.opacity(0.08)))
+                                .background(tint.opacity(0.065), in: RoundedRectangle(cornerRadius: 4))
+                                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(backdrop == name ? accent : .white.opacity(0.08)))
                         }.buttonStyle(.plain)
                     }
                 }
@@ -225,24 +225,12 @@ struct OneSettings: View {
 
     private var general: some View {
         VStack(alignment: .leading, spacing: 12) {
-            title("工作区与终端偏好")
-            Divider()
-            HStack {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("默认终端").fontWeight(.medium)
-                    Text(terminalApp.isInstalled ? "从项目轮盘打开 CLI 时使用。" : "未找到 iTerm2，将使用 Terminal.app。")
-                        .font(.system(size: 11)).foregroundColor(subtle)
-                }
-                Spacer()
-                Picker("默认终端", selection: $terminalApp) {
-                    ForEach(ExternalTerminalApp.allCases) { app in Text(app.title).tag(app) }
-                }.labelsHidden().fixedSize()
-            }
+            title("会话恢复")
             Divider()
             HStack {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("启动时恢复工作区").fontWeight(.medium)
-                    Text("重新打开时恢复上次打开的项目与会话。").font(.system(size: 11)).foregroundColor(subtle)
+                    Text("恢复项目、会话和终端标签。可在终端标签中重新启动进程。").font(.system(size: 11)).foregroundColor(subtle)
                 }
                 Spacer()
                 Toggle("启动时恢复工作区", isOn: $restore).labelsHidden().toggleStyle(.switch).controlSize(.small)
@@ -262,7 +250,7 @@ struct OneSettings: View {
                 HStack(spacing: 12) {
                     OneToolGlyph(tool: tool, size: 23)
                         .frame(width: 38, height: 38)
-                        .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                        .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 4))
                     VStack(alignment: .leading, spacing: 5) {
                         Text(tool.title).font(.system(size: 14, weight: .semibold))
                         if let path {
@@ -281,8 +269,8 @@ struct OneSettings: View {
                             .font(.system(size: 11)).foregroundColor(subtle)
                     }
                 }.padding(11)
-                    .background(.white.opacity(0.024), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.085)))
+                    .background(.white.opacity(0.024), in: RoundedRectangle(cornerRadius: 4))
+                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.white.opacity(0.085)))
             }
         }
     }

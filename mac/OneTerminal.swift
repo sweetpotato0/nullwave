@@ -2,16 +2,15 @@ import AppKit
 import SwiftUI
 
 private enum TerminalInk {
-    static let text = Color(red: 0.80, green: 0.83, blue: 0.92)
-    static let subtle = Color(red: 0.57, green: 0.60, blue: 0.69)
-    static let blue = Color(red: 0.48, green: 0.69, blue: 0.94)
-    static let green = Color(red: 0.65, green: 0.84, blue: 0.66)
-    static let pink = Color(red: 0.94, green: 0.61, blue: 0.73)
-    static let amber = Color(red: 0.94, green: 0.83, blue: 0.61)
-    static let lavender = Color(red: 0.71, green: 0.61, blue: 0.92)
-    static let line = Color.white.opacity(0.085)
-    static let prompt = Color(red: 0.255, green: 0.255, blue: 0.312).opacity(0.96)
-    static let input = Color(red: 0.226, green: 0.226, blue: 0.277).opacity(0.96)
+    static let text = NWInk.text
+    static let subtle = NWInk.muted
+    static let blue = OneStyle.ink(0x9de6c8)
+    static let green = NWInk.green
+    static let pink = OneStyle.ink(0xff9686)
+    static let amber = NWInk.amber
+    static let line = NWInk.edge
+    static let prompt = OneStyle.ink(0x18221a)
+    static let input = NWInk.panel
 }
 
 private struct NativeTerminalType: EnvironmentKey {
@@ -59,13 +58,23 @@ struct OneTerminal: View {
     @OneTypographyPreference private var typography
     let onNew: () -> Void
     let onOpen: () -> Void
+    let onLaunchTool: ((WorkbenchTool) -> Void)?
+    let onStartPrompt: ((String) -> Void)?
+    let onOpenRecent: ((URL) -> Void)?
+    let onStartDraft: ((String) -> Void)?
     private var session: Session { workspace.session }
 
-    init(workspace: Workspace, draft: Binding<String>, onNew: @escaping () -> Void, onOpen: @escaping () -> Void) {
+    init(workspace: Workspace, draft: Binding<String>, onNew: @escaping () -> Void, onOpen: @escaping () -> Void, onLaunchTool: ((WorkbenchTool) -> Void)? = nil,
+         onStartPrompt: ((String) -> Void)? = nil, onOpenRecent: ((URL) -> Void)? = nil,
+         onStartDraft: ((String) -> Void)? = nil) {
         self.workspace = workspace
         _draft = draft
         self.onNew = onNew
         self.onOpen = onOpen
+        self.onLaunchTool = onLaunchTool
+        self.onStartPrompt = onStartPrompt
+        self.onOpenRecent = onOpenRecent
+        self.onStartDraft = onStartDraft
     }
 
     var body: some View {
@@ -90,100 +99,222 @@ struct OneTerminal: View {
 
     private var pointSize: CGFloat { typography.pointSize }
 
+    @State private var launchDrafts: [URL: String] = [:]
+    @State private var executablePaths: [WorkbenchTool: URL] = [:]
+    @StateObject private var launchCompletion = TerminalSkillCompletion()
+    @FocusState private var focusOpen: Bool
+    @Environment(\.isEnabled) private var enabled
+    @AppStorage("oneComposerCommandReturn") private var commandReturn = false
+
     private var projectLauncher: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        GeometryReader { geometry in
+            let narrow = geometry.size.width < 510
+            let gutter: CGFloat = narrow ? 15 : 22
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    TerminalHeading(version: session.cliVersion, project: workspace.projectURL)
-                        .padding(.bottom, 12)
-                    if let error = session.errorMessage { TerminalError(message: error) }
-                    if let project = workspace.projectURL {
-                        if session.phase == .connecting {
-                            HStack { ProgressView().controlSize(.small); Text("正在连接 Codex…") }
-                                .foregroundStyle(TerminalInk.subtle)
-                        } else if session.phase == .failed {
-                            Button("重新连接") { workspace.openProject(project) }
-                        } else {
-                            Text("•  在此项目开始新的 Codex 会话，或继续已有会话。")
-                                .foregroundStyle(TerminalInk.subtle)
-                        }
-                        if !workspace.history.isEmpty {
-                            Text("最近会话").font(typography.font(size: pointSize * 0.8, weight: .semibold))
-                                .padding(.top, 12).foregroundStyle(TerminalInk.subtle)
-                            ForEach(workspace.history) { thread in
-                                Button {
-                                    workspace.resumeThread(thread.id)
-                                } label: {
-                                    Label(thread.title, systemImage: "clock.arrow.circlepath")
-                                        .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.vertical, 3).contentShape(Rectangle())
-                                }.buttonStyle(.plain).disabled(!workspace.canOpenThread)
+                VStack(alignment: .leading, spacing: 0) {
+                    let ratio = workspace.projectURL == nil ? 0.48 : 0.36
+                    hero(narrow: narrow)
+                        .frame(height: min(narrow ? 205 : 280, max(148, geometry.size.height * ratio)))
+                    Rectangle().fill(TerminalInk.line).frame(height: 1)
+                    VStack(alignment: .leading, spacing: 22) {
+                        if let project = workspace.projectURL {
+                            firstMessage(in: project)
+                        } else if let onOpenRecent {
+                            let recents = NSDocumentController.shared.recentDocumentURLs.filter { $0.hasDirectoryPath }
+                            if !recents.isEmpty {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    sectionHeading("最近项目", symbol: "folder.badge.clock")
+                                    ForEach(recents.prefix(4), id: \.self) { url in
+                                        Button { onOpenRecent(url) } label: {
+                                            HStack {
+                                                Text(url.lastPathComponent).font(.system(size: 13, weight: .medium))
+                                                Spacer()
+                                                Text(displayPath(url)).font(NWInk.mono(10)).foregroundStyle(TerminalInk.subtle)
+                                                    .lineLimit(1).truncationMode(.middle)
+                                            }.frame(height: 29).contentShape(Rectangle())
+                                        }.buttonStyle(SignalControlStyle())
+                                    }
+                                }
                             }
                         }
-                    } else {
-                        Text("•  选择本地项目文件夹，连接 Codex。")
-                            .foregroundStyle(TerminalInk.subtle)
-                    }
+                        if let error = session.errorMessage {
+                            TerminalError(message: error)
+                            if let project = workspace.projectURL, session.phase == .failed {
+                                Button("重新连接 Codex") { workspace.openProject(project) }
+                            }
+                        }
+                        if !workspace.history.isEmpty {
+                            VStack(alignment: .leading, spacing: 0) {
+                                sectionHeading("最近会话", symbol: "clock.arrow.circlepath")
+                                ForEach(workspace.history.prefix(5)) { thread in
+                                    Button { workspace.resumeThread(thread.id) } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "text.bubble").foregroundStyle(TerminalInk.green)
+                                            Text(workspace.displayTitle(for: thread)).lineLimit(1)
+                                            Spacer(minLength: 3)
+                                            if let date = thread.updatedAt {
+                                                Text(date, style: .relative).font(NWInk.mono(10)).foregroundStyle(TerminalInk.subtle)
+                                            }
+                                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(TerminalInk.subtle)
+                                        }.font(.system(size: 13)).frame(height: 37).contentShape(Rectangle())
+                                    }.buttonStyle(SignalControlStyle()).disabled(!workspace.canOpenThread)
+                                    Rectangle().fill(TerminalInk.line).frame(height: 1)
+                                }
+                            }
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                sectionHeading("本机命令行工具", symbol: "terminal")
+                                ForEach([WorkbenchTool.codex, .claude, .shell]) { tool in
+                                    let url = executablePaths[tool]
+                                    Button {
+                                        if let onLaunchTool { onLaunchTool(tool) }
+                                        else if workspace.projectURL != nil { _ = workspace.openTerminal(tool) }
+                                        else { onOpen() }
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            OneToolGlyph(tool: tool, size: 15)
+                                            Text(tool == .codex ? "Codex CLI" : tool.title).font(.system(size: 12, weight: .medium))
+                                                .frame(minWidth: 68, alignment: .leading)
+                                            if let url {
+                                                Text(verbatim: displayPath(url)).font(NWInk.mono(10)).lineLimit(1)
+                                                    .truncationMode(.middle).foregroundStyle(TerminalInk.subtle).help(url.path)
+                                            } else {
+                                                Text(pathsLoaded ? "未找到" : "查找中…").font(.caption).foregroundStyle(TerminalInk.subtle)
+                                            }
+                                            Spacer(minLength: 0)
+                                            StationKeycap(text: action(for: tool).shortcut)
+                                        }.frame(height: 25).contentShape(Rectangle())
+                                    }.buttonStyle(SignalControlStyle(accent: tool == .claude ? NWInk.amber : TerminalInk.blue)).help("打开 " + (tool == .codex ? "Codex CLI" : tool.title))
+                                }
+                            }
+                        }
+                    }.padding(.horizontal, gutter).padding(.top, 18).padding(.bottom, 18)
                 }
-                .padding(.top, 25).padding(.horizontal, 22)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Button(action: workspace.projectURL == nil ? onOpen : onNew) {
-                HStack(spacing: 9) {
-                    Text("»").foregroundStyle(TerminalInk.lavender).fontWeight(.bold)
-                    Text(workspace.projectURL == nil ? "打开项目文件夹…" : "新建 Codex 会话")
-                    Spacer()
-                    Image(systemName: workspace.projectURL == nil ? "folder" : "plus")
-                }
-                .padding(.horizontal, 9).frame(height: 69)
-                .background(TerminalInk.input).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(workspace.projectURL != nil && !workspace.canOpenThread)
-            HStack(spacing: 7) {
-                Text(workspace.projectURL == nil ? "Codex CLI" : session.phase.terminalLabel)
-                    .foregroundStyle(session.phase.terminalTint)
-                if let project = workspace.projectURL {
-                    Text("·")
-                    Text(verbatim: displayPath(project)).foregroundStyle(TerminalInk.green)
-                        .lineLimit(1).truncationMode(.middle)
-                }
-            }
-            .font(typography.font(size: pointSize * 0.81))
-            .foregroundStyle(TerminalInk.subtle).padding(.horizontal, 16).padding(.vertical, 6)
         }
-        .padding(.leading, 2).padding(.trailing, 10)
-        .font(typography.font(size: pointSize))
+        .task {
+            let paths = await Task.detached(priority: .utility) {
+                [WorkbenchTool.codex, .claude, .shell].reduce(into: [WorkbenchTool: URL]()) { $0[$1] = $1.executableURL }
+            }.value
+            if !Task.isCancelled { executablePaths = paths; pathsLoaded = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .init("nullwave.focusConsole"))) { _ in
+            if enabled && workspace.projectURL == nil { focusOpen = true }
+        }
+    }
+
+    @State private var pathsLoaded = false
+
+    private func action(for tool: WorkbenchTool) -> Action {
+        switch tool {
+        case .shell: return .newShell
+        case .claude: return .newClaude
+        default: return .codexCLI
+        }
+    }
+
+    private func hero(narrow: Bool) -> some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+                LinearGradient(colors: [NWInk.panel, OneStyle.ink(0x0e1d1b), OneStyle.ink(0x10201e)],
+                               startPoint: .leading, endPoint: .trailing)
+                SignalDisplay().frame(width: geometry.size.width * (narrow ? 0.50 : 0.55))
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 6) {
+                        Circle().fill(workspace.projectURL == nil ? TerminalInk.subtle : session.phase.terminalTint)
+                            .frame(width: 5, height: 5)
+                        Text(workspace.projectURL == nil ? "本地工作区" : "当前项目")
+                        if workspace.projectURL != nil {
+                            Text("／").foregroundStyle(TerminalInk.subtle.opacity(0.52))
+                            Text(session.phase.terminalLabel)
+                        }
+                    }.font(NWInk.mono(10, .medium)).foregroundStyle(TerminalInk.subtle)
+                    Text(workspace.projectURL?.lastPathComponent ?? "工作空间")
+                        .font(.system(size: narrow ? 31 : 43, weight: .bold)).tracking(-1.2)
+                        .lineLimit(2).minimumScaleFactor(0.76)
+                    if let project = workspace.projectURL {
+                        Text(verbatim: displayPath(project)).font(NWInk.mono(10))
+                            .foregroundStyle(TerminalInk.subtle).lineLimit(1).truncationMode(.middle)
+                            .help(project.path)
+                    } else {
+                        Button(action: onOpen) {
+                            HStack(spacing: 7) {
+                                Image(systemName: "folder")
+                                Text("打开项目").font(.system(size: 12, weight: .semibold))
+                                StationKeycap(text: Action.open.shortcut, onAccent: true)
+                            }.foregroundStyle(NWInk.base).padding(.horizontal, 10)
+                                .frame(height: 32).background(NWInk.green, in: RoundedRectangle(cornerRadius: 4))
+                        }.buttonStyle(SignalControlStyle()).focused($focusOpen).padding(.top, 6)
+                    }
+                }
+                .frame(width: geometry.size.width * (narrow ? 0.5 : 0.465), alignment: .leading)
+                .padding(.leading, narrow ? 15 : 22)
+            }
+        }.clipped()
+    }
+
+    private func sectionHeading(_ title: String, symbol: String) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: symbol).font(.system(size: 13, weight: .medium)).foregroundStyle(TerminalInk.blue)
+            Text(title).font(.system(size: 14, weight: .semibold))
+        }.padding(.bottom, 3)
+    }
+
+    private func firstMessage(in project: URL) -> some View {
+        let text = Binding(get: { launchDrafts[project] ?? "" }, set: { launchDrafts[project] = $0 })
+        let send = {
+            let prompt = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard workspace.projectURL == project, workspace.canOpenThread, !prompt.isEmpty else { return }
+            if let onStartPrompt { onStartPrompt(prompt) }
+            else { workspace.newCodexSession { $0.send(prompt) } }
+            launchDrafts[project] = nil
+        }
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                sectionHeading("开始 Codex 对话", symbol: "text.bubble")
+                Spacer()
+                StationKeycap(text: Action.terminal.shortcut).help("聚焦输入框")
+            }.padding(.horizontal, 12).padding(.top, 10)
+            HStack(spacing: 9) {
+                ZStack(alignment: .leading) {
+                    if text.wrappedValue.isEmpty {
+                        Text("输入第一条消息…").font(typography.font(size: pointSize))
+                            .foregroundStyle(TerminalInk.subtle).allowsHitTesting(false)
+                    }
+                    TerminalEditor(text: text, enabled: enabled && workspace.canOpenThread,
+                                   completion: launchCompletion, session: workspace.browser,
+                                   initialFocus: false, enableSuggestions: false, submit: send)
+                }
+                Button(action: send) {
+                    Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(NWInk.base).frame(width: 29, height: 29)
+                        .background(NWInk.green, in: RoundedRectangle(cornerRadius: 4))
+                }.buttonStyle(SignalControlStyle()).accessibilityLabel("发送首条消息")
+                    .help(commandReturn ? "⌘↵ 发送" : "↵ 发送")
+                    .disabled(!workspace.canOpenThread || text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }.padding(.horizontal, 13)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(NWInk.panel, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(TerminalInk.blue.opacity(0.32)))
+        .onChange(of: text.wrappedValue) { value in
+            guard let onStartDraft, workspace.canOpenThread, enabled,
+                  ComposerToken.atCaret(value, NSRange(location: (value as NSString).length, length: 0)) != nil else { return }
+            launchDrafts[project] = nil
+            onStartDraft(value)
+        }
     }
 }
 
-private struct TerminalHeading: View {
-    @Environment(\.nativeTerminalType) private var typography
-    private var pointSize: CGFloat { typography.pointSize }
-    let version: String?
-    let project: URL?
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 11) {
-            Text(">_").fontWeight(.bold).foregroundStyle(TerminalInk.blue)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text("OpenAI Codex").fontWeight(.bold)
-                    if let version, !version.isEmpty {
-                        Text(version.hasPrefix("v") ? "(\(version))" : "(v\(version))")
-                            .foregroundStyle(TerminalInk.subtle)
-                    }
-                }
-                if let project {
-                    Text(verbatim: displayPath(project))
-                        .foregroundStyle(TerminalInk.subtle).lineLimit(1).truncationMode(.middle)
-                        .help(project.path)
-                }
-            }
-        }
-        .font(typography.font(size: pointSize))
-        .lineSpacing(typography.lineSpacing(size: pointSize))
-        .accessibilityElement(children: .combine)
+private struct SignalLaunchStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(TerminalInk.text)
+            .background(TerminalInk.green.opacity(configuration.isPressed ? 0.12 : 0.025))
+            .overlay(Rectangle().strokeBorder(TerminalInk.line))
+            .contentShape(Rectangle())
     }
 }
 
@@ -202,11 +333,30 @@ private struct LiveTerminal: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            SignalHeading(tool: .codex, title: title, subtitle: session.projectURL.map(displayPath)) {
+                Text(verbatim: session.cliVersion.map { "Codex / " + $0 } ?? "Codex")
+                    .lineLimit(1).foregroundStyle(TerminalInk.subtle)
+                StationKeycap(text: Action.terminal.shortcut).help("聚焦输入框")
+            }
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: max(8, pointSize * 0.60 + typography.lineSpacing(size: pointSize))) {
-                        TerminalHeading(version: session.cliVersion, project: session.projectURL)
-                            .padding(.leading, 22).padding(.top, 25).padding(.bottom, 9)
+                        if session.messages.isEmpty && session.errorMessage == nil && !session.isReadOnly {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack(spacing: 12) {
+                                    SignalDisplay(animate: false).frame(width: 100, height: 61)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("新建对话").font(.system(size: 22, weight: .semibold))
+                                        Text(session.projectURL?.lastPathComponent ?? "Codex").lineLimit(1)
+                                            .font(NWInk.mono(11)).foregroundStyle(TerminalInk.subtle)
+                                    }
+                                }
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(spacing: 8) { composerHints }
+                                    VStack(alignment: .leading, spacing: 6) { composerHints }
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 9)
+                        }
                         ForEach(TranscriptRow.project(session.messages)) { row in
                             switch row {
                             case .message(let message): TerminalItem(message: message, session: session)
@@ -217,7 +367,7 @@ private struct LiveTerminal: View {
                             TerminalError(message: error).padding(.horizontal, 10)
                         }
                         Color.clear.frame(height: 1).id("output-end")
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 18)
                 }
                 .onAppear { if !session.messages.isEmpty { reader.scrollTo("output-end", anchor: .bottom) } }
                 .onChange(of: session.messages.last?.id) { _ in
@@ -278,31 +428,14 @@ private struct LiveTerminal: View {
                 composer
             }
 
-            HStack(spacing: 10) {
-                if let model = session.model {
-                    Text([model, session.effort].compactMap { $0 }.joined(separator: " "))
-                        .foregroundStyle(TerminalInk.amber).lineLimit(1).layoutPriority(1)
-                    Text("·").foregroundStyle(TerminalInk.subtle)
-                }
-                if let project = session.projectURL {
-                    Text(verbatim: displayPath(project)).foregroundStyle(TerminalInk.green)
-                        .lineLimit(1).truncationMode(.middle).help(project.path)
-                    Text("·").foregroundStyle(TerminalInk.subtle)
-                }
-                Text(title).foregroundStyle(TerminalInk.pink).lineLimit(1).truncationMode(.tail)
-                Spacer(minLength: 0)
-            }
-            .font(typography.font(size: pointSize)).padding(.leading, 22).padding(.vertical, 2)
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Circle().fill(session.phase.terminalTint).frame(width: 5, height: 5)
                 Text(session.phase.terminalLabel).foregroundStyle(session.phase.terminalTint)
                 if !session.isReadOnly {
                     if UserDefaults.standard.bool(forKey: "oneComposerVim") { Text(skillCompletion.vimNormal ? "NORMAL" : "INSERT").foregroundStyle(TerminalInk.green) }
                     Text(UserDefaults.standard.bool(forKey: "oneComposerCommandReturn") ? "⌘↵ 发送 · ↵ 换行" : "↵ 发送 · ⇧↵ 换行").lineLimit(1)
                 }
                 Spacer()
-                if let tokens = session.tokens {
-                    Text("\(tokens.formatted()) tokens").lineLimit(1)
-                }
                 Button { follow.toggle() } label: {
                     Image(systemName: follow ? "arrow.down.to.line" : "pause")
                 }.help(follow ? "暂停跟随输出" : "跟随最新输出")
@@ -321,8 +454,8 @@ private struct LiveTerminal: View {
                         }
                     }
             }
-            .buttonStyle(.plain).font(typography.font(size: pointSize * 0.94))
-            .foregroundStyle(TerminalInk.subtle).padding(.horizontal, 22).padding(.bottom, 4)
+            .buttonStyle(.plain).font(typography.font(size: max(10, pointSize * 0.65)))
+            .foregroundStyle(TerminalInk.subtle).padding(.horizontal, 20).frame(minHeight: 30)
         }
         .sheet(isPresented: $skillCompletion.feedbackOpen) {
             ComposerFeedbackView(session: session) { skillCompletion.feedbackOpen = false }
@@ -330,16 +463,36 @@ private struct LiveTerminal: View {
         .onAppear { session.setTranscriptVisible(true) }
         .onDisappear { session.setTranscriptVisible(false); skillCompletion.invalidate() }
         .onChange(of: enabled) { active in if !active { skillCompletion.dismiss() } }
-        .padding(.leading, 2).padding(.trailing, 10)
+    }
+
+    @ViewBuilder private var composerHints: some View {
+        composerHint("/", label: "查看命令")
+        composerHint("@", label: "引用文件")
+        composerHint("$", label: "选择技能")
+    }
+
+    private func composerHint(_ token: String, label: String) -> some View {
+        Button {
+            let space = draft.isEmpty || draft.last?.isWhitespace == true ? "" : " "
+            draft += space + token
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .init("nullwave.focusConsole"), object: nil) }
+        } label: {
+            HStack(spacing: 6) {
+                Text(verbatim: token).font(NWInk.mono(12, .bold)).foregroundStyle(TerminalInk.blue)
+                Text(label).font(.system(size: 11))
+            }.padding(.horizontal, 8).frame(height: 25)
+                .background(TerminalInk.input, in: RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(TerminalInk.line))
+        }.buttonStyle(SignalControlStyle(accent: TerminalInk.blue)).disabled(!session.canSend)
     }
 
     private var composer: some View {
         HStack(alignment: .center, spacing: 3) {
-            Text("»").font(typography.font(size: pointSize * 1.12, weight: .bold))
-                .foregroundStyle(TerminalInk.lavender)
+            Text("❯").font(typography.font(size: pointSize, weight: .bold))
+                .foregroundStyle(TerminalInk.green)
             ZStack(alignment: .leading) {
                 if draft.isEmpty {
-                    Text("Ask Codex to do anything").foregroundStyle(TerminalInk.subtle)
+                    Text("输入消息，@ 引用文件，/ 选择命令").foregroundStyle(TerminalInk.subtle)
                         .font(typography.font(size: pointSize)).padding(.leading, 2)
                         .allowsHitTesting(false)
                 }
@@ -355,9 +508,12 @@ private struct LiveTerminal: View {
                     .disabled(!session.canSend || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(.leading, 2).padding(.trailing, 10)
+        .padding(.horizontal, 16).padding(.vertical, 3)
         .fixedSize(horizontal: false, vertical: true)
         .background(TerminalInk.input)
+        .overlay(alignment: .top) { Rectangle().fill(TerminalInk.line).frame(height: 1) }
+        .overlay(alignment: .leading) { Rectangle().fill(TerminalInk.green).frame(width: 2) }
+        .padding(.horizontal, 14)
     }
 
     private func send() {
@@ -420,7 +576,7 @@ struct TerminalItem: View {
     private var pointSize: CGFloat { typography.pointSize }
     let message: SessionMessage
     var session: Session? = nil
-    @AppStorage("oneTheme") private var theme = "Catppuccin Mocha"
+    @AppStorage("oneTheme") private var theme = "Phosphor"
     @State private var expanded = false
 
     init(message: SessionMessage, session: Session? = nil) {
@@ -431,13 +587,14 @@ struct TerminalItem: View {
     var body: some View {
         if message.role == "user" {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("›").foregroundStyle(TerminalInk.subtle)
+                Image(systemName: "chevron.right").font(.system(size: pointSize * 0.69, weight: .semibold)).foregroundStyle(TerminalInk.green)
                 Text(verbatim: message.text).textSelection(.enabled)
                 Spacer(minLength: 0)
             }
             .font(typography.font(size: pointSize))
-            .padding(.leading, 2).padding(.trailing, 10).padding(.vertical, pointSize * 1.30)
+            .padding(.horizontal, 13).padding(.vertical, pointSize * 0.62)
             .background(TerminalInk.prompt)
+            .overlay(alignment: .leading) { Rectangle().fill(TerminalInk.green.opacity(0.7)).frame(width: 2) }
         } else if let activity = message.activity, let path = activity.agentPath {
             AgentActivityRow(message: message, path: path, session: session)
                 .padding(.leading, 3)
@@ -491,7 +648,7 @@ private struct AgentActivityRow: View {
     let session: Session?
     @Environment(\.nativeTerminalType) private var typography
     private var pointSize: CGFloat { typography.pointSize }
-    @AppStorage("oneTheme") private var theme = "Catppuccin Mocha"
+    @AppStorage("oneTheme") private var theme = "Phosphor"
     @State private var shown = true
     @State private var requested = false
     @State private var commands: [SessionMessage] = []
@@ -579,7 +736,7 @@ private struct TerminalAnswer: View {
             for run in Array(parsed.runs) {
                 let intent = run.inlinePresentationIntent
                 if run.link != nil { parsed[run.range].foregroundColor = TerminalInk.blue }
-                else if intent?.contains(.stronglyEmphasized) == true { parsed[run.range].foregroundColor = TerminalInk.pink }
+                else if intent?.contains(.stronglyEmphasized) == true { parsed[run.range].foregroundColor = TerminalInk.green }
                 else if intent?.contains(.code) == true { parsed[run.range].foregroundColor = TerminalInk.green }
             }
             output += parsed
@@ -618,6 +775,18 @@ private struct TerminalAnswer: View {
 /// Measures visual lines at the proposed width, including soft wraps and the blank line after Return.
 /// AppKit keeps the insertion point and marked text on the same layout as committed text.
 class NativeComposerInput: NSTextView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let center = NotificationCenter.default, name = Notification.Name("nullwave.focusConsole")
+        center.removeObserver(self, name: name, object: nil)
+        if window != nil { center.addObserver(self, selector: #selector(focusFromWorkspace), name: name, object: nil) }
+    }
+
+    @objc private func focusFromWorkspace() {
+        guard isEditable, !isHiddenOrHasHiddenAncestor, let window, window.isKeyWindow else { return }
+        window.makeFirstResponder(self)
+    }
+
     private var applied: TerminalTypography?
     private var measuredText = ""
     private var measuredWidth: CGFloat = -1
@@ -626,7 +795,10 @@ class NativeComposerInput: NSTextView {
     func sync(_ value: String, typography: TerminalTypography) {
         guard !hasMarkedText() else { return }
         let contentReplaced = string != value
-        if contentReplaced { string = value }
+        if contentReplaced {
+            string = value
+            setSelectedRange(NSRange(location: (value as NSString).length, length: 0))
+        }
         if applied != typography || contentReplaced {
             let font = typography.nsFont(size: typography.pointSize)
             let style = typography.paragraphStyle(size: typography.pointSize)
@@ -679,6 +851,8 @@ private struct TerminalEditor: NSViewRepresentable {
     let enabled: Bool
     let completion: TerminalSkillCompletion
     let session: Session
+    var initialFocus = true
+    var enableSuggestions = true
     let submit: () -> Void
 
     final class Input: NativeComposerInput {
@@ -714,10 +888,10 @@ private struct TerminalEditor: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let input = notification.object as? NSTextView else { return }
             if !input.hasMarkedText() { owner.text = input.string }
-            owner.completion.update(editor: input, session: owner.session)
+            if owner.enableSuggestions { owner.completion.update(editor: input, session: owner.session) }
         }
         func textViewDidChangeSelection(_ notification: Notification) {
-            guard let input = notification.object as? NSTextView else { return }
+            guard owner.enableSuggestions, let input = notification.object as? NSTextView else { return }
             // NSTextView can notify its delegate while SwiftUI applies a restored draft.
             DispatchQueue.main.async { [weak self, weak input] in
                 guard let self, let input, input.window != nil else { return }
@@ -748,7 +922,7 @@ private struct TerminalEditor: NSViewRepresentable {
         input.isContinuousSpellCheckingEnabled = false
         input.drawsBackground = false
         input.textColor = NSColor(TerminalInk.text)
-        input.insertionPointColor = NSColor(TerminalInk.text)
+        input.insertionPointColor = NSColor(TerminalInk.green)
         input.textContainerInset = NSSize(width: 0, height: 0)
         input.textContainer?.lineFragmentPadding = 2
         input.isHorizontallyResizable = false
@@ -766,7 +940,7 @@ private struct TerminalEditor: NSViewRepresentable {
         input.send = submit
         input.commandKey = { code in
             guard enabled else { return false }
-            if completion.key(code, session: session) { return true }
+            if enableSuggestions && completion.key(code, session: session) { return true }
             if code == 53, session.phase == .running || session.phase == .waiting {
                 session.stop()
                 return true
@@ -794,9 +968,16 @@ private struct TerminalEditor: NSViewRepresentable {
             }
             return true
         }
+        let refreshHints = enabled && enableSuggestions && (!input.isEditable || input.string != text)
         input.isEditable = enabled
         input.sync(text, typography: typography)
-        if enabled, !context.coordinator.offeredFocus, let window = input.window {
+        if refreshHints {
+            DispatchQueue.main.async { [weak input] in
+                guard let input, input.window != nil, input.isEditable else { return }
+                completion.update(editor: input, session: session)
+            }
+        }
+        if enabled, initialFocus, !context.coordinator.offeredFocus, let window = input.window {
             context.coordinator.offeredFocus = true
             DispatchQueue.main.async { [weak window, weak input] in
                 guard let input, input.window === window else { return }
@@ -806,12 +987,6 @@ private struct TerminalEditor: NSViewRepresentable {
     }
 }
 
-private struct MatrixEntry: Identifiable {
-    let owner: Workspace
-    let slot: WorkspaceSlot
-    var id: UUID { slot.id }
-}
-
 struct OneMatrix: View {
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var workspace: Workspace
@@ -819,178 +994,96 @@ struct OneMatrix: View {
     let onNew: () -> Void
     let onReturn: () -> Void
 
-    private func tile(_ entry: MatrixEntry) -> some View {
-        MatrixTile(slot: entry.slot, project: entry.owner.projectURL, branch: shelf.branch(for: entry.owner),
-                   selected: entry.owner === workspace && entry.slot.id == workspace.selectedID) { id in
-            shelf.activate(entry.owner)
-            onSelect(id)
-        }
-    }
-
     var body: some View {
-        let entries = shelf.projects.flatMap { owner in
-            owner.slots.map { MatrixEntry(owner: owner, slot: $0) }
-        }
-        let pendingCount = entries.filter { $0.slot.phase == .waiting }.count
-        return GeometryReader { geometry in
-            let width = max(1, geometry.size.width - 44)
-            VStack(alignment: .leading, spacing: 20) {
-                HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 11) {
-                        HStack(spacing: 8) {
-                            Text("Mission Control.").font(.system(size: 18, weight: .bold))
-                            label("\(entries.count) 个活跃会话")
-                            if pendingCount > 0 { label("\(pendingCount) 个等待", color: TerminalInk.amber) }
-                        }
-                        Text("Codex 实时终端快照 · 点击任意卡片直达终端")
-                            .foregroundStyle(TerminalInk.subtle).font(.system(size: 12))
-                    }
-                    Spacer(minLength: 5)
-                    Button(action: onReturn) {
-                        HStack(spacing: 8) {
-                            Text("返回当前终端")
-                            Text("Esc").font(.system(size: 11, design: .monospaced)).foregroundStyle(TerminalInk.subtle)
-                        }.font(.system(size: 12)).padding(.horizontal, 11).frame(height: 29)
-                        .background(Color.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 5))
-                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(TerminalInk.line))
-                    }.keyboardShortcut(.escape, modifiers: []).buttonStyle(.plain)
+        let groups = shelf.projects.filter { !$0.slots.isEmpty }
+        let count = groups.reduce(0) { $0 + $1.slots.count }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("会话总览").font(.system(size: 30, weight: .bold)).tracking(-1.2)
+                    Text(String(count)).font(.system(size: 22, design: .monospaced)).foregroundStyle(TerminalInk.green)
+                    Spacer()
+                    Button(action: onReturn) { Label("返回会话", systemImage: "arrow.uturn.backward") }
+                        .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(TerminalInk.subtle)
+                        .keyboardShortcut(.escape, modifiers: [])
                 }
-                if entries.count == 1, let only = entries.first {
-                    VStack {
-                        Spacer()
-                        tile(only)
-                            .frame(width: min(width, max(368, min(850, width * 0.63))),
-                                   height: min(max(170, (geometry.size.height - 95) * 0.8), max(180, min(465, width * 0.35))))
-                        Spacer()
-                    }.frame(maxWidth: .infinity)
-                } else if entries.isEmpty {
-                    VStack {
-                        Spacer()
-                        MatrixNewTile(onNew: onNew, enabled: workspace.canOpenThread)
-                            .frame(width: min(width, 430), height: min(230, max(120, geometry.size.height * 0.4)))
-                        Spacer()
-                    }.frame(maxWidth: .infinity)
-                } else {
-                    let count = width < 520 ? 1 : (width >= 1500 && entries.count > 4 ? 3 : 2)
-                    let cardWidth = (width - CGFloat(count - 1) * 16) / CGFloat(count)
-                    let height = max(128, cardWidth * 0.412)
-                    ScrollView {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: count), spacing: 16) {
-                            ForEach(entries) { entry in
-                                tile(entry)
-                                    .frame(height: height)
+                if groups.isEmpty {
+                    SignalDisplay(animate: false).frame(height: 120)
+                    Text("暂无已打开的会话").font(.system(size: 15)).foregroundStyle(TerminalInk.subtle)
+                }
+                ForEach(groups, id: \.projectURL) { owner in
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 7) {
+                            Image(systemName: "folder")
+                            Text(owner.projectURL?.lastPathComponent ?? "本地项目")
+                            if let branch = shelf.branch(for: owner) {
+                                Text(branch).font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(TerminalInk.subtle)
                             }
-                            if entries.count % count != 0 {
-                                MatrixNewTile(onNew: onNew, enabled: workspace.canOpenThread).frame(height: height)
+                        }.font(.system(size: 14, weight: .semibold)).padding(.bottom, 12)
+                        Rectangle().fill(TerminalInk.line).frame(height: 1)
+                        ForEach(owner.slots) { slot in
+                            MatrixChannel(slot: slot, selected: owner === workspace && slot.id == workspace.selectedID) {
+                                shelf.activate(owner)
+                                onSelect(slot.id)
                             }
+                            Rectangle().fill(TerminalInk.line).frame(height: 1)
                         }
                     }
                 }
+                Button(action: onNew) {
+                    Label("新建 Codex 会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))
+                        .padding(.horizontal, 12).frame(height: 35)
+                }
+                .buttonStyle(SignalLaunchStyle()).disabled(!workspace.canOpenThread)
             }
-            .padding(.horizontal, 22).padding(.top, 25).padding(.bottom, 8)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .foregroundStyle(TerminalInk.text)
-    }
-
-    private func label(_ text: String, color: Color = TerminalInk.subtle) -> some View {
-        Text(text).font(.system(size: 10, weight: .medium)).foregroundStyle(color)
-            .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 26).padding(.vertical, 24)
+        }.foregroundStyle(TerminalInk.text)
     }
 }
 
-private struct MatrixNewTile: View {
-    let onNew: () -> Void
-    let enabled: Bool
-    var body: some View {
-        Button(action: onNew) {
-            VStack(spacing: 7) {
-                Image(systemName: "plus.circle").font(.system(size: 19, weight: .light))
-                Text("新建会话").font(.caption)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
-        }.buttonStyle(.plain).foregroundStyle(TerminalInk.subtle)
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(TerminalInk.line, style: StrokeStyle(lineWidth: 1, dash: [4, 4])))
-            .disabled(!enabled)
-    }
-}
-
-private struct MatrixTile: View {
+private struct MatrixChannel: View {
     let slot: WorkspaceSlot
-    let project: URL?
-    let branch: String?
     let selected: Bool
-    let onSelect: (UUID) -> Void
+    let open: () -> Void
     @State private var hovered = false
 
+    private var state: String {
+        slot.terminal?.statusText ?? slot.claude?.statusText ?? slot.phase.terminalLabel
+    }
+
+    private var tint: Color {
+        if let terminal = slot.terminal { return terminal.isRunning ? TerminalInk.green : TerminalInk.subtle }
+        return slot.phase.terminalTint
+    }
+
+    private var latest: String? {
+        if let tty = slot.terminal {
+            let lines = tty.preview.suffix(1700).split(whereSeparator: \.isNewline)
+            return lines.suffix(2).joined(separator: "  ")
+        }
+        return slot.claude?.approval?.name ?? slot.session.approval?.title ??
+            slot.session.errorMessage ?? slot.messages.last?.text
+    }
+
     var body: some View {
-        Button { onSelect(slot.id) } label: {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 6) {
-                    OneToolGlyph(tool: slot.tool, size: 15)
-                    Text(slot.title).lineLimit(1).font(.system(size: 12, weight: .semibold))
-                    Spacer(minLength: 2)
-                    if let project {
-                        Text(verbatim: [project.lastPathComponent, branch].compactMap { $0 }.joined(separator: " · "))
-                            .lineLimit(1).truncationMode(.middle).font(.system(size: 10, design: .monospaced)).foregroundStyle(TerminalInk.blue)
-                            .padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(TerminalInk.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
-                    }
-                }.padding(.horizontal, 12).frame(height: 35).background(Color.white.opacity(0.022))
-                Rectangle().fill(TerminalInk.line).frame(height: 1)
+        Button(action: open) {
+            HStack(spacing: 12) {
+                Rectangle().fill(selected ? TerminalInk.green : .clear).frame(width: 2)
+                OneToolGlyph(tool: slot.tool, size: 22)
                 VStack(alignment: .leading, spacing: 5) {
-                    if let problem = slot.session.errorMessage {
-                        Text(verbatim: problem).foregroundStyle(TerminalInk.pink).lineLimit(3)
-                    }
-                    if let terminal = slot.terminal {
-                        Text(verbatim: terminal.preview.isEmpty ? terminal.statusText : String(terminal.preview.suffix(950)))
-                            .lineLimit(9).foregroundStyle(TerminalInk.text)
-                    } else if let request = slot.claude?.approval {
-                        Text(verbatim: request.name).foregroundStyle(TerminalInk.amber).fontWeight(.semibold)
-                        Text(verbatim: request.detail).lineLimit(3)
-                    } else if let request = slot.session.approval {
-                        Text(verbatim: request.title).foregroundStyle(TerminalInk.amber).fontWeight(.semibold)
-                        Text(verbatim: request.detail).lineLimit(3)
-                    } else if let message = slot.messages.last {
-                        ForEach(slot.messages.suffix(3)) { row in
-                            let marker = row.role == "user" ? "› " : "• "
-                            let limit = row.id == message.id ? 460 : 120
-                            Text(verbatim: marker + String(row.text.prefix(limit)))
-                                .lineLimit(row.id == message.id ? 5 : 1)
-                                .foregroundStyle(row.role == "user" ? TerminalInk.subtle : TerminalInk.text)
-                        }
-                    } else if slot.session.isReadOnly {
-                        Label("其他客户端正在使用此会话", systemImage: "lock")
-                            .foregroundStyle(TerminalInk.amber)
-                    } else if slot.session.threadID != nil {
-                        Text("» Ask Codex to do anything").foregroundStyle(TerminalInk.subtle)
-                        if let model = slot.session.model {
-                            Text(verbatim: [model, slot.session.effort].compactMap { $0 }.joined(separator: " "))
-                                .foregroundStyle(TerminalInk.amber)
-                        }
-                        if let project { Text(verbatim: displayPath(project)).lineLimit(1).foregroundStyle(TerminalInk.green) }
-                    } else {
-                        Text(slot.claude?.statusText ?? slot.phase.terminalLabel).foregroundStyle(slot.phase.terminalTint)
-                    }
+                    Text(slot.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                    Text(verbatim: latest.flatMap { $0.isEmpty ? nil : String($0.prefix(180)) } ?? slot.tool.title)
+                        .lineLimit(1).font(.system(size: 11, design: .monospaced)).foregroundStyle(TerminalInk.subtle)
                 }
-                .font(.system(size: 10, design: .monospaced))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(13).clipped()
-                Spacer(minLength: 0)
-                Rectangle().fill(TerminalInk.line).frame(height: 1)
-                HStack(spacing: 5) {
-                    Circle().fill(slot.terminal.map { $0.isRunning ? TerminalInk.green : TerminalInk.subtle } ?? slot.phase.terminalTint)
-                        .frame(width: 5, height: 5)
-                    Text(slot.claude?.statusText ?? slot.terminal?.statusText ?? slot.phase.terminalLabel)
-                    Spacer()
-                    if let model = slot.claude?.model ?? slot.session.model { Text(model).lineLimit(1) }
-                    Text("进入 ↵")
-                }.font(.system(size: 11)).foregroundStyle(TerminalInk.subtle).padding(.horizontal, 13).frame(height: 30)
+                Spacer(minLength: 8)
+                Circle().fill(tint).frame(width: 5, height: 5)
+                Text(state).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(tint)
+                Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.white.opacity(hovered ? 0.035 : 0))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(hovered || selected ? TerminalInk.blue.opacity(hovered ? 0.75 : 0.44) : TerminalInk.line))
+            .padding(.trailing, 12).frame(height: 66)
+            .background(TerminalInk.green.opacity(hovered ? 0.07 : selected ? 0.03 : 0))
             .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hovered = $0 }
     }

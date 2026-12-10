@@ -13,6 +13,6 @@ _workbench_preexec() {
   # sudo/password prompt is handled inside the program and never captured.
   local encoded
   encoded=$(builtin printf %s "$1" | /usr/bin/base64) || return 0
-  builtin printf '%s\n' "${encoded//$'\n'/}" >> "$WORKBENCH_HISTORY_FILE"
+  builtin printf '\e]777;WB;%s;%s\a' "$WORKBENCH_TERMINAL_ID" "${encoded//$'\n'/}"
 }
 add-zsh-hook preexec _workbench_preexec

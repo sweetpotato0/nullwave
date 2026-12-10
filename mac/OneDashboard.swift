@@ -2,14 +2,14 @@ import Foundation
 import SwiftUI
 
 private enum DashInk {
-    static let panel = Color.white.opacity(0.012)
-    static let line = Color(red: 0.31, green: 0.31, blue: 0.40).opacity(0.34)
-    static let quiet = Color(red: 0.64, green: 0.66, blue: 0.74)
-    static let ink = Color(red: 0.84, green: 0.86, blue: 0.93)
-    static let blue = Color(red: 0.54, green: 0.71, blue: 0.98)
-    static let mint = Color(red: 0.58, green: 0.89, blue: 0.80)
-    static let peach = Color(red: 0.98, green: 0.70, blue: 0.53)
-    static let violet = Color(red: 0.76, green: 0.65, blue: 0.97)
+    static let panel = NWInk.panel
+    static let line = NWInk.edge
+    static let quiet = NWInk.muted
+    static let ink = NWInk.text
+    static let blue = NWInk.green
+    static let mint = OneStyle.ink(0x80d7b8)
+    static let peach = NWInk.amber
+    static let violet = OneStyle.ink(0x92b4f0)
 }
 
 struct UsageSample {
@@ -277,7 +277,7 @@ private struct DashboardTotals {
 }
 
 private enum DashMeasure: String, CaseIterable {
-    case tokens = "Tokens", cost = "成本", sessions = "活跃 Session"
+    case tokens = "Tokens", cost = "成本", sessions = "活跃会话"
 }
 private enum DashGroup: String, CaseIterable { case agent = "按 Agent", model = "按模型", project = "按项目" }
 
@@ -425,7 +425,7 @@ struct OneDashboard: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     header
-                    filters.padding(.top, 6)
+                    filters
                     HStack {
                         Text("\(period == .overview ? "All" : dateText(range.start)) – \(dateText(range.end.addingTimeInterval(-1))) · \(calendar.timeZone.identifier)")
                         Spacer()
@@ -434,7 +434,6 @@ struct OneDashboard: View {
                     }
                     .font(.system(size: 10)).foregroundColor(DashInk.quiet).padding(.top, 3)
                     kpis(stats, compact: contentWidth < 650).padding(.top, 4)
-                    if period == .overview { heatmap(stats) }
                     if wide {
                         HStack(alignment: .top, spacing: 20) {
                             trend(stats, tall: true).frame(width: (contentWidth - 20) * 0.578)
@@ -447,6 +446,7 @@ struct OneDashboard: View {
                             HStack(alignment: .top, spacing: 12) { composition(stats); quota(stats) }
                         } else { composition(stats); quota(stats) }
                     }
+                    if period == .overview { heatmap(stats) }
                     details(stats)
                 }
                 .frame(width: contentWidth)
@@ -468,13 +468,12 @@ struct OneDashboard: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            (Text("Dashboard").foregroundColor(DashInk.ink) + Text(".").foregroundColor(DashInk.blue))
-                .font(.system(size: 24, weight: .bold)).fixedSize()
+            Text("用量分析").font(.system(size: 30, weight: .bold)).tracking(-1.2)
             HStack(spacing: 5) {
                 Circle().fill(sourceRows.isEmpty ? DashInk.quiet : DashInk.mint).frame(width: 6, height: 6)
                 Text("\(sourceRows.count) 个会话 · Codex").font(.system(size: 11))
             }.padding(.horizontal, 8).padding(.vertical, 4)
-                .background(Capsule().fill(DashInk.panel))
+                .foregroundColor(DashInk.quiet)
             Spacer()
             Button { for owner in visibleProjects { owner.refreshHistory() }; refresh += 1 } label: {
                 Label("刷新", systemImage: "arrow.clockwise").font(.system(size: 11))
@@ -527,28 +526,26 @@ struct OneDashboard: View {
     private func kpis(_ stats: DashboardTotals, compact: Bool) -> some View {
         let meter = stats.total
         let hit = meter.fullInput && meter.fullCache && meter.input > 0 ? String(format: "%.1f%%", 100 * Double(meter.cached) / Double(meter.input)) : "—"
-        let cols = Array(repeating: GridItem(.flexible(), spacing: compact ? 8 : 0, alignment: .leading), count: compact ? 2 : 4)
-        return LazyVGrid(columns: cols, alignment: .leading, spacing: 14) {
+        let cols = Array(repeating: GridItem(.flexible(), spacing: 1, alignment: .leading), count: compact ? 2 : 4)
+        return LazyVGrid(columns: cols, alignment: .leading, spacing: 1) {
             kpi("sparkles", "累计 Token", meter.count > 0 ? abbreviated(meter.total) : "—", "已记录的模型用量", DashInk.blue)
             kpi("dollarsign.circle", "API 等值估算", stats.cost.label, stats.cost.detail, DashInk.peach)
-            kpi("square.3.layers.3d", "活跃 Session", "\(stats.allSessions.count)", "\(stats.days.count) 个有记录的自然日", DashInk.mint)
+            kpi("square.3.layers.3d", "活跃会话", "\(stats.allSessions.count)", "\(stats.days.count) 个有记录的自然日", DashInk.mint)
             kpi("gauge.medium", "输入缓存命中率", hit, "缓存读取 / 输入总量", DashInk.mint)
-        }.padding(.vertical, compact ? 16 : 21)
-            .overlay(alignment: .top) { Rectangle().fill(DashInk.line).frame(height: 1) }
-            .overlay(alignment: .bottom) { Rectangle().fill(DashInk.line).frame(height: 1) }
+        }.background(DashInk.line)
+            .overlay(Rectangle().strokeBorder(DashInk.line))
     }
 
     private func kpi(_ icon: String, _ title: String, _ value: String, _ note: String, _ color: Color) -> some View {
-        HStack(spacing: title == "累计 Token" ? 0 : 18) {
-            if title != "累计 Token" { Rectangle().fill(DashInk.line).frame(width: 1, height: 109) }
-            VStack(alignment: .leading, spacing: 10) {
-                Label { Text(title).foregroundColor(DashInk.quiet) } icon: { Image(systemName: icon).foregroundColor(color) }
-                    .font(.system(size: 12))
-                Text(value).font(.system(size: 32, weight: .bold)).monospacedDigit()
-                    .foregroundColor(title == "API 等值估算" ? color : DashInk.ink)
-                Text(note).font(.system(size: 10)).foregroundColor(DashInk.quiet).lineLimit(2)
-            }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 9) {
+            Label { Text(title).foregroundStyle(DashInk.quiet) } icon: { Image(systemName: icon).foregroundStyle(color) }
+                .font(.system(size: 12, weight: .medium))
+            Text(value).font(.system(size: 28, weight: .semibold, design: .monospaced))
+                .tracking(-1.4).foregroundStyle(color).lineLimit(1).minimumScaleFactor(0.72)
+            Text(note).font(.system(size: 10)).foregroundStyle(DashInk.quiet).lineLimit(2)
+        }
+        .padding(.horizontal, 15).padding(.vertical, 13).frame(minHeight: 104)
+        .frame(maxWidth: .infinity, alignment: .leading).background(DashInk.panel)
     }
 
     private func heatmap(_ stats: DashboardTotals) -> some View {
@@ -616,8 +613,7 @@ struct OneDashboard: View {
     }
 
     private func heatColor(_ level: Int) -> Color {
-        [DashInk.line, Color(red: 0.17, green: 0.30, blue: 0.30), Color(red: 0.26, green: 0.49, blue: 0.45),
-         Color(red: 0.42, green: 0.71, blue: 0.64), Color(red: 0.65, green: 0.89, blue: 0.75)][level]
+        [DashInk.line, OneStyle.ink(0x324f31), OneStyle.ink(0x557b41), OneStyle.ink(0x7ba94d), DashInk.blue][level]
     }
 
     private func trend(_ stats: DashboardTotals, tall: Bool) -> some View {
@@ -708,7 +704,7 @@ struct OneDashboard: View {
                     Button(m.rawValue) { measure = m }.buttonStyle(.plain).dashSegment(m == measure)
                 }
             }
-            .overlay(RoundedRectangle(cornerRadius: 5).stroke(DashInk.line))
+            .overlay(RoundedRectangle(cornerRadius: 2).stroke(DashInk.line))
             Button(showComposition ? "按 Agent" : "Token 构成") {
                 showComposition.toggle()
                 measure = .tokens
@@ -774,7 +770,7 @@ struct OneDashboard: View {
                 if m.fullCache && m.fullInput && m.input > 0 {
                     Text(String(format: "缓存 %.1f%%", 100 * Double(m.cached) / Double(m.input)))
                         .font(.system(size: 10, weight: .medium)).foregroundColor(DashInk.mint)
-                        .padding(.horizontal, 7).padding(.vertical, 4).background(RoundedRectangle(cornerRadius: 4).fill(DashInk.mint.opacity(0.09)))
+                        .padding(.horizontal, 7).padding(.vertical, 4).background(RoundedRectangle(cornerRadius: 2).fill(DashInk.mint.opacity(0.09)))
                 }
             }
             Text("输入、缓存与输出的消耗分布").dashSub()
@@ -873,21 +869,21 @@ struct OneDashboard: View {
 
 private extension View {
     func dashPanel() -> some View {
-        padding(20).frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 9).fill(DashInk.panel))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(DashInk.line, lineWidth: 1))
+        padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            .background(DashInk.panel)
+            .overlay(alignment: .top) { Rectangle().fill(DashInk.line).frame(height: 1) }
     }
     func dashTitle() -> some View { font(.system(size: 14, weight: .semibold)).foregroundColor(DashInk.ink) }
     func dashSub() -> some View { font(.system(size: 10)).foregroundColor(DashInk.quiet) }
     func dashControl() -> some View {
         font(.system(size: 11)).padding(.horizontal, 8).padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 5).fill(DashInk.panel))
-            .overlay(RoundedRectangle(cornerRadius: 5).stroke(DashInk.line))
+            .background(RoundedRectangle(cornerRadius: 2).fill(DashInk.panel))
+            .overlay(RoundedRectangle(cornerRadius: 2).stroke(DashInk.line))
     }
     func dashSegment(_ selected: Bool) -> some View {
         font(.system(size: 10, weight: selected ? .semibold : .regular))
             .foregroundColor(selected ? DashInk.ink : DashInk.quiet)
             .padding(.horizontal, 6).padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 4).fill(selected ? DashInk.line : .clear))
+            .background(RoundedRectangle(cornerRadius: 2).fill(selected ? DashInk.line : .clear))
     }
 }

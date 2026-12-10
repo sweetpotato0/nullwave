@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nullwave · 交互终端</title>
+<link rel="stylesheet" href="xterm.css">
+<style>html,body{width:100%;height:100%;margin:0;overflow:hidden;background:#0b100e;color-scheme:dark}#screen{position:absolute;inset:14px 12px 8px 18px}.xterm{height:100%}
+/* Match the unoccupied fraction of the last row to the terminal background. */
+#screen .xterm .xterm-viewport{background-color:#0b100e;overflow-x:hidden;scrollbar-width:thin}</style>
+</head><body><div id="screen" aria-label="交互终端"></div><script src="xterm.js"></script><script src="terminal.js"></script></body></html>

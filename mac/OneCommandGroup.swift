@@ -67,12 +67,12 @@ struct CommandSummaryRow: View {
                     Text(expanded ? "▾" : "▸")
                     Text(verbatim: summary)
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(.plain).foregroundColor(failure ? OneStyle.ink(0xf38ba8) : OneStyle.ink(0x94959a))
+            }.buttonStyle(.plain).foregroundColor(failure ? OneStyle.ink(0xff9686) : OneStyle.ink(0x98a99e))
                 .accessibilityLabel(summary).accessibilityValue(expanded ? "已展开" : "已折叠")
             if expanded {
                 ForEach(messages) { message in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: message.text).fontWeight(.medium).foregroundColor(message.activity?.commandFailed == true ? OneStyle.ink(0xf38ba8) : OneStyle.ink(0x89b4fa))
+                        Text(verbatim: message.text).fontWeight(.medium).foregroundColor(message.activity?.commandFailed == true ? OneStyle.ink(0xff9686) : OneStyle.ink(0xa3d9b9))
                         if let activity = message.activity {
                             if let command = activity.command, !activity.context.isEmpty,
                                command.raw != command.display || command.display.count > 200 || command.display.contains(where: \.isNewline) {

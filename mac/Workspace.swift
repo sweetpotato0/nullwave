@@ -11,16 +11,19 @@ struct WorkspaceSlot: Identifiable {
     var claude: ClaudeSession? = nil
     var customTitle: String? = nil
     var tool: WorkbenchTool { claude != nil ? .claude : (terminal?.tool ?? .codex) }
+    var isNativeCodex: Bool { terminal == nil && claude == nil }
     var messages: [SessionMessage] { claude?.messages ?? session.messages }
     var phase: SessionPhase {
-        claude?.phase ?? session.phase
+        if let terminal { return terminal.isRunning ? .running : .idle }
+        return claude?.phase ?? session.phase
     }
 
     var title: String {
         if let customTitle { return customTitle }
         if let claude { return claude.prompts.first.map { String($0.prefix(60)) } ?? "Claude Code" }
         if let terminal {
-            return terminal.tool == .shell ? (terminal.projectURL.path as NSString).abbreviatingWithTildeInPath : terminal.tool.title
+            let name = terminal.tool == .shell ? terminal.shellName : terminal.tool.title
+            return sequence == 1 ? name : "\(name) · \(sequence)"
         }
         let summary = session.threads.first { $0.id == session.threadID } ?? target
         if let name = summary?.title, name != "新会话" { return name }
@@ -47,10 +50,11 @@ struct WorkspaceSlot: Identifiable {
 final class Workspace: ObservableObject {
     @Published private(set) var slots: [WorkspaceSlot] = []
     @Published private(set) var selectedID: UUID?
+    @Published private(set) var splitTerminalID: UUID?
 
     // The directory browser never attaches to a thread. Each live tab owns its
     // own app-server connection, so its callbacks and approvals stay isolated.
-    private let browser = Session()
+    let browser = Session()
     private var browserObserver: AnyCancellable?
     private var observers: [UUID: AnyCancellable] = [:]
     private var initialActions: [UUID: AnyCancellable] = [:]
@@ -87,20 +91,25 @@ final class Workspace: ObservableObject {
             selected = pendingRestore?.selectedThread
         }
         let terminals = slots.compactMap { slot -> SavedTerminal? in
-            guard slot.tool != .codex else { return nil }
-            return SavedTerminal(id: slot.id, tool: slot.tool, name: slot.customTitle, sessionID: slot.claude?.sessionID)
+            guard !slot.isNativeCodex else { return nil }
+            return SavedTerminal(id: slot.id, tool: slot.tool, name: slot.customTitle, sessionID: slot.claude?.sessionID,
+                                 presentation: slot.claude != nil ? .transcript : .console)
         }
-        let order = slots.compactMap { $0.tool != .codex ? $0.id.uuidString : $0.nativeID }
+        let order = slots.compactMap { $0.isNativeCodex ? $0.nativeID : $0.id.uuidString }
         return SavedProject(path: projectURL.path, threads: ids,
-                            selectedThread: selectedSlot?.tool == .codex ? selected.flatMap { ids.contains($0) ? $0 : nil } : (selectedSlot == nil ? pendingRestore?.selectedThread : nil),
+                            selectedThread: selectedSlot?.isNativeCodex == true ? selected.flatMap { ids.contains($0) ? $0 : nil } : (selectedSlot == nil ? pendingRestore?.selectedThread : nil),
                             terminals: terminals.isEmpty ? nil : terminals,
-                            selectedTerminal: selectedSlot.flatMap { $0.tool == .codex ? nil : $0.id },
+                            selectedTerminal: selectedSlot.flatMap { $0.isNativeCodex ? nil : $0.id },
                             tabOrder: pendingRestore?.tabOrder ?? order)
     }
 
     func prepareRestoration(_ saved: SavedProject) {
-        for spec in saved.terminals ?? [] where spec.tool != .codex && !slots.contains(where: { $0.id == spec.id }) {
-            openTerminal(spec.tool, id: spec.id, name: spec.name, select: false, resumeID: spec.sessionID)
+        for spec in saved.terminals ?? [] where !slots.contains(where: { $0.id == spec.id }) {
+            if spec.tool == .claude, spec.presentation != .console, let id = spec.sessionID, UUID(uuidString: id) != nil {
+                restoreClaudeTranscript(spec, sessionID: id)
+            } else {
+                openTerminal(spec.tool, id: spec.id, name: spec.name, select: false, restoring: true)
+            }
         }
         if let chosen = saved.selectedTerminal { selectSlot(chosen) }
         guard !saved.threads.isEmpty else { return }
@@ -131,8 +140,9 @@ final class Workspace: ObservableObject {
 
     func openProject(_ url: URL) {
         let next = url.standardizedFileURL.resolvingSymlinksInPath()
-        if next.path == projectURL?.path && browser.phase != .failed {
-            backToList()
+        if next.path == projectURL?.path {
+            if browser.phase == .failed { browser.openProject(next) }
+            else { refreshHistory() }
             return
         }
         guard canChangeProject else { return }
@@ -174,26 +184,48 @@ final class Workspace: ObservableObject {
 
     @discardableResult
     func openTerminal(_ tool: WorkbenchTool, id: UUID = UUID(), name: String? = nil, select: Bool = true,
-                      initialPrompt: String? = nil, resumeID: String? = nil) -> UUID? {
-        guard let projectURL, tool != .codex else { return nil }
+                      initialPrompt: String? = nil, restoring: Bool = false) -> UUID? {
+        guard let projectURL else { return nil }
         sequence += 1
-        if tool == .claude {
-            let claude = ClaudeSession(projectURL: projectURL, resumeID: resumeID)
-            slots.append(WorkspaceSlot(id: id, session: Session(), target: nil, sequence: sequence,
-                                       claude: claude, customTitle: name))
-            observers[id] = claude.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
-            if select { selectSlot(id) }
-            if let initialPrompt { claude.send(initialPrompt) }
-            return id
-        }
         let terminal = ToolTerminal(tool: tool, projectURL: projectURL, id: id)
         let slot = WorkspaceSlot(id: id, session: Session(), target: nil, sequence: sequence,
                                  terminal: terminal, customTitle: name)
         slots.append(slot)
         observers[id] = terminal.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         if select { selectSlot(id) }
-        terminal.start(initialPrompt: initialPrompt, restoring: !select)
+        terminal.start(initialPrompt: initialPrompt, restoring: restoring)
         return id
+    }
+
+    var splitTerminal: ToolTerminal? {
+        slots.first { $0.id == splitTerminalID }?.terminal
+    }
+
+    func prepareSplitShell() {
+        if let splitTerminalID, splitTerminalID != selectedID, splitTerminal != nil { return }
+        if let existing = slots.first(where: { $0.id != selectedID && $0.terminal?.tool == .shell }) {
+            splitTerminalID = existing.id
+        } else {
+            splitTerminalID = openTerminal(.shell, select: false)
+        }
+    }
+
+    func placeInSplit(_ id: UUID) {
+        guard let slot = slots.first(where: { $0.id == id }), slot.terminal != nil else { return }
+        if selectedID == id {
+            previousNativeSelection = previousNativeSelection ?? slot.nativeID
+            selectedID = slots.first(where: { $0.id != id })?.id
+        }
+        splitTerminalID = id
+    }
+
+    private func restoreClaudeTranscript(_ spec: SavedTerminal, sessionID: String) {
+        guard let projectURL else { return }
+        sequence += 1
+        let claude = ClaudeSession(projectURL: projectURL, resumeID: sessionID)
+        slots.append(WorkspaceSlot(id: spec.id, session: Session(), target: nil, sequence: sequence,
+                                   claude: claude, customTitle: spec.name))
+        observers[spec.id] = claude.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
     func newCodexSession(whenReady action: @escaping (Session) -> Void) {
@@ -265,6 +297,7 @@ final class Workspace: ObservableObject {
     func closeSlot(_ id: UUID) {
         guard let i = slots.firstIndex(where: { $0.id == id }), slots[i].canClose else { return }
         let slot = slots.remove(at: i)
+        if splitTerminalID == id { splitTerminalID = nil }
         initialActions[id] = nil
         closing[id] = nil
         observers[id] = nil

@@ -1,0 +1,26 @@
+#!/bin/sh
+# The login shell has loaded its configuration. Restore the tab's directory and
+# use argv for user text, including spaces, quotes, and a leading dash.
+cd -- "$NULLWAVE_PROJECT" || exit 1
+exe=$NULLWAVE_EXECUTABLE
+set --
+if [ -n "${NULLWAVE_CLAUDE_ID:-}" ]; then
+    set -- "$NULLWAVE_CLAUDE_MODE" "$NULLWAVE_CLAUDE_ID"
+fi
+if [ -n "${NULLWAVE_INITIAL_PROMPT:-}" ]; then
+    set -- "$@" -- "$NULLWAVE_INITIAL_PROMPT"
+fi
+if [ -z "${NULLWAVE_EXPLICIT_BIN:-}" ]; then
+    for candidate in "$NULLWAVE_COMMAND" "${NULLWAVE_ALT_COMMAND:-}"; do
+        [ -n "$candidate" ] || continue
+        resolved=$(command -v "$candidate") || continue
+        case "$resolved" in /*) [ -x "$resolved" ] && { exe=$resolved; break; } ;; esac
+    done
+fi
+if [ ! -x "$exe" ]; then
+    printf '%s CLI 未安装或无法执行。请检查设置中的工具路径。\r\n' "$NULLWAVE_COMMAND" >&2
+    exit 127
+fi
+unset NULLWAVE_PROJECT NULLWAVE_EXECUTABLE NULLWAVE_COMMAND NULLWAVE_ALT_COMMAND NULLWAVE_AGENT_RUNNER
+unset NULLWAVE_INITIAL_PROMPT NULLWAVE_CLAUDE_ID NULLWAVE_CLAUDE_MODE NULLWAVE_EXPLICIT_BIN
+exec "$exe" "$@"

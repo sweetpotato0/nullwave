@@ -6,8 +6,8 @@ struct ClaudeSessionView: View {
     @Binding var draft: String
     @OneTypographyPreference private var typography
     private var fontSize: CGFloat { typography.pointSize }
-    private let quiet = Color(red: 0.57, green: 0.60, blue: 0.69)
-    private let orange = Color(red: 0.94, green: 0.65, blue: 0.48)
+    private let quiet = OneStyle.ink(0x98a99e)
+    private let orange = OneStyle.ink(0xefad7c)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -64,7 +64,7 @@ struct ClaudeSessionView: View {
             HStack(spacing: 4) {
                 Text("›").bold().foregroundColor(orange)
                 ZStack(alignment: .leading) {
-                    if draft.isEmpty { Text("Ask Claude to do anything").foregroundStyle(quiet).allowsHitTesting(false) }
+                    if draft.isEmpty { Text("向 Claude 发送消息").foregroundStyle(quiet).allowsHitTesting(false) }
                     ClaudeComposer(text: $draft, typography: typography, send: submit, stop: session.stop)
                 }
                 if session.isRunning {
@@ -74,7 +74,7 @@ struct ClaudeSessionView: View {
                         .accessibilityLabel("发送消息").disabled(!session.canSend)
                 }
             }.padding(.horizontal, 8).fixedSize(horizontal: false, vertical: true)
-            .background(Color(red: 0.226, green: 0.226, blue: 0.277))
+            .background(OneStyle.ink(0x152119))
             HStack(spacing: 7) {
                 Text(verbatim: session.model ?? "Claude Code").foregroundStyle(orange)
                 Text("·")

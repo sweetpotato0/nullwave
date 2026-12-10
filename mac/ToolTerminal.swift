@@ -1,363 +1,545 @@
 import AppKit
 import Darwin
 import SwiftUI
-
-/// Each tracked tab launches its CLI in the selected terminal application. The launcher reports its
-/// own PID and TTY, so restoring Workbench never starts another copy of an existing task.
-struct ExternalTerminalLaunch {
-    let directory: URL
-    let project: URL
-    let executable: URL?
-    let tool: WorkbenchTool
-    let resources: URL
-    var ephemeral = false
-    var launcher: URL { directory.appendingPathComponent(tool.title + ".command") }
-
-    static func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-
-    func prepare() throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let state = Self.quote(directory.path)
-        let explicit = ProcessInfo.processInfo.environment[tool.configurationVariable].flatMap {
-            $0.isEmpty ? nil : ($0 as NSString).expandingTildeInPath
-        }
-        var lines = [
-            "#!/bin/bash", "umask 077", "state=" + state, "cd -- " + Self.quote(project.path) + " || exit 1",
-            #"printf '%s\n%s\n' "$$" "$(/usr/bin/tty)" > "$state/live.$$" && /bin/mv -f "$state/live.$$" "$state/live" || exit 1"#,
-        ]
-        if ephemeral {
-            lines.append(#"trap '/bin/rm -f -- "$state/live" "$state/run-cli" "$state/"*.command; /bin/rmdir "$state" 2>/dev/null || :' EXIT"#)
-        } else {
-            lines.append(#"trap 'exit_status=$?; printf "%s\n" "$exit_status" > "$state/exit.$$"; /bin/mv -f "$state/exit.$$" "$state/exit"' EXIT"#)
-        }
-        let accountShell = getpwuid(getuid()).flatMap { $0.pointee.pw_shell }.map { String(cString: $0) } ?? "/bin/zsh"
-        lines.append("login_shell=" + Self.quote(accountShell))
-        lines.append(#"[[ -z "${SHELL:-}" ]] || login_shell="$SHELL""#)
-        lines.append(#"[[ -x "$login_shell" ]] || login_shell=/bin/zsh"#)
-        if tool == .shell {
-            if let explicit { lines.append("login_shell=" + Self.quote(explicit)) }
-            if !ephemeral {
-                lines.append(#"export WORKBENCH_HISTORY_FILE="$state/history""#)
-                lines += [
-                    #"case "${login_shell##*/}" in"#,
-                    "zsh)",
-                    #"  export WORKBENCH_REAL_ZDOTDIR="${ZDOTDIR-}" WORKBENCH_HAD_ZDOTDIR="${ZDOTDIR+1}""#,
-                    "  export WORKBENCH_SHELL_INIT=" + Self.quote(resources.appendingPathComponent("zsh").path),
-                    #"  export ZDOTDIR="$WORKBENCH_SHELL_INIT" ;; "#,
-                    "bash)",
-                    #"  export WORKBENCH_SHELL_LOGIN=1"#,
-                    "  \"$login_shell\" --rcfile " + Self.quote(resources.appendingPathComponent("bash/rc").path) + " -i; exit $? ;;",
-                    "esac",
-                ]
-            }
-            lines.append(#""$login_shell" -il"#)
-        } else {
-            // The host's normal interactive login shell loads profile/rc files before it runs
-            // the CLI. Only the requested executable is forwarded, never Workbench's env/PATH.
-            let runCLI = directory.appendingPathComponent("run-cli")
-            var child = ["#!/bin/bash", "unset WORKBENCH_CLI_LAUNCHER", "cd -- " + Self.quote(project.path) + " || exit 1"]
-            if let explicit { child.append("exec " + Self.quote(explicit)) }
-            else {
-                let names = tool.commandNames.map(Self.quote).joined(separator: " ")
-                child += ["for name in " + names + "; do",
-                          #"  candidate=$(type -P "$name") && exec "$candidate""#, "done"]
-                if let executable { child.append("if [[ -x " + Self.quote(executable.path) + " ]]; then exec " + Self.quote(executable.path) + "; fi") }
-                child += ["echo " + Self.quote("未找到 " + tool.title + " CLI。请在此终端安装 " + tool.commandNames[0] + "。") + " >&2",
-                          #"exec "${SHELL:-/bin/zsh}" -il"#]
-            }
-            try Data((child.joined(separator: "\n") + "\n").utf8).write(to: runCLI, options: .atomic)
-            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: runCLI.path)
-            lines += ["export WORKBENCH_CLI_LAUNCHER=" + Self.quote(runCLI.path), #""$login_shell" -lic 'exec "$WORKBENCH_CLI_LAUNCHER"'"#]
-        }
-        let data = Data((lines.joined(separator: "\n") + "\n").utf8)
-        try data.write(to: launcher, options: .atomic)
-        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
-    }
-}
-
-struct TerminalProcess: Codable, Equatable {
-    let pid: Int32
-    let tty: String
-    let seconds: UInt64
-    let microseconds: UInt64
-
-    static func identify(_ pid: Int32, tty: String) -> Self? {
-        guard pid > 1, tty.range(of: #"^/dev/ttys[0-9]+$"#, options: .regularExpression) != nil else { return nil }
-        var device = stat(), info = proc_bsdinfo()
-        let size = Int32(MemoryLayout.size(ofValue: info))
-        guard lstat(tty, &device) == 0, device.st_mode & S_IFMT == S_IFCHR,
-              proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
-              info.pbi_uid == getuid(), info.e_tdev == UInt32(bitPattern: device.st_rdev) else { return nil }
-        return Self(pid: pid, tty: tty, seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
-    }
-}
+import WebKit
 
 @MainActor
 final class ToolTerminal: ObservableObject {
     let tool: WorkbenchTool
     let projectURL: URL
     let createdAt = Date()
+    let id: UUID
     @Published private(set) var isRunning = false
     @Published private(set) var statusText = "准备连接"
     @Published private(set) var preview = ""
     @Published private(set) var prompts: [String] = []
-    @Published var launchDraft = "" {
-        didSet { if started && launchDraft != oldValue { saveDraft() } }
-    }
-    @Published private(set) var launching = false
-    @Published private(set) var notice: String?
-    private let folder: URL
-    private var task: Task<Void, Never>?
+    @Published private(set) var launchDraft: String?
+
+    private var child: pid_t = 0
+    private var master: Int32 = -1
+    private var readSource: DispatchSourceRead?
+    private var writeSource: DispatchSourceWrite?
+    private var paused = false
+    private var output = Data()
+    private var input = Data()
+    private var inFlight = false
     private var started = false
     private var closed = false
-    private var launchTime: Date?
-    private var identity: TerminalProcess?
-    @Published private(set) var host = ExternalTerminalApp.preferred.effective
-    private var targetWindow: ExternalTerminalApp.Window?
-    private var historyOffset: UInt64 = 0
-    private var historyTail = Data()
+    private var ready = false
+    private let sessionToken = UUID().uuidString
+    private var renderer: ToolScreen?
+    private var pendingInput: [(text: String, submit: Bool)] = []
+    private var typography = TerminalTypography()
+    private var recoveringScreen = false
 
     init(tool: WorkbenchTool, projectURL: URL, id: UUID = UUID()) {
+        self.id = id
         self.tool = tool
-        self.projectURL = projectURL
-        folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("CodexWorkbench/TerminalSessions/" + id.uuidString, isDirectory: true)
-    }
-
-    var shellName: String { tool.executableURL?.lastPathComponent ?? tool.title }
-    var canLaunch: Bool { tool.isAvailable || isRunning }
-    var deviceName: String? { identity?.tty }
-    var launchCommand: String? {
-        guard let executable = tool.executableURL else { return nil }
-        return "cd " + ExternalTerminalLaunch.quote(projectURL.path) + " && "
-            + ExternalTerminalLaunch.quote(executable.path) + (tool == .shell ? " -i" : "")
+        self.projectURL = projectURL.standardizedFileURL.resolvingSymlinksInPath()
     }
 
     func start(initialPrompt: String? = nil, restoring: Bool = false) {
-        guard !started else { return }
-        launchDraft = (try? String(contentsOf: file("draft"), encoding: .utf8)) ?? ""
+        guard !started, !closed else { return }
+        if restoring {
+            statusText = "等待启动"
+            return
+        }
         started = true
-        if let initialPrompt, !initialPrompt.isEmpty { launchDraft = initialPrompt }
-        if let data = try? Data(contentsOf: file("identity")) { identity = try? JSONDecoder().decode(TerminalProcess.self, from: data) }
-        if let name = try? String(contentsOf: file("host"), encoding: .utf8), let savedHost = ExternalTerminalApp(rawValue: name) {
-            host = savedHost
-        } else if identity != nil { host = .terminal }
-        if let data = try? Data(contentsOf: file("window")) {
-            targetWindow = try? JSONDecoder().decode(ExternalTerminalApp.Window.self, from: data)
+        guard let command = tool.executableURL else {
+            statusText = "未找到 " + tool.title + " CLI"
+            preview = "安装相应 CLI，或将 " + tool.configurationVariable + " 指向可执行文件。"
+            return
         }
-        refresh()
-        if !isRunning {
-            if restoring {
-                if statusText == "准备连接" {
-                    if tool.isAvailable { statusText = "待打开" } else { missingExecutable() }
+        guard let helper = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("pty-session"),
+              FileManager.default.isExecutableFile(atPath: helper.path),
+              let resources = Bundle.main.resourceURL?.appendingPathComponent("Terminal"),
+              FileManager.default.fileExists(atPath: resources.appendingPathComponent("index.html").path) else {
+            statusText = "终端组件缺失"
+            return
+        }
+        var env = ProcessInfo.processInfo.environment
+        env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        env["PATH"] = WorkbenchTool.path(for: command)
+        env["PWD"] = projectURL.path
+        if env["LANG"] == nil { env["LANG"] = "en_US.UTF-8" }
+        env.removeValue(forKey: "TERM_PROGRAM_VERSION")
+        env["TERM_PROGRAM"] = "Nullwave"
+        let prompt = initialPrompt.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        let argumentPrompt = tool == .claude ? prompt : nil
+        var arguments = [helper.path, projectURL.path]
+        if tool == .shell {
+            arguments.append(command.path)
+            env["WORKBENCH_TERMINAL_ID"] = sessionToken
+            switch command.lastPathComponent {
+            case "zsh":
+                let directory = resources.appendingPathComponent("zsh").path
+                env["WORKBENCH_REAL_ZDOTDIR"] = env["ZDOTDIR"]
+                env["WORKBENCH_HAD_ZDOTDIR"] = env["ZDOTDIR"] == nil ? nil : "1"
+                env["WORKBENCH_SHELL_INIT"] = directory
+                env["ZDOTDIR"] = directory
+                arguments.append("-il")
+            case "bash":
+                env["WORKBENCH_SHELL_LOGIN"] = "1"
+                arguments += ["--rcfile", resources.appendingPathComponent("bash/rc").path, "-i"]
+            default: arguments.append("-il")
+            }
+        } else {
+            let shell = WorkbenchTool.shell.executableURL?.path ?? "/bin/zsh"
+            env["NULLWAVE_AGENT_RUNNER"] = resources.appendingPathComponent("agent-launch").path
+            env["NULLWAVE_PROJECT"] = projectURL.path
+            env["NULLWAVE_EXECUTABLE"] = command.path
+            env["NULLWAVE_EXPLICIT_BIN"] = env[tool.configurationVariable]
+            env["NULLWAVE_COMMAND"] = tool.commandNames[0]
+            env["NULLWAVE_ALT_COMMAND"] = tool.commandNames.dropFirst().first
+            env["NULLWAVE_INITIAL_PROMPT"] = argumentPrompt
+            if tool == .claude {
+                env["NULLWAVE_CLAUDE_ID"] = id.uuidString.lowercased()
+                env["NULLWAVE_CLAUDE_MODE"] = hasClaudeTranscript() ? "--resume" : "--session-id"
+            }
+            arguments += [shell, "-lic", #"exec "$NULLWAVE_AGENT_RUNNER""#]
+        }
+        if argumentPrompt == nil, let prompt { launchDraft = prompt }
+
+        var slave: Int32 = -1
+        var size = winsize(ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0)
+        guard openpty(&master, &slave, nil, nil, &size) == 0 else { failure(errno); return }
+        defer { Darwin.close(slave) }
+        _ = fcntl(master, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(master, F_SETFL, O_NONBLOCK)
+        var actions: posix_spawn_file_actions_t?, attributes: posix_spawnattr_t?
+        posix_spawn_file_actions_init(&actions)
+        posix_spawnattr_init(&attributes)
+        defer { posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes) }
+        for fd in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] {
+            posix_spawn_file_actions_adddup2(&actions, slave, fd)
+        }
+        posix_spawnattr_setflags(&attributes, Int16(bitPattern: UInt16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)))
+        var mask: sigset_t = 0, defaults: sigset_t = 0
+        for signal in [SIGINT, SIGHUP, SIGQUIT, SIGPIPE, SIGTSTP, SIGTTIN, SIGTTOU] { sigaddset(&defaults, signal) }
+        posix_spawnattr_setsigmask(&attributes, &mask)
+        posix_spawnattr_setsigdefault(&attributes, &defaults)
+        let argv = arguments.map { strdup($0) } + [nil]
+        let envp = env.map { strdup($0.key + "=" + $0.value) } + [nil]
+        defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
+        let observed = fcntl(master, F_DUPFD_CLOEXEC, 3)
+        guard observed >= 0 else { failure(errno); return }
+        var pid: pid_t = 0
+        let error = posix_spawn(&pid, helper.path, &actions, &attributes, argv, envp)
+        guard error == 0 else { Darwin.close(observed); failure(error); return }
+        child = pid
+        isRunning = true
+        if let argumentPrompt { prompts.append(argumentPrompt) }
+        statusText = "运行中"
+        let source = DispatchSource.makeReadSource(fileDescriptor: observed, queue: .main)
+        readSource = source
+        source.setCancelHandler { Darwin.close(observed) }
+        source.setEventHandler { [weak self] in self?.readAvailable() }
+        source.resume()
+        renderer = ToolScreen(owner: self, directory: resources)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var status: Int32 = 0
+            var result: pid_t
+            repeat { result = waitpid(pid, &status, 0) } while result < 0 && errno == EINTR
+            let exit = status
+            DispatchQueue.main.async { [weak self] in self?.exited(pid, status: exit) }
+        }
+    }
+
+    /// Claude uses project-scoped transcripts. Only look up this tab's own UUID.
+    private func hasClaudeTranscript() -> Bool {
+        let fm = FileManager.default
+        let base = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
+        let projects = base.appendingPathComponent("projects", isDirectory: true)
+        let name = id.uuidString.lowercased() + ".jsonl"
+        let directories = (try? fm.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil)) ?? []
+        for directory in directories {
+            let file = directory.appendingPathComponent(name)
+            guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
+            defer { try? handle.close() }
+            // Session metadata is stored near the head. Avoid parsing an entire large
+            // conversation on the UI thread when an unrelated archive lacks metadata.
+            var pending = Data()
+            var remaining = 2 * 1_048_576
+            while remaining > 0, let chunk = try? handle.read(upToCount: min(remaining, 32_768)), !chunk.isEmpty {
+                remaining -= chunk.count
+                pending.append(chunk)
+                while let end = pending.firstIndex(of: 10) {
+                    let line = Data(pending[..<end])
+                    pending.removeSubrange(...end)
+                    guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                          row["sessionId"] as? String == id.uuidString.lowercased(),
+                          let cwd = row["cwd"] as? String else { continue }
+                    return URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath().path == projectURL.path
                 }
-            } else { openTerminal() }
-        }
-        task = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if Task.isCancelled { break }
-                self?.refresh()
+                // Conversation data may contain very large embedded tool payloads.
+                // Skip an oversized line instead of allocating the entire record.
+                if pending.count > 1_048_576 { pending.removeAll() }
             }
         }
+        return false
     }
 
-    func openTerminal() {
-        guard !closed, !launching else { return }
-        if let identity, isRunning, identity == TerminalProcess.identify(identity.pid, tty: identity.tty) {
-            focus(identity)
-            return
-        }
-        guard let resources = Bundle.main.resourceURL?.appendingPathComponent("ExternalTerminal") else {
-            statusText = "找不到终端启动器"; return
-        }
-        host = ExternalTerminalApp.preferred.effective
-        let launch = ExternalTerminalLaunch(directory: folder, project: projectURL, executable: tool.executableURL, tool: tool, resources: resources)
-        do {
-            try launch.prepare()
-            for name in ["live", "identity", "exit", "window"] where FileManager.default.fileExists(atPath: file(name).path) {
-                try FileManager.default.removeItem(at: file(name))
-            }
-            try host.rawValue.write(to: file("host"), atomically: true, encoding: .utf8)
-        } catch { statusText = "无法准备终端"; notice = error.localizedDescription; return }
-        identity = nil; targetWindow = nil; launchTime = Date(); launching = true; isRunning = false; notice = nil
-        statusText = "正在打开 " + host.title
+    func restart() {
+        guard !closed, !isRunning, child == 0 else { return }
+        started = false
+        ready = false
+        inFlight = false
+        recoveringScreen = false
+        stopIO()
+        output.removeAll()
+        pendingInput.removeAll()
         preview = ""
-        Task {
-            do {
-                let target = try await host.launch(launch.launcher)
-                guard !closed else { return }
-                remember(target)
-                refresh()
-            } catch {
-                guard !closed else { return }
-                launching = false; launchTime = nil; statusText = "启动失败"; notice = error.localizedDescription
-            }
-        }
+        renderer = nil
+        start()
     }
 
-    /// Launch directly from a wheel or menu without switching the workspace to an intermediate tab.
-    static func openExternal(_ tool: WorkbenchTool, projectURL: URL, onError: @escaping (String) -> Void) {
-        let host = ExternalTerminalApp.preferred.effective
-        Task {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("workbench-cli-" + UUID().uuidString)
-            do {
-                guard let resources = Bundle.main.resourceURL?.appendingPathComponent("ExternalTerminal") else { throw CocoaError(.fileNoSuchFile) }
-                let launch = ExternalTerminalLaunch(directory: directory, project: projectURL, executable: tool.executableURL, tool: tool, resources: resources, ephemeral: true)
-                try launch.prepare()
-                _ = try await host.launch(launch.launcher)
-            } catch {
-                try? FileManager.default.removeItem(at: directory)
-                onError("无法在 " + host.title + " 打开 " + tool.title + "：" + error.localizedDescription)
-            }
-        }
+    var shellName: String { tool.executableURL?.lastPathComponent ?? tool.title }
+
+    private func failure(_ code: Int32) {
+        if master >= 0 { Darwin.close(master); master = -1 }
+        statusText = "终端启动失败"
+        preview = String(cString: strerror(code))
     }
 
-    private func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
-
-    private func missingExecutable() {
-        statusText = "未找到 " + tool.title + " CLI"
-        preview = "安装 " + tool.title + "，或将 " + tool.configurationVariable + " 指向可执行文件。"
-    }
-
-    private func saveDraft() {
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try launchDraft.write(to: file("draft"), atomically: true, encoding: .utf8)
-        } catch { notice = "草稿暂存失败：" + error.localizedDescription }
-    }
-
-    private func refresh() {
+    func close() {
         guard !closed else { return }
-        if tool == .shell { readHistory() }
-        if let exitCode = (try? String(contentsOf: file("exit"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !exitCode.isEmpty {
-            let label = "已退出（" + exitCode + "）"
-            if statusText != label { isRunning = false; launching = false; statusText = label }
+        closed = true
+        if child > 0 {
+            let group = master >= 0 ? tcgetpgrp(master) : -1
+            if group > 0 && group != child { kill(-group, SIGHUP) }
+            kill(-child, SIGHUP)
+        }
+        stopIO()
+        isRunning = false
+        statusText = "已关闭"
+        renderer = nil
+        child = 0
+    }
+
+    private func exited(_ pid: pid_t, status: Int32) {
+        guard child == pid else { return }
+        child = 0
+        let wasRunning = isRunning
+        isRunning = false
+        if wasRunning {
+            let signal = status & 0x7f
+            statusText = signal == 0 ? "已退出（" + String((status >> 8) & 255) + "）" : "已终止（信号 " + String(signal) + "）"
+        }
+        // Drain buffered terminal output before closing. An exited leader can
+        // leave a slave open in background jobs; an empty nonblocking read is enough.
+        if !paused { readAvailable() }
+    }
+
+    private func stopIO() {
+        if paused { readSource?.resume(); paused = false }
+        readSource?.cancel(); readSource = nil
+        writeSource?.cancel(); writeSource = nil
+        if master >= 0 { Darwin.close(master); master = -1 }
+        input.removeAll()
+    }
+
+    private func readAvailable() {
+        guard master >= 0 else { return }
+        var bytes = [UInt8](repeating: 0, count: 32_768)
+        while output.count < 256 * 1024 {
+            let count = Darwin.read(master, &bytes, bytes.count)
+            if count > 0 { output.append(contentsOf: bytes[0..<count]); continue }
+            if count < 0 && errno == EINTR { continue }
+            if count == 0 || (errno != EWOULDBLOCK && errno != EAGAIN) || child == 0 { stopIO() }
+            break
+        }
+        if output.count >= 256 * 1024, !paused, let readSource { readSource.suspend(); paused = true }
+        flushOutput()
+    }
+
+    fileprivate func screenReady() {
+        ready = true
+        inFlight = false
+        flushOutput()
+        applyTypography(typography)
+        let queued = pendingInput
+        pendingInput.removeAll()
+        for item in queued { stage(item.text, submitted: item.submit) }
+    }
+
+    fileprivate func applyTypography(_ value: TerminalTypography) {
+        typography = value
+        guard ready, let screen = renderer else { return }
+        let family = value.family.isEmpty ? "" : (value.nsFont(size: value.pointSize).familyName ?? "")
+        screen.web.callAsyncJavaScript("window.setTypography(family, size, spacing)",
+            arguments: ["family": family, "size": Double(value.pointSize), "spacing": value.heightMultiplier],
+            in: nil, in: .page, completionHandler: nil)
+    }
+
+    fileprivate func screenLost() {
+        ready = false
+        inFlight = false
+        if recoveringScreen {
+            preview = "终端画面载入失败"
+            close()
             return
         }
-        if identity == nil, let live = try? String(contentsOf: file("live"), encoding: .utf8) {
-            let rows = live.split(separator: "\n")
-            if rows.count == 2, let pid = Int32(rows[0]), let match = TerminalProcess.identify(pid, tty: String(rows[1])) {
-                identity = match
-                try? JSONEncoder().encode(match).write(to: file("identity"), options: .atomic)
+        recoveringScreen = true
+        renderer?.reload()
+    }
+
+    private func flushOutput() {
+        guard ready, !inFlight, !output.isEmpty, let renderer else { return }
+        let count = min(output.count, 65536)
+        let chunk = Data(output.prefix(count)).base64EncodedString()
+        output.removeFirst(count)
+        if paused, output.count < 128 * 1024 { paused = false; readSource?.resume() }
+        inFlight = true
+        renderer.web.callAsyncJavaScript("window.writeOutput(data)", arguments: ["data": chunk], in: nil, in: .page) { [weak self, weak renderer] result in
+            guard let self, let renderer, self.renderer === renderer else { return }
+            if case .failure = result { self.screenLost() }
+        }
+    }
+
+    fileprivate func drained() {
+        recoveringScreen = false; inFlight = false; flushOutput()
+    }
+
+    fileprivate func resize(columns: Int, rows: Int) {
+        guard master >= 0 else { return }
+        var size = winsize(ws_row: UInt16(clamping: max(1,min(rows,500))), ws_col: UInt16(clamping: max(2,min(columns,1000))), ws_xpixel: 0, ws_ypixel: 0)
+        _ = ioctl(master, TIOCSWINSZ, &size)
+    }
+
+    fileprivate func write(_ data: Data) {
+        guard isRunning, master >= 0, !data.isEmpty else { return }
+        input.append(data)
+        flushInput()
+    }
+
+    private func flushInput() {
+        while !input.isEmpty, master >= 0 {
+            let count = input.withUnsafeBytes { bytes in Darwin.write(master, bytes.baseAddress, bytes.count) }
+            if count > 0 { input.removeFirst(count); continue }
+            if count < 0 && errno == EINTR { continue }
+            if count < 0 && (errno == EWOULDBLOCK || errno == EAGAIN) {
+                if writeSource == nil {
+                    let descriptor = fcntl(master, F_DUPFD_CLOEXEC, 3)
+                    guard descriptor >= 0 else {
+                        statusText = "无法写入终端：" + String(cString: strerror(errno))
+                        input.removeAll()
+                        return
+                    }
+                    let notifier = DispatchSource.makeWriteSource(fileDescriptor: descriptor, queue: .main)
+                    notifier.setCancelHandler { Darwin.close(descriptor) }
+                    notifier.setEventHandler { [weak self] in self?.flushInput() }
+                    writeSource = notifier; notifier.resume()
+                }
+                return
             }
+            input.removeAll()
         }
-        if let identity {
-            let active = identity == TerminalProcess.identify(identity.pid, tty: identity.tty)
-            let label = active ? host.title + " 运行中" : "已结束"
-            if statusText != label {
-                isRunning = active; launching = false; statusText = label
-                preview = active ? identity.tty + " · " + projectURL.path : ""
-            }
-        } else if launching, let launchTime, Date().timeIntervalSince(launchTime) > 20 {
-            launching = false; statusText = "等待终端启动"
+        writeSource?.cancel(); writeSource = nil
+    }
+
+    func insertLaunchDraft() {
+        guard isRunning, let draft = launchDraft else { return }
+        paste(draft)
+        launchDraft = nil
+    }
+
+    func paste(_ text: String) { stage(text, submitted: false) }
+    func submit(_ text: String) { stage(text, submitted: true) }
+
+    private func stage(_ text: String, submitted: Bool) {
+        guard isRunning else {
+            if !closed, !text.isEmpty { launchDraft = (launchDraft ?? "") + text }
+            return
+        }
+        let filtered = String(text.unicodeScalars.filter { $0.value >= 32 && $0.value != 127 || $0 == "\n" || $0 == "\r" || $0 == "\t" })
+        let safe = tool == .shell ? filtered.components(separatedBy: .newlines).joined(separator: " ").replacingOccurrences(of: "\t", with: " ") : filtered
+        guard ready else {
+            pendingInput.append((safe, submitted))
+            return
+        }
+        renderer?.web.callAsyncJavaScript("window.stageText(value, submitted)", arguments: ["value": safe, "submitted": submitted], in: nil, in: .page, completionHandler: nil)
+    }
+
+    fileprivate func acceptPreview(_ value: String) {
+        if preview != value { preview = value }
+    }
+
+    fileprivate func recordCommand(_ text: String) {
+        let pieces = text.split(separator: ";", maxSplits: 1)
+        guard tool == .shell, pieces.count == 2, pieces[0] == sessionToken, pieces[1].count <= 44_000,
+              let bytes = Data(base64Encoded: String(pieces[1])), let line = String(data: bytes, encoding: .utf8),
+              !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        prompts.append(line)
+        if prompts.count > 500 { prompts.removeFirst(prompts.count-500) }
+    }
+
+    fileprivate var webView: WKWebView? { renderer?.web }
+
+    deinit {
+        if paused { readSource?.resume() }
+        readSource?.cancel(); writeSource?.cancel()
+        if master >= 0 { Darwin.close(master) }
+        if child > 0 { kill(-child, SIGHUP) }
+    }
+}
+
+@MainActor
+private final class ToolScreen: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+    let web: WKWebView
+    private weak var owner: ToolTerminal?
+    private let directory: URL
+
+    init(owner: ToolTerminal, directory: URL) {
+        self.owner = owner; self.directory = directory
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        self.web = WKWebView(frame: CGRect(x: 0,y: 0,width: 850,height: 550), configuration: config)
+        super.init()
+        // The handler must retain its owner weakly. The terminal owns its screen for
+        // the lifetime of the tab, including when another project is foregrounded.
+        config.userContentController.add(WeakBridge(self), name: "terminal")
+        web.setValue(false, forKey: "drawsBackground")
+        web.navigationDelegate = self
+        web.setAccessibilityLabel(owner.tool.title + " 交互终端")
+        reload()
+    }
+
+    func reload() { web.loadFileURL(directory.appendingPathComponent("index.html"), allowingReadAccessTo: directory) }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let permitted = navigationAction.targetFrame?.isMainFrame == true && navigationAction.request.url?.standardizedFileURL == directory.appendingPathComponent("index.html").standardizedFileURL
+        decisionHandler(permitted ? .allow : .cancel)
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard owner?.webView === webView else { return }
+        owner?.screenLost()
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame, let owner, owner.webView === web,
+              let event = message.body as? [String: Any], let type = event["type"] as? String else { return }
+        switch type {
+        case "ready": owner.screenReady()
+        case "drained": owner.drained()
+        case "resize":
+            if let dims = event["value"] as? [Int], dims.count == 2 { owner.resize(columns: dims[0], rows: dims[1]) }
+        case "preview":
+            if let text = event["value"] as? String { owner.acceptPreview(String(text.prefix(2000))) }
+        case "command":
+            if let command = event["value"] as? String { owner.recordCommand(command) }
+        case "input":
+            if let text = event["value"] as? String { owner.write(Data(text.utf8)) }
+        case "binary":
+            if let text = event["value"] as? String, let data = Data(base64Encoded: text) { owner.write(data) }
+        default: break
         }
     }
 
-    private func readHistory() {
-        guard let handle = try? FileHandle(forReadingFrom: file("history")) else { return }
-        defer { try? handle.close() }
-        guard let end = try? handle.seekToEnd(), end > historyOffset else { return }
-        // A restored tab needs only recent commands, even after a long external shell session.
-        let minimum = end > 250_000 ? end - 250_000 : 0
-        if historyOffset < minimum { historyOffset = minimum; historyTail = Data() }
-        guard (try? handle.seek(toOffset: historyOffset)) != nil,
-              let data = try? handle.read(upToCount: 250_000), !data.isEmpty else { return }
-        historyOffset += UInt64(data.count)
-        historyTail.append(data)
-        guard let split = historyTail.lastIndex(of: 10) else { return }
-        let additions = historyTail[..<split].split(separator: 10).compactMap { row -> String? in
-            guard let bytes = Data(base64Encoded: Data(row)) else { return nil }
-            return String(data: bytes, encoding: .utf8)
-        }
-        historyTail = Data(historyTail.suffix(from: historyTail.index(after: split)))
-        if !additions.isEmpty { prompts = Array((prompts + additions).suffix(150)) }
-    }
-
-    private func focus(_ expected: TerminalProcess) {
-        launching = true
-        Task {
-            let result = await host.focus(expected.tty, window: targetWindow)
-            guard !closed else { return }
-            launching = false
-            guard expected == identity, expected == TerminalProcess.identify(expected.pid, tty: expected.tty), let result else {
-                notice = "请在 " + host.title + " 中切换至 " + expected.tty + "。"; return
-            }
-            remember(result)
+    private final class WeakBridge: NSObject, WKScriptMessageHandler {
+        weak var screen: ToolScreen?
+        init(_ screen: ToolScreen) { self.screen = screen }
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            screen?.userContentController(userContentController, didReceive: message)
         }
     }
-
-    private func remember(_ target: ExternalTerminalApp.Window?) {
-        targetWindow = target
-        if let target { try? JSONEncoder().encode(target).write(to: file("window"), options: .atomic) }
-    }
-
-    func paste(_ text: String) { launchDraft += text }
-
-    func copyDraftAndFocus() {
-        guard !launchDraft.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(launchDraft, forType: .string)
-        notice = "草稿已复制，在系统终端按 ⌘V 粘贴。"
-        openTerminal()
-    }
-
-    func close() { closed = true; task?.cancel(); task = nil }
-    deinit { task?.cancel() }
 }
 
 struct ToolTerminalView: View {
     @ObservedObject var terminal: ToolTerminal
+    var isPrimary = true
+    @OneTypographyPreference private var typography
+    private let phosphor = Color(red: 0.71, green: 1, blue: 0.41)
+    private let surface = Color(red: 11 / 255, green: 16 / 255, blue: 14 / 255)
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 9) {
-                OneToolGlyph(tool: terminal.tool, size: 22)
-                Text(terminal.tool.title).font(.system(size: 17, weight: .semibold))
-                Spacer()
-                Circle().fill(terminal.isRunning ? Color.green : .secondary).frame(width: 6, height: 6)
-                Text(terminal.statusText).font(.caption)
-            }
-            HStack(spacing: 8) {
-                Image(systemName: "folder")
-                Text(terminal.projectURL.path).textSelection(.enabled).lineLimit(2)
-                if let tty = terminal.deviceName, terminal.isRunning {
-                    Text("· " + tty).font(.system(.caption, design: .monospaced))
-                }
-            }.foregroundStyle(.secondary)
-            HStack {
-                Button(terminal.isRunning ? "切换到 " + terminal.host.title : "在 " + ExternalTerminalApp.preferred.effective.title + " 打开") { terminal.openTerminal() }
-                    .disabled(terminal.launching || !terminal.canLaunch)
-                if let command = terminal.launchCommand {
-                    Button("复制启动命令") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(command, forType: .string)
-                    }
-                }
-                Button("复制项目路径") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(terminal.projectURL.path, forType: .string)
+        VStack(spacing: 0) {
+            SignalHeading(tool: terminal.tool, title: terminal.tool == .shell ? terminal.shellName : terminal.tool.title,
+                          subtitle: (terminal.projectURL.path as NSString).abbreviatingWithTildeInPath) {
+                Circle().fill(terminal.isRunning ? phosphor : Color.secondary).frame(width: 5, height: 5)
+                Text(terminal.statusText).lineLimit(1)
+                if isPrimary { StationKeycap(text: Action.terminal.shortcut).help("聚焦终端") }
+                if terminal.webView != nil && !terminal.isRunning {
+                    Button("重新启动") { terminal.restart() }.controlSize(.small)
                 }
             }
-            if !terminal.canLaunch { Text(terminal.preview).foregroundStyle(.secondary).textSelection(.enabled) }
-            Divider()
-            Text("终端草稿").font(.headline)
-            TextEditor(text: $terminal.launchDraft)
-                .font(.system(size: 13, design: .monospaced)).scrollContentBackground(.hidden)
-                .padding(8).frame(minHeight: 68, maxHeight: 180)
-                .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 6))
-                .accessibilityLabel("终端草稿")
-            HStack {
-                Button("复制草稿") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(terminal.launchDraft, forType: .string)
-                }.disabled(terminal.launchDraft.isEmpty)
-                Button("复制并切换到系统终端") { terminal.copyDraftAndFocus() }
-                    .disabled(terminal.launchDraft.isEmpty || terminal.launching || !terminal.canLaunch)
+            if terminal.webView != nil {
+                ToolWebHost(terminal: terminal, typography: typography, isPrimary: isPrimary)
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "terminal").font(.system(size: 30)).foregroundColor(phosphor)
+                    Text(terminal.statusText).font(.headline)
+                    if !terminal.preview.isEmpty { Text(terminal.preview).foregroundStyle(.secondary).textSelection(.enabled) }
+                    Button("启动 " + terminal.tool.title) { terminal.restart() }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if let notice = terminal.notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
-            Spacer()
-        }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if let draft = terminal.launchDraft {
+                HStack(spacing: 12) {
+                    Image(systemName: "doc.on.clipboard")
+                    Text(draft).lineLimit(2).font(.caption).textSelection(.enabled)
+                    Spacer()
+                    Button("插入终端") { terminal.insertLaunchDraft() }.disabled(!terminal.isRunning)
+                }.padding(10).background(phosphor.opacity(0.06))
+            }
+        }
+        .background(surface)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+private struct ToolWebHost: NSViewRepresentable {
+    let terminal: ToolTerminal
+    let typography: TerminalTypography
+    let isPrimary: Bool
+
+    final class Host: NSView {
+        weak var web: WKWebView?
+        var typography: TerminalTypography?
+        var isPrimary = false
+
+        @objc private func focusFromWorkspace() {
+            guard isPrimary, !isHiddenOrHasHiddenAncestor, window?.isKeyWindow == true else { return }
+            focusWeb()
+        }
+
+        func focusWeb() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let web = self.web, let window = self.window, web.superview === self else { return }
+                window.makeFirstResponder(web)
+                web.evaluateJavaScript("window.focusTerminal?.()", completionHandler: nil)
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default, name = Notification.Name("nullwave.focusConsole")
+            center.removeObserver(self, name: name, object: nil)
+            if window != nil {
+                center.addObserver(self, selector: #selector(focusFromWorkspace), name: name, object: nil)
+                if isPrimary { focusWeb() }
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Host { Host() }
+
+    func updateNSView(_ host: Host, context: Context) {
+        host.isPrimary = isPrimary
+        guard let web = terminal.webView else { return }
+        if host.web !== web || web.superview !== host {
+            host.web?.removeFromSuperview()
+            web.removeFromSuperview()
+            host.web = web
+            web.frame = host.bounds
+            web.autoresizingMask = [.width, .height]
+            host.addSubview(web)
+            host.typography = nil
+            if isPrimary && host.window != nil { host.focusWeb() }
+        }
+        if host.typography != typography {
+            host.typography = typography
+            terminal.applyTypography(typography)
+        }
     }
 }

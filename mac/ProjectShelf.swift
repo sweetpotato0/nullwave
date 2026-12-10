@@ -11,10 +11,13 @@ struct SavedProject: Codable, Equatable {
 }
 
 struct SavedTerminal: Codable, Equatable {
+    enum Presentation: String, Codable { case console, transcript }
+
     let id: UUID
     let tool: WorkbenchTool
     let name: String?
     var sessionID: String? = nil
+    var presentation: Presentation? = nil
 }
 
 struct SavedShelf: Codable, Equatable {
@@ -51,6 +54,12 @@ final class ProjectShelf: ObservableObject {
         if restoreEnabled {
             if let data = defaults.data(forKey: Self.saveKey) {
                 previous = try? JSONDecoder().decode(SavedShelf.self, from: data)
+            } else if defaults === UserDefaults.standard, Bundle.main.bundleIdentifier == "local.nullwave.desktop",
+                      let old = defaults.persistentDomain(forName: "local.codexworkbench.desktop"),
+                      let data = old[Self.saveKey] as? Data,
+                      let migrated = try? JSONDecoder().decode(SavedShelf.self, from: data) {
+                previous = migrated
+                defaults.set(data, forKey: Self.saveKey)
             } else if let path = defaults.string(forKey: "lastProjectPath"), !path.isEmpty {
                 let thread = defaults.string(forKey: "lastThreadID").flatMap { $0.isEmpty ? nil : $0 }
                 let legacy = SavedProject(path: path, threads: thread.map { [$0] } ?? [], selectedThread: thread)

@@ -16,6 +16,7 @@ struct FileSyntaxPalette {
         purple = swatches[0]; blue = swatches[1]; green = swatches[2]; yellow = swatches[3]; pink = swatches[4]
         let foreground: (Int, Int)
         switch theme {
+        case "Phosphor": foreground = (0xe4eae0, 0x869b8a)
         case "Dracula": foreground = (0xf8f8f2, 0x8996bd)
         case "Nord": foreground = (0xd8dee9, 0x8996ac)
         case "Gruvbox Dark": foreground = (0xebdbb2, 0xa89984)

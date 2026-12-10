@@ -23,15 +23,21 @@ final class GitChanges: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var loading = false
 
+    @Published private(set) var loadingDiff = false
     private var currentProject: URL?
     private var listRevision = 0
     private var diffRevision = 0
 
-    func refresh(_ project: URL) {
+    func refreshIfActive(_ project: URL, selectFirst: Bool) {
+        if currentProject == project { refresh(project, selectFirst: selectFirst) }
+    }
+
+    func refresh(_ project: URL, selectFirst: Bool = true, preferredID: ChangedFile.ID? = nil) {
         if currentProject != project {
             files = []
             selected = nil
             diff = ""
+            loadingDiff = false
             currentProject = project
         }
         listRevision += 1
@@ -56,11 +62,13 @@ final class GitChanges: ObservableObject {
                     }
                 }
                 files = updated
-                if let candidate = updated.first(where: { $0.id == selected?.id }) ?? updated.first {
+                let keepID = preferredID ?? selected?.id
+                if let candidate = updated.first(where: { $0.id == keepID }) ?? (selectFirst ? updated.first : nil) {
                     select(candidate, in: project)
                 } else {
                     selected = nil
                     diff = ""
+                    loadingDiff = false
                 }
             } catch {
                 guard revision == listRevision else { return }
@@ -68,6 +76,7 @@ final class GitChanges: ObservableObject {
                 files = []
                 selected = nil
                 diff = ""
+                loadingDiff = false
             }
             if revision == listRevision { loading = false }
         }
@@ -80,6 +89,7 @@ final class GitChanges: ObservableObject {
         let revision = diffRevision
         diff = ""
         error = nil
+        loadingDiff = true
         Task {
             do {
                 let data = try await Self.invoke("diff", project: project, input: file.nameBytes)
@@ -89,6 +99,7 @@ final class GitChanges: ObservableObject {
                 guard revision == diffRevision else { return }
                 self.error = error.localizedDescription
             }
+            loadingDiff = false
         }
     }
 

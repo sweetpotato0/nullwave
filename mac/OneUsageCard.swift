@@ -75,14 +75,14 @@ struct UsageCost {
 }
 
 private enum CardInk {
-    static let surface = Color(red: 0.087, green: 0.086, blue: 0.135)
-    static let body = Color(red: 0.80, green: 0.84, blue: 0.94)
-    static let blue = Color(red: 0.53, green: 0.71, blue: 0.99)
-    static let green = Color(red: 0.63, green: 0.87, blue: 0.62)
-    static let amber = Color(red: 0.99, green: 0.72, blue: 0.51)
-    static let violet = Color(red: 0.77, green: 0.63, blue: 0.94)
-    static let pink = Color(red: 0.97, green: 0.55, blue: 0.69)
-    static let edge = Color(red: 0.26, green: 0.31, blue: 0.44)
+    static let surface = NWInk.panel
+    static let body = NWInk.text
+    static let blue = NWInk.green
+    static let green = OneStyle.ink(0x8ed9b0)
+    static let amber = NWInk.amber
+    static let violet = OneStyle.ink(0xa0c2a7)
+    static let pink = OneStyle.ink(0xefb594)
+    static let edge = NWInk.edge
 }
 
 private struct CardNumbers {
@@ -156,6 +156,32 @@ private enum UsageAnchorKey: PreferenceKey {
     }
 }
 
+/// Places the measured card against its trigger without changing the desktop's size.
+struct UsagePopoverLayout: Layout {
+    let trigger: CGRect
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    static func origin(trigger: CGRect, card: CGSize, viewport: CGRect) -> CGPoint {
+        let frame = viewport.insetBy(dx: 6, dy: 6)
+        let below = frame.maxY - trigger.maxY
+        let above = trigger.minY - frame.minY
+        let top = card.height <= below || below >= above ? trigger.maxY : trigger.minY - card.height
+        return CGPoint(x: max(frame.minX, min(trigger.midX - card.width / 2, frame.maxX - card.width)),
+                       y: max(frame.minY, min(top, frame.maxY - card.height)))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let view = subviews.first else { return }
+        let card = view.sizeThatFits(.unspecified)
+        let rect = trigger.offsetBy(dx: bounds.minX, dy: bounds.minY)
+        view.place(at: Self.origin(trigger: rect, card: card, viewport: bounds),
+                   anchor: .topLeading, proposal: ProposedViewSize(card))
+    }
+}
+
 extension View {
     func oneUsageOverlay(enabled: Bool) -> some View {
         overlayPreferenceValue(UsageAnchorKey.self) { payload in
@@ -164,8 +190,7 @@ extension View {
                     let anchor = geo[payload.anchor]
                     ZStack(alignment: .topLeading) {
                         if payload.pinned { Color.clear.contentShape(Rectangle()).onTapGesture(perform: payload.dismiss) }
-                        payload.card
-                            .offset(x: max(4, min(geo.size.width - 368, anchor.midX - 182)), y: anchor.maxY)
+                        UsagePopoverLayout(trigger: anchor) { payload.card }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
@@ -218,10 +243,9 @@ struct OneUsageBadge: View {
             }
             .lineLimit(1).font(.system(size: 12, weight: .semibold, design: .monospaced))
             .foregroundColor(CardInk.blue).padding(.horizontal, 11).frame(height: 28)
-            .background(LinearGradient(colors: [CardInk.blue.opacity(visible ? 0.28 : 0.13), .white.opacity(0.06)],
-                                       startPoint: .leading, endPoint: .trailing), in: Capsule())
-            .overlay(Capsule().strokeBorder(CardInk.blue.opacity(visible ? 0.7 : 0.28)))
-            .contentShape(Capsule())
+            .background(CardInk.blue.opacity(visible ? 0.14 : 0.035))
+            .overlay(Rectangle().strokeBorder(visible ? CardInk.blue.opacity(0.7) : CardInk.edge))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain).accessibilityLabel("模型与用量详情")
         .accessibilityValue([data.model ?? "Codex", CardNumbers.compact(data.total), data.cost.label].joined(separator: "，"))
@@ -232,7 +256,7 @@ struct OneUsageBadge: View {
                 OneUsageCard(session: session, numbers: data, data: $customPricing,
                              onRates: { pinned = true }, onDashboard: { dismiss(); onDashboard() },
                              onPrompts: { dismiss(); onPrompts() }, onHandoff: { dismiss(); onHandoff() })
-                    .padding(.top, 12).contentShape(Rectangle()).onHover(perform: hover)
+                    .padding(.vertical, 6).contentShape(Rectangle()).onHover(perform: hover)
             ), pinned: pinned, dismiss: dismiss)
         }
         .task(id: DiskRevision(thread: session.threadID, path: summary?.rolloutPath, active: visible, ready: session.phase == .ready)) {
@@ -289,15 +313,15 @@ private struct OneUsageCard: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 OneToolGlyph(tool: .codex, size: 18).frame(width: 32, height: 32)
-                    .background(CardInk.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
-                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(CardInk.blue.opacity(0.48)))
+                    .background(CardInk.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 2))
+                    .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(CardInk.blue.opacity(0.48)))
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(verbatim: numbers.model ?? "Codex").font(.system(size: 16, weight: .bold)).lineLimit(1)
                         if let effort = numbers.effort { Text(effort.uppercased()).bold().foregroundColor(CardInk.blue).font(.system(size: 11)) }
                     }
                     TimelineView(.periodic(from: .now, by: 60)) { time in
-                        Text("Codex  ·  " + elapsed(at: time.date)).font(.system(size: 12)).foregroundColor(CardInk.body)
+                        Text(elapsed(at: time.date)).font(.system(size: 12)).foregroundColor(CardInk.body)
                     }
                 }
                 Spacer(minLength: 2)
@@ -306,7 +330,7 @@ private struct OneUsageCard: View {
                     Text(state.0).foregroundColor(state.1)
                 }.font(.system(size: 12, weight: .semibold)).fixedSize()
             }.padding(.horizontal, 19).frame(height: 69)
-                .background(LinearGradient(colors: [CardInk.blue.opacity(0.16), CardInk.blue.opacity(0.035)], startPoint: .top, endPoint: .bottom))
+                .background(CardInk.blue.opacity(0.05))
             Divider()
             HStack(spacing: 0) {
                 Button {
@@ -357,14 +381,14 @@ private struct OneUsageCard: View {
                 Text("·").foregroundColor(.secondary)
                 Text("输出  " + CardNumbers.compact(numbers.last?.output)).foregroundColor(CardInk.amber)
                 Spacer(minLength: 0)
-                Button("打开 Dashboard →", action: onDashboard).foregroundColor(CardInk.blue).buttonStyle(.plain)
+                Button("查看用量", action: onDashboard).foregroundColor(CardInk.blue).buttonStyle(.plain)
             }.font(.system(size: 12, weight: .semibold)).padding(.horizontal, 18)
                 .frame(height: 45).background(.black.opacity(0.27))
         }
-        .frame(width: 364).foregroundColor(CardInk.body)
-        .background(CardInk.surface, in: RoundedRectangle(cornerRadius: 14))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(CardInk.edge.opacity(0.72)))
+        .frame(width: 348).foregroundColor(CardInk.body)
+        .background(CardInk.surface, in: RoundedRectangle(cornerRadius: 3))
+        .clipShape(RoundedRectangle(cornerRadius: 3))
+        .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(CardInk.edge.opacity(0.72)))
         .shadow(color: .black.opacity(0.25), radius: 10, y: 5)
         .preferredColorScheme(.dark)
     }

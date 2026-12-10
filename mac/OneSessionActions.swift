@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum SessionMenuChoice {
-    case rename, prompts, sessionID, review(WorkbenchTool), handoff, close
+    case rename, prompts, sessionID, review(WorkbenchTool), handoff, split, close
 }
 
 struct TargetSessionMenu {
@@ -37,7 +37,7 @@ struct SessionContextMenu: View {
     var body: some View {
         GeometryReader { bounds in
             let width: CGFloat = 216
-            let height: CGFloat = hasID ? 228 : 194
+            let height: CGFloat = (hasID ? 228 : 194) + (slot?.terminal != nil ? 32 : 0)
             let x = min(max(6, target.point.x), bounds.size.width - width - 6)
             let y = min(max(6, target.point.y), bounds.size.height - height - 6)
             ZStack(alignment: .topLeading) {
@@ -50,7 +50,10 @@ struct SessionContextMenu: View {
                     row("发起审查", "sparkles", submenu: true) { reviews = true }
                     row("交接至新会话…", "return") { select(.handoff) }
                     separator
-                    row("关闭终端", "xmark") { select(.close) }
+                    if slot?.terminal != nil {
+                        row("移至下方分屏", "rectangle.split.1x2") { select(.split) }
+                    }
+                    row("关闭会话", "xmark") { select(.close) }
                         .disabled(slot == nil)
                 }
                 .padding(5).frame(width: width).background(menuSurface).offset(x: x, y: y)
