@@ -5,6 +5,7 @@ private enum TerminalInk {
     static let text = NWInk.text
     static let subtle = NWInk.muted
     static let blue = OneStyle.ink(0x9de6c8)
+    static let cyan = NWInk.cyan
     static let green = NWInk.green
     static let pink = OneStyle.ink(0xff9686)
     static let amber = NWInk.amber
@@ -589,14 +590,14 @@ struct TerminalItem: View {
     var body: some View {
         if message.role == "user" {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: "chevron.right").font(.system(size: pointSize * 0.69, weight: .semibold)).foregroundStyle(TerminalInk.green)
-                Text(verbatim: message.text).textSelection(.enabled)
+                Image(systemName: "chevron.right").font(.system(size: pointSize * 0.69, weight: .semibold)).foregroundStyle(TerminalInk.blue)
+                Text(verbatim: message.text).foregroundStyle(TerminalInk.text).textSelection(.enabled)
                 Spacer(minLength: 0)
             }
             .font(typography.font(size: pointSize))
             .padding(.horizontal, 13).padding(.vertical, pointSize * 0.62)
             .background(TerminalInk.prompt, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(TerminalInk.green.opacity(0.16)))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(TerminalInk.blue.opacity(0.30)))
         } else if let activity = message.activity, let path = activity.agentPath {
             AgentActivityRow(message: message, path: path, session: session)
                 .padding(.leading, 3)
@@ -607,30 +608,43 @@ struct TerminalItem: View {
             VStack(alignment: .leading, spacing: 3) {
                 Button { if !detail.isEmpty { expanded.toggle() } } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(detail.isEmpty ? "•" : (expanded ? "▾" : "▸")).foregroundStyle(TerminalInk.subtle)
+                        Text(detail.isEmpty ? "•" : (expanded ? "▾" : "▸"))
+                            .foregroundStyle(activityTint)
                         Text(verbatim: heading).fontWeight(.medium).lineLimit(2)
-                            .foregroundStyle(message.activity?.commandFailed == true ? TerminalInk.pink : (detail.isEmpty || expanded ? TerminalInk.text : OneStyle.fileSwatches(theme)[1]))
+                            .foregroundStyle(activityTint)
                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel(heading)
                     .accessibilityValue(detail.isEmpty ? "" : (expanded ? "已展开" : "已折叠"))
-                if expanded, !detail.isEmpty {
-                    Text(verbatim: detail).foregroundStyle(TerminalInk.subtle)
-                        .textSelection(.enabled).padding(.leading, pointSize * 1.25)
+                if expanded, let activity = message.activity, !detail.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if !activity.context.isEmpty {
+                            Text(verbatim: activity.context).foregroundStyle(TerminalInk.blue.opacity(0.92))
+                        }
+                        if !activity.output.isEmpty {
+                            Text(verbatim: activity.output).foregroundStyle(TerminalInk.green.opacity(0.92))
+                        }
+                        if let exitCode = activity.exitCode {
+                            Text("Exit code \(exitCode)")
+                                .foregroundStyle(exitCode == 0 ? TerminalInk.green : TerminalInk.pink)
+                        }
+                    }
+                    .textSelection(.enabled)
+                    .padding(.leading, pointSize * 1.25)
                 } else if let activity = message.activity, activity.status == "inProgress",
                           let line = activity.output.split(whereSeparator: \.isNewline).last {
-                    Text(verbatim: String(line.prefix(300))).lineLimit(1).foregroundStyle(TerminalInk.subtle)
+                    Text(verbatim: String(line.prefix(300))).lineLimit(1).foregroundStyle(TerminalInk.cyan)
                         .padding(.leading, pointSize * 1.25)
                 }
             }.font(typography.font(size: pointSize)).padding(.horizontal, 3)
         } else if message.role == "interrupted" {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Text("■")
-                Text(verbatim: message.text).textSelection(.enabled)
+                Text("■").foregroundStyle(TerminalInk.amber)
+                Text(verbatim: message.text).foregroundStyle(TerminalInk.amber.opacity(0.92)).textSelection(.enabled)
             }.font(typography.font(size: pointSize))
-                .foregroundStyle(OneStyle.ink(0x94959a)).padding(.leading, 3)
+                .padding(.leading, 3)
         } else {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Text("•").foregroundStyle(TerminalInk.subtle)
+                Text("•").foregroundStyle(message.role == "assistant" ? TerminalInk.green : TerminalInk.subtle)
                 if message.role == "assistant" {
                     TerminalAnswer(source: message.text).frame(maxWidth: .infinity, alignment: .leading)
                 } else {
@@ -641,6 +655,14 @@ struct TerminalItem: View {
             .font(typography.font(size: pointSize))
             .padding(.leading, 2).padding(.trailing, 9)
         }
+    }
+
+    private var activityTint: Color {
+        guard let activity = message.activity else { return TerminalInk.subtle }
+        if activity.commandFailed { return TerminalInk.pink }
+        if activity.status == "inProgress" { return TerminalInk.cyan }
+        if activity.command != nil { return TerminalInk.green }
+        return OneStyle.fileSwatches(theme)[1]
     }
 }
 
@@ -668,8 +690,8 @@ private struct AgentActivityRow: View {
                 else { shown.toggle() }
             } label: {
                 HStack(spacing: 8) {
-                    Text("•").foregroundStyle(TerminalInk.subtle)
-                    Text(verbatim: message.text)
+                    Text("•").foregroundStyle(TerminalInk.cyan)
+                    Text(verbatim: message.text).foregroundStyle(TerminalInk.text)
                     Text(verbatim: "`" + path + "`").underline().foregroundStyle(OneStyle.fileSwatches(theme)[1])
                 }
             }.buttonStyle(.plain).accessibilityLabel(message.text + " " + path + "，查看执行详情")
@@ -737,9 +759,10 @@ private struct TerminalAnswer: View {
             var parsed = (try? AttributedString(markdown: prose, options: options)) ?? AttributedString(prose)
             for run in Array(parsed.runs) {
                 let intent = run.inlinePresentationIntent
+                parsed[run.range].foregroundColor = TerminalInk.text.opacity(0.95)
                 if run.link != nil { parsed[run.range].foregroundColor = TerminalInk.blue }
                 else if intent?.contains(.stronglyEmphasized) == true { parsed[run.range].foregroundColor = TerminalInk.green }
-                else if intent?.contains(.code) == true { parsed[run.range].foregroundColor = TerminalInk.green }
+                else if intent?.contains(.code) == true { parsed[run.range].foregroundColor = TerminalInk.cyan }
             }
             output += parsed
             prose = ""
@@ -1025,7 +1048,7 @@ struct OneMatrix: View {
                         }.font(.system(size: 14, weight: .semibold)).padding(.bottom, 12)
                         Rectangle().fill(TerminalInk.line).frame(height: 1)
                         let liveIDs = Set(owner.slots.compactMap(\.nativeID))
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 360, maximum: 560), spacing: 22)], spacing: 22) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 430, maximum: 680), spacing: 24)], spacing: 24) {
                             ForEach(owner.slots) { slot in
                                 MatrixChannel(slot: slot, selected: owner === workspace && slot.id == workspace.selectedID) {
                                     shelf.activate(owner)
@@ -1079,7 +1102,7 @@ private struct MatrixHistoryChannel: View {
                     Spacer(minLength: 4)
                     Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
                 }
-                MatrixPreviewLines(lines: ["历史会话", thread.model ?? "Codex", title], tint: TerminalInk.subtle)
+                MatrixTranscriptPreview(history: thread, title: title, tint: TerminalInk.subtle)
                 Spacer(minLength: 3)
                 HStack {
                     Text("历史会话").font(.system(size: 10, weight: .medium)).foregroundStyle(TerminalInk.subtle)
@@ -1092,7 +1115,7 @@ private struct MatrixHistoryChannel: View {
                 }
             }
             .padding(16)
-            .frame(minHeight: 238, alignment: .topLeading)
+            .frame(minHeight: 304, alignment: .topLeading)
             .background(TerminalInk.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(MatrixOrbit(tint: TerminalInk.subtle, phase: hovered ? 0.8 : 0.28)
                 .padding(-5).allowsHitTesting(false))
@@ -1146,7 +1169,7 @@ private struct MatrixChannel: View {
                     Spacer(minLength: 4)
                     Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
                 }
-                MatrixPreviewLines(lines: previewLines, tint: tint)
+                MatrixTranscriptPreview(slot: slot, tint: tint)
                 Spacer(minLength: 3)
                 HStack(spacing: 7) {
                     Circle().fill(tint).frame(width: 5, height: 5)
@@ -1158,7 +1181,7 @@ private struct MatrixChannel: View {
                 }
             }
             .padding(16)
-            .frame(minHeight: 238, alignment: .topLeading)
+            .frame(minHeight: 304, alignment: .topLeading)
             .background(TerminalInk.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(MatrixOrbit(tint: tint, phase: selected ? 1 : hovered ? 0.72 : 0.2)
                 .padding(-5).allowsHitTesting(false))
@@ -1174,57 +1197,106 @@ private struct MatrixChannel: View {
         .onHover { hovered = $0 }
     }
 
-    private var previewLines: [String] {
-        if let tty = slot.terminal {
-            let lines = tty.preview
-                .split(whereSeparator: \.isNewline)
-                .suffix(5)
-                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            return lines.isEmpty ? [slot.tool.title, "等待输出…"] : lines
-        }
-        let lines = slot.messages
-            .suffix(5)
-            .map { message in
-                let prefix = message.role == "user" ? "› " : "• "
-                let text = message.text.replacingOccurrences(of: "\n", with: " ")
-                return prefix + String(text.prefix(120))
-            }
-            .filter { $0.count > 2 }
-        return lines.isEmpty ? [slot.tool.title, "等待第一条消息…"] : lines
-    }
 }
 
-private struct MatrixPreviewLines: View {
-    let lines: [String]
+/// A compact transcript that uses the same message renderer as the active
+/// session. The overview only limits the number of visible rows and the font
+/// size, so user, assistant, tool and error colors remain identical.
+private struct MatrixTranscriptPreview: View {
+    let slot: WorkspaceSlot?
+    let history: SessionThread?
+    let title: String?
     let tint: Color
+    @OneTypographyPreference private var typography
+
+    init(slot: WorkspaceSlot, tint: Color) {
+        self.slot = slot
+        self.history = nil
+        self.title = nil
+        self.tint = tint
+    }
+
+    init(history: SessionThread, title: String, tint: Color) {
+        self.slot = nil
+        self.history = history
+        self.title = title
+        self.tint = tint
+    }
+
+    private var previewTypography: TerminalTypography {
+        TerminalTypography(family: typography.family, size: min(12, max(10, typography.pointSize * 0.64)), lineHeight: 1.08)
+    }
+
+    private var transcriptMessages: [SessionMessage] {
+        Array((slot?.messages ?? []).suffix(5))
+    }
+
+    private var terminalLines: [String] {
+        guard let preview = slot?.terminal?.preview else { return [] }
+        return preview.split(whereSeparator: \.isNewline)
+            .suffix(8)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 5) {
-                Circle().fill(TerminalInk.pink.opacity(0.75)).frame(width: 6, height: 6)
-                Circle().fill(TerminalInk.amber.opacity(0.75)).frame(width: 6, height: 6)
-                Circle().fill(tint.opacity(0.9)).frame(width: 6, height: 6)
+                Circle().fill(TerminalInk.pink.opacity(0.8)).frame(width: 6, height: 6)
+                Circle().fill(TerminalInk.amber.opacity(0.8)).frame(width: 6, height: 6)
+                Circle().fill(tint.opacity(0.95)).frame(width: 6, height: 6)
+                Text("SESSION PREVIEW")
+                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(TerminalInk.subtle.opacity(0.8))
                 Spacer()
             }
-            ForEach(Array(lines.prefix(5).enumerated()), id: \.offset) { index, line in
-                Text(verbatim: line)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(index == lines.count - 1 ? tint.opacity(0.95) : TerminalInk.subtle)
-            }
-            if lines.count < 3 {
-                ForEach(0..<(3 - lines.count), id: \.self) { _ in
-                    Text(verbatim: " ")
-                        .font(.system(size: 11, design: .monospaced))
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    if !transcriptMessages.isEmpty {
+                        ForEach(transcriptMessages) { message in
+                            TerminalItem(message: message, session: slot?.isNativeCodex == true ? slot?.session : nil)
+                                .environment(\.nativeTerminalType, previewTypography)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else if !terminalLines.isEmpty {
+                        ForEach(Array(terminalLines.enumerated()), id: \.offset) { index, line in
+                            Text(verbatim: line)
+                                .font(previewTypography.font(size: previewTypography.pointSize))
+                                .foregroundStyle(index == terminalLines.count - 1 ? tint : TerminalInk.text.opacity(0.82))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else if let history {
+                        Text(verbatim: title ?? history.title)
+                            .font(previewTypography.font(size: previewTypography.pointSize, weight: .semibold))
+                            .foregroundStyle(TerminalInk.text)
+                            .lineLimit(2)
+                        Text(verbatim: history.model ?? "Codex")
+                            .font(previewTypography.font(size: previewTypography.pointSize))
+                            .foregroundStyle(tint)
+                        Text("历史会话 · 点击打开完整记录")
+                            .font(previewTypography.font(size: previewTypography.pointSize * 0.88))
+                            .foregroundStyle(TerminalInk.subtle)
+                    } else {
+                        Text(verbatim: slot?.tool.title ?? "Codex")
+                            .font(previewTypography.font(size: previewTypography.pointSize, weight: .semibold))
+                            .foregroundStyle(tint)
+                        Text("等待第一条消息…")
+                            .font(previewTypography.font(size: previewTypography.pointSize))
+                            .foregroundStyle(TerminalInk.subtle)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
             }
+            .frame(maxHeight: 196, alignment: .topLeading)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(TerminalInk.input.opacity(0.34), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(TerminalInk.line.opacity(0.72)))
+        .background(TerminalInk.input.opacity(0.42), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(TerminalInk.line.opacity(0.82)))
+        .allowsHitTesting(false)
     }
 }
 
