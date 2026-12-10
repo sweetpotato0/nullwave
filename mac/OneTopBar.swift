@@ -43,12 +43,6 @@ struct OneTopBar: View {
                     .accessibilityHidden(true)
             }
             actionButton(.sidebar, active: sidebar)
-            HStack(spacing: 2) {
-                actionButton(.matrix, title: "会话总览", active: overviewOpen, keycap: true)
-                actionButton(.dashboard, title: "用量", active: usageOpen, keycap: true)
-            }
-            .padding(2).background(NWInk.base.opacity(0.85), in: Capsule())
-            .overlay(Capsule().strokeBorder(NWInk.edge, lineWidth: 0.8))
         }.fixedSize()
     }
 

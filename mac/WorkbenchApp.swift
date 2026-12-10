@@ -237,6 +237,7 @@ private struct Desktop: View {
     @AppStorage("oneBackdrop") private var backdrop = "纯净深色"
     @AppStorage("oneStill") private var still = false
     @State private var detail: StationDestination?
+    @State private var detailOrigin: CGPoint = .zero
     @State private var filesOpen = false
     @AppStorage("nullwave.projectIndexWidth") private var projectIndexWidth = 244.0
     @State private var splitProjects = Set<URL>()
@@ -277,6 +278,9 @@ private struct Desktop: View {
                     HStack(spacing: 0) {
                         if sidebar {
                             OneSidebar(shelf: shelf, workspace: workspace, filesOpen: filesOpen,
+                                       overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
+                                       onOverview: { point in toggleDetail(.matrix, from: point) },
+                                       onUsage: { point in toggleDetail(.dashboard, from: point) },
                                        onFiles: { navigate(.files) }, onOpen: chooseProject, onNew: { show(.newProject) },
                                        onSelect: select, onResume: resumeThread, onStep: stepSession,
                                        onWheel: { owner, point in wheelProject = owner; wheelCenter = point; layer = .wheel },
@@ -307,7 +311,9 @@ private struct Desktop: View {
                 if let layer {
                     popup(layer, in: geometry.size)
                 }
-            }.coordinateSpace(name: "oneDesktop").oneUsageOverlay(enabled: layer == nil)
+            }.coordinateSpace(name: "oneDesktop")
+                .animation(.spring(response: 0.42, dampingFraction: 0.82), value: detail != nil)
+                .oneUsageOverlay(enabled: layer == nil)
         }
         .background(WindowChrome()).ignoresSafeArea()
         .frame(minWidth: 800, minHeight: 510)
@@ -378,10 +384,15 @@ private struct Desktop: View {
     @ViewBuilder private func detailOverlay(_ destination: StationDestination, in size: CGSize) -> some View {
         let sidebarInset = sidebar ? CGFloat(projectIndexWidth) + 18 : 18
         let panelWidth = min(700, max(390, size.width - sidebarInset - 24))
+        let panelX = size.width - panelWidth - 12
+        let panelY = 57.0
+        let originX = min(1, max(0, (detailOrigin.x - panelX) / panelWidth))
+        let originY = min(1, max(0, (detailOrigin.y - panelY) / max(1, size.height - 78)))
         Color.black.opacity(0.22)
             .ignoresSafeArea()
             .contentShape(Rectangle())
             .onTapGesture { detail = nil }
+            .transition(.opacity)
         HStack(spacing: 0) {
             Spacer(minLength: 0)
             ZStack(alignment: .topTrailing) {
@@ -391,19 +402,6 @@ private struct Desktop: View {
                 } else {
                     OneDashboard(shelf: shelf, workspace: workspace)
                 }
-                Button { detail = nil } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .frame(width: 27, height: 27)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(NWInk.muted)
-                .background(NWInk.base.opacity(0.82), in: Circle())
-                .overlay(Circle().strokeBorder(NWInk.edge))
-                .padding(12)
-                .accessibilityLabel("关闭浮层")
-                .help("关闭浮层  Esc")
             }
             .frame(width: panelWidth,
                    height: max(270, size.height - 78), alignment: .topLeading)
@@ -415,8 +413,7 @@ private struct Desktop: View {
         .padding(.top, 57)
         .padding(.trailing, 12)
         .padding(.bottom, 12)
-        .transition(.move(edge: .trailing).combined(with: .opacity))
-        .animation(.easeOut(duration: 0.18), value: destination == .matrix)
+        .transition(.scale(scale: 0.08, anchor: UnitPoint(x: originX, y: originY)).combined(with: .opacity))
     }
 
     @ViewBuilder private func popup(_ which: Layer, in size: CGSize) -> some View {
@@ -592,6 +589,16 @@ private struct Desktop: View {
             }
             filesOpen = true
         case .matrix, .dashboard: detail = target
+        }
+    }
+
+    private func toggleDetail(_ target: StationDestination, from point: CGPoint) {
+        layer = nil
+        if detail == target {
+            detail = nil
+        } else {
+            detailOrigin = point
+            detail = target
         }
     }
 

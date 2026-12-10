@@ -18,6 +18,10 @@ struct OneSidebar: View {
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var workspace: Workspace
     let filesOpen: Bool
+    let overviewOpen: Bool
+    let usageOpen: Bool
+    let onOverview: (CGPoint) -> Void
+    let onUsage: (CGPoint) -> Void
     let onFiles: () -> Void
     let onOpen: () -> Void
     let onNew: () -> Void
@@ -40,6 +44,8 @@ struct OneSidebar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            InsightDock(overviewOpen: overviewOpen, usageOpen: usageOpen,
+                        onOverview: onOverview, onUsage: onUsage)
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
                     Image(systemName: "square.stack.3d.up").font(.system(size: 14, weight: .semibold)).foregroundStyle(NWInk.green)
@@ -133,6 +139,17 @@ struct OneSidebar: View {
         }
     }
 
+    private func modelAndDate(_ entry: SidebarEntry) -> (String, Date?) {
+        switch entry {
+        case .saved(let thread):
+            return (thread.model ?? "Codex", thread.updatedAt)
+        case .live(let slot):
+            let model = slot.claude?.model ?? slot.session.model ?? slot.tool.title
+            let nativeDate = slot.session.threads.first { $0.id == slot.session.threadID }?.updatedAt
+            return (model, slot.claude?.lastUpdatedAt ?? nativeDate ?? slot.terminal?.createdAt)
+        }
+    }
+
     private func project(_ url: URL, _ owner: Workspace, _ rows: [SidebarEntry]) -> some View {
         let current = shelf.current === owner
         let open = !folded.contains(url.path) || !search.isEmpty
@@ -182,6 +199,7 @@ struct OneSidebar: View {
 
     private func session(_ entry: SidebarEntry, _ owner: Workspace) -> some View {
         let selected: Bool, selectedTool: WorkbenchTool, state: String, statusColor: Color
+        let metadata = modelAndDate(entry)
         switch entry {
         case .live(let slot):
             selected = owner === shelf.current && slot.id == owner.selectedID && !filesOpen
@@ -207,11 +225,22 @@ struct OneSidebar: View {
         } label: {
             HStack(spacing: 9) {
                 OneToolGlyph(tool: selectedTool, size: 15 * scale).frame(width: 18 * scale)
-                VStack(alignment: .leading,spacing: 4) {
-                    Text(verbatim: title(entry,owner)).font(.system(size: 12 * scale, weight: selected ? .semibold : .regular)).lineLimit(1)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Text(verbatim: title(entry, owner))
+                            .font(.system(size: 12 * scale, weight: selected ? .semibold : .regular))
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        if let date = metadata.1 {
+                            Text(date, style: .relative)
+                                .font(NWInk.mono(8 * scale))
+                                .foregroundStyle(NWInk.muted)
+                                .lineLimit(1)
+                        }
+                    }
                     HStack(spacing: 5) {
                         Circle().fill(statusColor).frame(width: 4,height: 4)
-                        Text(verbatim: selectedTool.title + " / " + state).lineLimit(1)
+                        Text(verbatim: metadata.0 + " / " + state).lineLimit(1)
                     }.font(NWInk.mono(9 * scale)).foregroundStyle(NWInk.muted)
                 }
                 Spacer(minLength: 2)
@@ -222,6 +251,66 @@ struct OneSidebar: View {
                 .contentShape(RoundedRectangle(cornerRadius: 7))
         }.buttonStyle(StationInteraction(tint: NWInk.green, radius: 7)).help(title(entry,owner))
             .oneSecondaryAction("会话操作", in:"oneDesktop") { point in onSessionMenu(owner,entry,point) }
+    }
+}
+
+private struct InsightDock: View {
+    let overviewOpen: Bool
+    let usageOpen: Bool
+    let onOverview: (CGPoint) -> Void
+    let onUsage: (CGPoint) -> Void
+    @State private var rotation = 0.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 8) {
+            insightButton(symbol: "square.3.layers.3d", label: "会话总览  ⇧⌘M", active: overviewOpen, action: onOverview)
+            insightButton(symbol: "chart.xyaxis.line", label: "用量分析  ⇧⌘U", active: usageOpen, action: onUsage)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(NWInk.base.opacity(0.72))
+                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(NWInk.edge.opacity(0.8)))
+        )
+        .padding(.horizontal, 7).padding(.top, 7).padding(.bottom, 3)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.linear(duration: 9).repeatForever(autoreverses: false)) { rotation = 360 }
+        }
+    }
+
+    private func insightButton(symbol: String, label: String, active: Bool,
+                               action: @escaping (CGPoint) -> Void) -> some View {
+        GeometryReader { proxy in
+            Button {
+                let frame = proxy.frame(in: .named("oneDesktop"))
+                action(CGPoint(x: frame.midX, y: frame.midY))
+            } label: {
+                Image(systemName: symbol)
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 30, height: 28)
+                    .foregroundStyle(active ? NWInk.base : NWInk.text)
+                    .background(active ? NWInk.green : NWInk.raised, in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(
+                            AngularGradient(colors: [NWInk.green, NWInk.cyan, NWInk.green], center: .center,
+                                            angle: .degrees(rotation)),
+                            lineWidth: active ? 1.5 : 0.9
+                        )
+                    }
+                    .shadow(color: active ? NWInk.green.opacity(0.36) : NWInk.cyan.opacity(0.12),
+                            radius: active ? 9 : 4)
+                    .contentShape(Capsule())
+            }
+        }
+        .frame(width: 30, height: 28)
+        .buttonStyle(StationInteraction(tint: active ? NWInk.green : NWInk.cyan, radius: 14))
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .help(label)
     }
 }
 

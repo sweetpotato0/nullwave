@@ -994,17 +994,17 @@ struct OneMatrix: View {
     let onReturn: () -> Void
 
     var body: some View {
-        let groups = shelf.projects.filter { !$0.slots.isEmpty }
-        let count = groups.reduce(0) { $0 + $1.slots.count }
+        let groups = shelf.projects.filter { !$0.slots.isEmpty || !$0.history.isEmpty }
+        let count = groups.reduce(0) { total, owner in
+            let liveIDs = Set(owner.slots.compactMap(\.nativeID))
+            return total + owner.slots.count + owner.history.filter { !liveIDs.contains($0.id) }.count
+        }
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 HStack(alignment: .firstTextBaseline) {
                     Text("会话总览").font(.system(size: 30, weight: .bold)).tracking(-1.2)
                     Text(String(count)).font(.system(size: 22, design: .monospaced)).foregroundStyle(TerminalInk.green)
                     Spacer()
-                    Button(action: onReturn) { Label("返回会话", systemImage: "arrow.uturn.backward") }
-                        .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(TerminalInk.subtle)
-                        .keyboardShortcut(.escape, modifiers: [])
                 }
                 if groups.isEmpty {
                     SignalDisplay(animate: false).frame(height: 120)
@@ -1028,6 +1028,15 @@ struct OneMatrix: View {
                             }
                             Rectangle().fill(TerminalInk.line).frame(height: 1)
                         }
+                        let liveIDs = Set(owner.slots.compactMap(\.nativeID))
+                        ForEach(owner.history.filter { !liveIDs.contains($0.id) }) { thread in
+                            MatrixHistoryChannel(thread: thread, title: owner.displayTitle(for: thread)) {
+                                shelf.activate(owner)
+                                owner.resumeThread(thread.id)
+                                onReturn()
+                            }
+                            Rectangle().fill(TerminalInk.line).frame(height: 1)
+                        }
                     }
                 }
                 Button(action: onNew) {
@@ -1039,6 +1048,39 @@ struct OneMatrix: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 26).padding(.vertical, 24)
         }.foregroundStyle(TerminalInk.text)
+    }
+}
+
+private struct MatrixHistoryChannel: View {
+    let thread: SessionThread
+    let title: String
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 12) {
+                Capsule().fill(.clear).frame(width: 2, height: 32)
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(TerminalInk.subtle)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                    Text(thread.model ?? "Codex")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(TerminalInk.subtle)
+                }
+                Spacer(minLength: 8)
+                if let date = thread.updatedAt {
+                    Text(date, style: .relative)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(TerminalInk.subtle)
+                }
+                Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
+            }
+            .frame(height: 48)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

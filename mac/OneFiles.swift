@@ -170,6 +170,36 @@ private enum FileBrowserIO {
     }
 }
 
+private enum FileFormatter {
+    static func format(_ source: String, path: String) throws -> String {
+        let extensionName = (path as NSString).pathExtension.lowercased()
+        if ["json", "geojson"].contains(extensionName) {
+            guard let input = source.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: input, options: [.fragmentsAllowed]) else {
+                throw issue("文件不是有效的 JSON，无法格式化。")
+            }
+            let output = try JSONSerialization.data(withJSONObject: object,
+                                                     options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            guard var result = String(data: output, encoding: .utf8) else {
+                throw issue("无法编码格式化后的文件。")
+            }
+            if !result.hasSuffix("\n") { result.append("\n") }
+            return result
+        }
+        let normalized = source.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var result = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression) }
+            .joined(separator: "\n")
+        if !result.hasSuffix("\n") { result.append("\n") }
+        return result
+    }
+
+    private static func issue(_ message: String) -> NSError {
+        NSError(domain: "Workbench.Files", code: 2, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+
 @MainActor
 final class FileBrowserState: ObservableObject {
     @Published private(set) var scope = ""
@@ -416,29 +446,55 @@ struct OneFiles: View {
     }
 
     private var filesHeader: some View {
-        HStack(spacing: 5) {
-            Button { filesOpen = true } label: {
-                sectionTab("项目文件", icon: "folder", active: filesOpen)
-            }.buttonStyle(.plain).accessibilityLabel("项目文件").help("展开项目文件")
-            Button { gitOpen = true } label: {
-                sectionTab("Git 改动", icon: "arrow.triangle.branch", active: gitOpen)
-            }.buttonStyle(.plain).accessibilityLabel("Git 改动").help("展开 Git 改动")
+        HStack(spacing: 7) {
+            Button {
+                navigate {
+                    filesOpen = true
+                    browser.showingDiff = false
+                }
+            } label: {
+                sectionTab(icon: "folder", count: browser.rows.count, active: !showChanges)
+            }.buttonStyle(.plain).accessibilityLabel("项目文件").help("项目文件")
+            Button {
+                navigate {
+                    gitOpen = true
+                    browser.showingDiff = true
+                }
+            } label: {
+                sectionTab(icon: "arrow.triangle.branch", count: changes.files.count, active: showChanges)
+            }.buttonStyle(.plain).accessibilityLabel("Git 改动").help("Git 改动")
             Spacer(minLength: 0)
-            tool(includeHidden ? "eye.fill" : "eye", "显示或隐藏点文件") { includeHidden.toggle() }
-            tool("arrow.clockwise", "刷新文件和改动") { refresh() }
-        }.padding(.horizontal, 10).frame(height: 42)
+            HStack(spacing: 2) {
+                tool(includeHidden ? "eye.fill" : "eye", "显示或隐藏点文件") { includeHidden.toggle() }
+                tool("arrow.clockwise", "刷新文件和改动") { refresh() }
+            }
+            .padding(3)
+            .background(palette.muted.opacity(0.065), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(palette.muted.opacity(0.2)))
+        }
+        .padding(.horizontal, 7).padding(.vertical, 6)
+        .frame(height: 42)
+        .background {
+            OneStyle.sidebar(theme).brightness(0.018)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.muted.opacity(0.23)))
+        .padding(.horizontal, 7).padding(.top, 7)
     }
 
-    private func sectionTab(_ title: String, icon: String, active: Bool) -> some View {
+    private func sectionTab(icon: String, count: Int, active: Bool) -> some View {
         HStack(spacing: 5) {
-            Image(systemName: icon).font(.system(size: 11, weight: .medium))
-            Text(title).font(.system(size: 11, weight: active ? .semibold : .regular))
-        }.foregroundStyle(active ? palette.text : fileMuted)
-            .padding(.horizontal, 8).frame(height: 26)
-            .background(active ? palette.blue.opacity(0.14) : .clear,
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(active ? palette.blue.opacity(0.42) : .clear))
+            Image(systemName: icon).font(.system(size: 12, weight: .semibold))
+            Text(verbatim: String(count)).font(NWInk.mono(10, .semibold))
+        }
+        .foregroundStyle(active ? palette.text : fileMuted)
+        .padding(.horizontal, 8).frame(height: 26)
+        .background(active ? palette.blue.opacity(0.15) : palette.muted.opacity(0.035),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .strokeBorder(active ? palette.blue.opacity(0.55) : palette.muted.opacity(0.12)))
+        .shadow(color: active ? palette.blue.opacity(0.12) : .clear, radius: 5)
     }
 
     private func index(height: CGFloat) -> some View {
@@ -588,11 +644,12 @@ struct OneFiles: View {
             }.disabled(path == nil || path != browser.selection || browser.reading || browser.error != nil)
         }
         HStack(spacing: 0) {
-            zoomButton("A−", label: "缩小字号") { zoom = max(60, zoom - 10) }.disabled(zoom <= 60)
-            zoomButton("\(zoom)%", label: "恢复 100%") { zoom = 100 }
-            zoomButton("A+", label: "放大字号") { zoom = min(180, zoom + 10) }.disabled(zoom >= 180)
-        }.padding(.horizontal, 2).background(palette.muted.opacity(0.065), in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.muted.opacity(0.21)))
+            zoomButton("minus", label: "缩小字号") { zoom = max(60, zoom - 10) }.disabled(zoom <= 60)
+            zoomButton("textformat.size", label: "恢复 100%（当前 \(zoom)%）") { zoom = 100 }
+            zoomButton("plus", label: "放大字号") { zoom = min(180, zoom + 10) }.disabled(zoom >= 180)
+        }
+        .padding(2).background(palette.muted.opacity(0.065), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(palette.muted.opacity(0.21)))
         fileButton(copied ? "已复制" : "复制", icon: copied ? "checkmark" : "doc.on.doc", compact: compact) {
             guard let copyText else { return }
             copy(copyText)
@@ -617,20 +674,17 @@ struct OneFiles: View {
 
     private func zoomButton(_ title: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(verbatim: title).font(NWInk.mono(10, .medium)).padding(.horizontal, 5)
-                .frame(height: 25).contentShape(Rectangle())
+            Image(systemName: title).font(.system(size: 10, weight: .semibold))
+                .frame(width: 25, height: 25).contentShape(Rectangle())
         }.buttonStyle(FilePressStyle(tint: palette.blue)).help(label).accessibilityLabel(label)
-            .accessibilityValue(title)
+            .accessibilityValue("当前字号 \(zoom)%")
     }
 
     private func fileButton(_ title: String, icon: String, compact: Bool, accent: Color? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                if !compact { Text(verbatim: title) }
-            }.lineLimit(1).fixedSize().font(.system(size: 11, weight: .medium))
+            Image(systemName: icon).font(.system(size: 11, weight: .semibold))
+                .frame(width: 27, height: 26).contentShape(Rectangle())
                 .foregroundStyle(accent ?? palette.text)
-                .padding(.horizontal, compact ? 7 : 8).frame(height: 26)
                 .background((accent ?? palette.muted).opacity(accent == nil ? 0.07 : 0.13),
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -788,6 +842,7 @@ struct OneFiles: View {
         switch action {
         case .quickLook: quickLookURL = url
         case .browse: navigate { browse(row.path) }
+        case .format: formatFile(at: row.path)
         case .reference: onReference(row.path)
         case .copyName: copy(row.name)
         case .copyRelative: copy(row.path)
@@ -800,12 +855,38 @@ struct OneFiles: View {
         }
     }
 
+    private func formatFile(at path: String) {
+        navigate {
+            browser.showingDiff = false
+            let root = project
+            Task {
+                do {
+                    let source = try await Task.detached(priority: .userInitiated) {
+                        try FileBrowserIO.text(root, path)
+                    }.value
+                    let formatted = try FileFormatter.format(source, path: path)
+                    guard root == project else { return }
+                    browser.selection = path
+                    browser.preview = source
+                    browser.original = source
+                    browser.draft = formatted
+                    browser.error = nil
+                    browser.saveError = nil
+                } catch {
+                    guard root == project else { return }
+                    fileActionError = error.localizedDescription
+                }
+            }
+        }
+    }
+
     @ViewBuilder private var preview: some View {
         if browser.draft != nil {
             VStack(alignment: .leading, spacing: 0) {
                 if let saveError = browser.saveError { Text(saveError).font(.caption).foregroundColor(.orange).padding(8) }
                 FileEditor(text: Binding(get: { browser.draft ?? "" }, set: { browser.draft = $0 }), typography: typography,
-                           size: fileSize, wrap: wrap, textColor: NSColor(palette.text), editable: !browser.saving)
+                           size: fileSize, wrap: wrap, textColor: NSColor(palette.text), path: browser.selection ?? "",
+                           syntaxTheme: theme, editable: !browser.saving)
                     .padding(14)
             }
         } else if showChanges {
@@ -952,6 +1033,8 @@ struct FileEditor: NSViewRepresentable {
     let size: CGFloat
     let wrap: Bool
     let textColor: NSColor
+    let path: String
+    let syntaxTheme: String
     let editable: Bool
 
     final class Coordinator: NSObject, NSTextViewDelegate {
@@ -960,6 +1043,9 @@ struct FileEditor: NSViewRepresentable {
         var appliedSize: CGFloat?
         var appliedColor: NSColor?
         var appliedWrap: Bool?
+        var appliedHighlightedText: String?
+        var appliedPath: String?
+        var appliedSyntaxTheme: String?
 
         init(_ owner: FileEditor) { self.owner = owner }
 
@@ -1012,21 +1098,52 @@ struct FileEditor: NSViewRepresentable {
         }
         guard !view.hasMarkedText() else { return }
         let replaced = view.string != text
-        if replaced { view.string = text }
-        guard replaced || state.appliedTypography != typography || state.appliedSize != size ||
-                state.appliedColor != textColor else { return }
+        if replaced {
+            view.string = text
+            state.appliedHighlightedText = nil
+        }
+        let styleChanged = state.appliedTypography != typography || state.appliedSize != size || state.appliedColor != textColor
+        let syntaxChanged = state.appliedHighlightedText != text || state.appliedPath != path || state.appliedSyntaxTheme != syntaxTheme
+        guard replaced || styleChanged || syntaxChanged else { return }
         let font = typography.nsFont(size: size)
         let style = typography.paragraphStyle(size: size)
         let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: textColor, .paragraphStyle: style]
         view.font = font
         view.textColor = textColor
         view.defaultParagraphStyle = style
-        if let storage = view.textStorage, storage.length > 0 {
-            storage.addAttributes(attributes, range: NSRange(location: 0, length: storage.length))
+        if syntaxChanged || styleChanged {
+            applySyntax(to: view, text: text, path: path, theme: syntaxTheme, base: attributes)
         }
         view.typingAttributes = attributes
         state.appliedTypography = typography
         state.appliedSize = size
         state.appliedColor = textColor
+        state.appliedHighlightedText = text
+        state.appliedPath = path
+        state.appliedSyntaxTheme = syntaxTheme
+    }
+
+    private func applySyntax(to view: NSTextView, text: String, path: String, theme: String,
+                             base: [NSAttributedString.Key: Any]) {
+        let lines = FileSourceSyntax.lines(for: text, path: path)
+        let palette = FileSyntaxPalette(theme)
+        let highlighted = NSMutableAttributedString()
+        for index in lines.indices {
+            let line = lines[index]
+            for span in line.spans {
+                var attributes = base
+                attributes[.foregroundColor] = NSColor(palette.color(for: span.role))
+                highlighted.append(NSAttributedString(string: span.text, attributes: attributes))
+            }
+            if index < lines.count - 1 {
+                highlighted.append(NSAttributedString(string: "\n", attributes: base))
+            }
+        }
+        if text.isEmpty { highlighted.setAttributedString(NSAttributedString(string: "", attributes: base)) }
+        let selection = view.selectedRange()
+        view.textStorage?.setAttributedString(highlighted)
+        let location = min(selection.location, highlighted.length)
+        let length = min(selection.length, highlighted.length - location)
+        view.setSelectedRange(NSRange(location: location, length: length))
     }
 }
