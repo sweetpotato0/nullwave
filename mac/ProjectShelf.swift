@@ -122,7 +122,9 @@ final class ProjectShelf: ObservableObject {
     func activate(_ workspace: Workspace) {
         guard projects.contains(where: { $0 === workspace }) else { return }
         if selected !== workspace {
+            selected?.setCurrentProject(false)
             selected = workspace
+            workspace.setCurrentProject(true)
             refreshBranch(for: workspace)
         }
     }

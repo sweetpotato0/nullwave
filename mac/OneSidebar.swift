@@ -240,7 +240,7 @@ struct OneSidebar: View {
                             .lineLimit(1)
                         Spacer(minLength: 2)
                         if let date = metadata.1 {
-                            Text(date, style: .relative)
+                            RelativeMinuteText(date: date)
                                 .font(NWInk.mono(8 * scale))
                                 .foregroundStyle(NWInk.muted)
                                 .lineLimit(1)
@@ -270,8 +270,8 @@ private struct InsightDock: View {
     let usageOpen: Bool
     let onOverview: (CGPoint) -> Void
     let onUsage: (CGPoint) -> Void
-    @State private var rotation = 0.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("oneStill") private var still = false
 
     var body: some View {
         HStack(spacing: 17) {
@@ -286,10 +286,6 @@ private struct InsightDock: View {
                 .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
                     .strokeBorder(NWInk.edge.opacity(0.9)))
         )
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.linear(duration: 9).repeatForever(autoreverses: false)) { rotation = 360 }
-        }
     }
 
     private func insightButton(symbol: String, label: String, active: Bool,
@@ -305,11 +301,8 @@ private struct InsightDock: View {
                     .foregroundStyle(active ? NWInk.base : NWInk.text)
                     .background(active ? NWInk.green : NWInk.raised, in: Circle())
                     .overlay {
-                        Circle().strokeBorder(
-                            AngularGradient(colors: [NWInk.green, NWInk.cyan, NWInk.green], center: .center,
-                                            angle: .degrees(rotation)),
-                            lineWidth: active ? 1.4 : 0.85
-                        )
+                        InsightRing(width: active ? 1.4 : 0.85, rotates: !reduceMotion && !still)
+                            .allowsHitTesting(false).accessibilityHidden(true)
                     }
                     .shadow(color: active ? NWInk.green.opacity(0.36) : NWInk.cyan.opacity(0.12),
                             radius: active ? 9 : 4)
@@ -322,6 +315,71 @@ private struct InsightDock: View {
         .accessibilityLabel(label)
         .accessibilityAddTraits(active ? .isSelected : [])
         .help(label)
+    }
+}
+
+/// Composite the orbit independently of SwiftUI session layout.
+private struct InsightRing: NSViewRepresentable {
+    let width: CGFloat
+    let rotates: Bool
+
+    final class RingView: NSView {
+        private let gradient = CAGradientLayer()
+        private let outline = CAShapeLayer()
+        var rotates = false { didSet { updateMotion() } }
+        var strokeWidth: CGFloat = 1 {
+            didSet { if oldValue != strokeWidth { needsLayout = true } }
+        }
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            gradient.type = .conic
+            gradient.colors = [NWInk.green, NWInk.cyan, NWInk.green].map { NSColor($0).cgColor }
+            gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
+            gradient.endPoint = CGPoint(x: 1, y: 0.5)
+            outline.fillColor = nil
+            outline.strokeColor = NSColor.white.cgColor
+            gradient.mask = outline
+            layer?.addSublayer(gradient)
+        }
+        required init?(coder: NSCoder) { nil }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            updateMotion()
+        }
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            gradient.bounds = CGRect(origin: .zero, size: bounds.size)
+            gradient.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            outline.frame = gradient.bounds
+            outline.contentsScale = window?.backingScaleFactor ?? 2
+            outline.lineWidth = strokeWidth
+            outline.path = CGPath(ellipseIn: gradient.bounds.insetBy(dx: strokeWidth / 2, dy: strokeWidth / 2), transform: nil)
+            CATransaction.commit()
+        }
+        private func updateMotion() {
+            if rotates && window != nil {
+                guard gradient.animation(forKey: "orbit") == nil else { return }
+                let orbit = CABasicAnimation(keyPath: "transform.rotation.z")
+                orbit.fromValue = 0
+                orbit.toValue = 2 * Double.pi
+                orbit.duration = 9
+                orbit.repeatCount = .infinity
+                gradient.add(orbit, forKey: "orbit")
+            } else {
+                gradient.removeAnimation(forKey: "orbit")
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> RingView { RingView(frame: .zero) }
+    func updateNSView(_ view: RingView, context: Context) {
+        view.strokeWidth = width
+        view.rotates = rotates
     }
 }
 

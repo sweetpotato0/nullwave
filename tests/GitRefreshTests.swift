@@ -1,0 +1,72 @@
+import Foundation
+import Combine
+
+@main
+struct GitRefreshTests {
+    // The same executable serves as a controllable helper. Independent marker files count processes.
+    static func serve(_ command: String, _ path: String) throws {
+        let project = URL(fileURLWithPath: path, isDirectory: true)
+        let name = command + "-" + UUID().uuidString
+        try Data().write(to: project.appendingPathComponent(name))
+        if command == "diff" {
+            FileHandle.standardOutput.write(FileHandle.standardInput.readDataToEndOfFile())
+            return
+        }
+        let blocked = project.appendingPathComponent("blocked")
+        if FileManager.default.fileExists(atPath: blocked.path) {
+            let deadline = Date().addingTimeInterval(8)
+            while FileManager.default.fileExists(atPath: blocked.path), Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            exit(1)
+        }
+        FileHandle.standardOutput.write(Data("?? \(project.lastPathComponent)-first\0 M last\0".utf8))
+    }
+
+    @MainActor static func wait(_ condition: () -> Bool) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 6
+        while !condition() {
+            precondition(ProcessInfo.processInfo.systemUptime < deadline, "Git state did not converge")
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    @MainActor static func main() async throws {
+        let args = CommandLine.arguments
+        if args.count == 4 {
+            try serve(args[1], args[3])
+            return
+        }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let a = root.appendingPathComponent("a"), b = root.appendingPathComponent("b")
+        for p in [a, b] { try fm.createDirectory(at: p, withIntermediateDirectories: true) }
+        defer { try? fm.removeItem(at: root) }
+        func count(_ p: URL) -> Int {
+            (try! fm.contentsOfDirectory(atPath: p.path)).filter { $0.hasPrefix("status-") }.count
+        }
+        let block = a.appendingPathComponent("blocked")
+        try Data().write(to: block)
+        let changes = GitChanges()
+        var errors: [String] = []
+        let subscription = changes.$error.compactMap { $0 }.sink { errors.append($0) }
+        defer { subscription.cancel() }
+        changes.refresh(a)
+        try await wait { count(a) == 1 }
+        changes.refresh(b, selectFirst: false)
+        try await wait { !changes.loading }
+        precondition(changes.files.map(\.path) == ["b-first", "last"] && changes.selected == nil)
+        for _ in 0..<20 {
+            changes.refresh(a)
+            changes.refresh(b)
+        }
+        let preferred = Data("last".utf8).base64EncodedString()
+        changes.refresh(a, selectFirst: false, preferredID: preferred)
+        try fm.removeItem(at: block)
+        try await wait { !changes.loading && !changes.loadingDiff }
+        precondition(count(a) == 2 && count(b) == 1)
+        precondition(errors.isEmpty && changes.files.map(\.path) == ["a-first", "last"])
+        precondition(changes.selected?.path == "last" && changes.diff == "last")
+        print("PASS 20 alternating refreshes merge, slow old project allows immediate switch, latest selection survives stale failure")
+    }
+}

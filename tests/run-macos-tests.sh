@@ -2,14 +2,16 @@
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 case "${1:-}" in
+    child-polling) tests=("$repo/tests/ChildPollingTests.swift") ;;
     overview-scroll) tests=("$repo/tests/OverviewScrollTests.swift") ;;
     composer-images) tests=("$repo/tests/ComposerImageTests.swift") ;;
     transcript-images) tests=("$repo/tests/TranscriptImageTests.swift") ;;
     session-badge) tests=("$repo"/tests/*BadgeTests.swift) ;;
+    file-resources) tests=("$repo/tests/FileResourceTests.swift") ;;
     file-preview) tests=("$repo/tests/FileSelectionTests.swift" "$repo/tests/FileImagePreviewTests.swift") ;;
     markdown-first-frame) tests=("$repo/tests/MarkdownFirstFrameTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
-    *) echo "Usage: $0 {session-badge|overview-scroll|composer-images|transcript-images|file-preview|markdown-first-frame|sidebar-launch} [arguments ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {child-polling|session-badge|overview-scroll|composer-images|transcript-images|file-resources|file-preview|markdown-first-frame|sidebar-launch} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift
@@ -25,6 +27,21 @@ for file in "$repo"/mac/*.swift; do
     fi
 done
 executable="$stage/test"
+if [[ "$suite" == file-resources ]]; then
+    contents="$stage/FileResourceTests.app/Contents"
+    mkdir -p "$contents/MacOS" "$contents/Resources"
+    cp "$repo/mac/Info.plist" "$contents/Info.plist"
+    /usr/bin/ditto "$repo/mac/Resources/FileSyntax" "$contents/Resources/FileSyntax"
+    executable="$contents/MacOS/Nullwave"
+fi
+if [[ "$suite" == child-polling ]]; then
+    contents="$stage/ChildPollingTests.app/Contents"
+    executable="$contents/MacOS/Nullwave"
+    mkdir -p "$contents/MacOS"
+    cp "$repo/mac/Info.plist" "$contents/Info.plist"
+    /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.child-polling' "$contents/Info.plist"
+    ln -s Nullwave "$contents/MacOS/workbench-core"
+fi
 if [[ "$suite" == sidebar-launch ]]; then
     contents="$stage/SidebarTests.app/Contents"
     executable="$contents/MacOS/Nullwave"

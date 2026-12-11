@@ -78,7 +78,7 @@ struct StationResizeHandle: View {
 
 struct StationStatus: View {
     @ObservedObject var shelf: ProjectShelf
-    @ObservedObject var telemetry: OneTelemetry
+    @StateObject private var telemetry = OneTelemetry()
     let showsChart: Bool
 
     var body: some View {
@@ -102,6 +102,12 @@ struct StationStatus: View {
         .padding(.horizontal, showsChart ? 9 : 6).frame(height: 26)
         .background(NWInk.base.opacity(0.56), in: Capsule())
         .accessibilityElement(children: .combine)
+        .background {
+            BackdropWindowObserver { visible in
+                if visible { telemetry.start() } else { telemetry.stop() }
+            }
+        }
+        .onDisappear { telemetry.stop() }
     }
 }
 

@@ -160,20 +160,39 @@ enum FileSourceSyntax {
     }
     """#
 
+    // Keep the foreground editor independent of large background reads. A JSValue retains its
+    // context; serial use of the background value also bounds concurrent grammar evaluations.
+    private static func makeTokenizer() -> JSValue? {
+        guard let grammar, let context = JSContext() else { return nil }
+        context.evaluateScript(grammar)
+        return context.evaluateScript(collect)
+    }
+
+    private static let editorTokenizer = makeTokenizer()
+    private static let previewTokenizer = makeTokenizer()
+    private static let tokenizerLock = NSLock()
+
     static func lines(for source: String, path: String) -> [FileCodeLine] {
-        if let language = language(for: path), let grammar, let context = JSContext() {
-            context.evaluateScript(grammar)
-            if let json = context.evaluateScript(collect)?.call(withArguments: [source, language])?.toString(),
-               let rows = try? JSONDecoder().decode([[[String]]].self, from: Data(json.utf8)) {
-                return rows.map { row in
-                    FileCodeLine(spans: row.compactMap {
-                        guard $0.count == 2 else { return nil }
-                        return FileCodeSpan(text: $0[1], role: FileSyntaxRole(scope: $0[0]))
-                    })
-                }
-            }
+        guard let language = language(for: path) else { return plainLines(source) }
+        let json: String?
+        if Thread.isMainThread {
+            json = editorTokenizer?.call(withArguments: [source, language])?.toString()
+        } else {
+            tokenizerLock.lock()
+            if Task.isCancelled { tokenizerLock.unlock(); return [] }
+            json = previewTokenizer?.call(withArguments: [source, language])?.toString()
+            tokenizerLock.unlock()
         }
-        return plainLines(source)
+        guard !Task.isCancelled else { return [] }
+        guard let json, let rows = try? JSONDecoder().decode([[[String]]].self, from: Data(json.utf8)) else {
+            return plainLines(source)
+        }
+        return rows.map { row in
+            FileCodeLine(spans: row.compactMap {
+                guard $0.count == 2 else { return nil }
+                return FileCodeSpan(text: $0[1], role: FileSyntaxRole(scope: $0[0]))
+            })
+        }
     }
 
     static func plainLines(_ source: String, diff: Bool = false) -> [FileCodeLine] {

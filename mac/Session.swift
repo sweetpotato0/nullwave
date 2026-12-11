@@ -281,6 +281,11 @@ final class Session: ObservableObject {
     private var followTimer: Task<Void, Never>?
     private var followGeneration = 0
     @Published private(set) var followReady = false
+    private weak var overviewSource: Session?
+    private var restoredPreviewID: String?
+    private var loadingPreview = false
+    var isRestoredTab: Bool { restoredPreviewID != nil }
+
     private weak var historySource: Session?
     private var historyTransport: Session { historySource ?? self }
     var canReadHistory: Bool { connected }
@@ -307,6 +312,31 @@ final class Session: ObservableObject {
     @Published private(set) var historyLoadError: String?
     var historyWillLoad: (() -> Void)?
     var historyDidLoad: (([SessionThread]) -> Void)?
+
+    /// Preserve restored tab identity without starting a writer until its conversation is displayed.
+    func prepareRestoredTab(_ thread: SessionThread, via browser: Session) {
+        restoredPreviewID = thread.id
+        overviewSource = browser
+        projectURL = browser.projectURL
+        model = thread.model
+    }
+
+    /// Visible overview cards share the project's existing history connection.
+    func loadRestoredPreview() {
+        guard let id = restoredPreviewID, let browser = overviewSource, browser.connected, !loadingPreview else { return }
+        loadingPreview = true
+        browser.request("thread/items/list", ["threadId": id, "sortDirection": "desc", "limit": 8]) { [weak self] result, _ in
+            guard let self, self.restoredPreviewID == id else { return }
+            self.loadingPreview = false
+            guard let entries = result?["data"] as? [Object] else { return }
+            let rows = entries.reversed().compactMap { row -> SessionMessage? in
+                guard let item = row["item"] as? Object, let turn = row["turnId"] as? String else { return nil }
+                return Self.project(item, turn: turn, directory: self.projectURL)
+            }
+            let preview = Array(rows.suffix(5))
+            if self.messages != preview { self.messages = preview }
+        }
+    }
 
     func openProject(_ url: URL, destination: SessionDestination = .history) {
         guard canNavigate else { return }
@@ -1215,7 +1245,7 @@ final class Session: ObservableObject {
     }
 
     /// A separate read cursor shares the parent's connection without resuming the child or taking its writer.
-    func watchChild(_ requestedID: String, path: String, via parent: Session) {
+    func watchChild(_ requestedID: String, path: String, via parent: Session, visible: Bool = true) {
         threadRevision += 1
         clearThread()
         errorMessage = nil
@@ -1234,7 +1264,7 @@ final class Session: ObservableObject {
         guard parent.connected else { fail("Codex 连接已断开。"); return }
         threadID = id
         phase = .readOnly
-        setTranscriptVisible(true)
+        setTranscriptVisible(visible)
         readOnlyThread(id, revision: threadRevision)
     }
 
@@ -1340,6 +1370,9 @@ final class Session: ObservableObject {
     }
 
     private func clearThread() {
+        restoredPreviewID = nil
+        overviewSource = nil
+        loadingPreview = false
         markdownWarmup.cancel()
         flushText()
         endOperations()

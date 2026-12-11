@@ -41,8 +41,7 @@ enum TerminalMarkdownParser {
 
     static func snapshot(_ source: String, reusing previous: Snapshot? = nil) -> Snapshot {
         let prefix = previous.flatMap { old -> Snapshot? in
-            guard source.utf8.count >= old.source.utf8.count,
-                  source.utf8.prefix(old.source.utf8.count).elementsEqual(old.source.utf8) else { return nil }
+            guard startsWithBytes(source, prefix: old.source) else { return nil }
             return old
         }
         let reused = prefix?.stableBlockCount ?? 0
@@ -142,6 +141,20 @@ enum TerminalMarkdownParser {
         while case .spacing? = blocks.last { blocks.removeLast() }
         return Snapshot(source: source, blocks: blocks, reusedBlockCount: reused,
                         restartByte: source.utf8.distance(from: source.startIndex, to: restart), stableBlockCount: stable)
+    }
+
+    // Stream revisions share a long unchanged prefix. Comparing contiguous UTF-8
+    // avoids advancing two Swift iterators over every previous byte per delta.
+    private static func startsWithBytes(_ source: String, prefix: String) -> Bool {
+        if prefix.isEmpty { return true }
+        guard source.utf8.count >= prefix.utf8.count else { return false }
+        let match = source.utf8.withContiguousStorageIfAvailable { bytes in
+            prefix.utf8.withContiguousStorageIfAvailable { prior in
+                memcmp(bytes.baseAddress!, prior.baseAddress!, prior.count) == 0
+            }
+        }
+        if let match, let result = match { return result }
+        return source.utf8.starts(with: prefix.utf8)
     }
 
     private static func lineBlock(_ line: Substring) -> TerminalMarkdownBlock? {

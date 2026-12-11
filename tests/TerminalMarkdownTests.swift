@@ -128,5 +128,24 @@ struct TerminalMarkdownTests {
 
         guard failures == 0 else { exit(1) }
         print("Terminal Markdown parser regression tests passed")
+        if CommandLine.arguments.contains("--benchmark-stream") { benchmarkStream() }
+    }
+
+    private static func benchmarkStream() {
+        let section = (1...200).map { "## Section \($0)\n\n\($0). 文件路径和说明 `src/Test.swift` and some text\n\n" }.joined()
+        for copies in [1, 8, 24] {
+            var text = String(repeating: section, count: copies)
+            let bytes = text.utf8.count
+            var snapshot = TerminalMarkdownParser.snapshot(text)
+            var samples = [Double]()
+            for step in 0..<240 {
+                text += " 增量" + String(step) + (step.isMultiple(of: 8) ? "\n\n" : "")
+                let start = ProcessInfo.processInfo.systemUptime
+                snapshot = TerminalMarkdownParser.snapshot(text, reusing: snapshot)
+                samples.append(1000 * (ProcessInfo.processInfo.systemUptime - start))
+            }
+            precondition(snapshot.blocks == TerminalMarkdownParser.parse(text))
+            print(String(format: "%d bytes, 240 updates, parse P95 %.3f ms", bytes, samples.sorted()[228]))
+        }
     }
 }

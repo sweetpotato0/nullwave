@@ -9,6 +9,7 @@ struct ChildTranscriptView: View {
 
     @StateObject private var reader = Session()
     @Environment(\.nativeTerminalType) private var typography
+    @State private var windowVisible = false
     @State private var sourceAvailable: Bool?
     @State private var follow = true
     @FocusState private var transcriptFocused: Bool
@@ -69,6 +70,12 @@ struct ChildTranscriptView: View {
         .foregroundStyle(TerminalInk.text)
         .lineSpacing(typography.lineSpacing(size: typography.pointSize)).tracking(typography.tracking)
         .background(TerminalInk.panel)
+        .background {
+            BackdropWindowObserver { visible in
+                windowVisible = visible
+                reader.setTranscriptVisible(visible)
+            }
+        }
         .accessibilityIdentifier("child-transcript")
         .onReceive(session.$phase.map { _ in session.canReadHistory }.removeDuplicates()) { connected in
             guard sourceAvailable != connected else { return }
@@ -81,5 +88,7 @@ struct ChildTranscriptView: View {
         }
     }
 
-    private func read() { reader.watchChild(agentID, path: path, via: session) }
+    private func read() {
+        reader.watchChild(agentID, path: path, via: session, visible: windowVisible)
+    }
 }

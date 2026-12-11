@@ -57,8 +57,23 @@ private enum FileBrowserIO {
     static let maxBytes = 1024 * 1024
     private static let maxImageBytes = 64 * 1024 * 1024
 
+    struct TextPreview {
+        let source: String
+        let lines: [FileCodeLine]
+        let cacheCost: Int
+
+        init(_ source: String, path: String) {
+            self.source = source
+            lines = FileSourceSyntax.lines(for: source, path: path)
+            // Count both source and token strings, plus the per-line arrays and span storage.
+            let spans = lines.reduce(0) { $0 + $1.spans.count }
+            cacheCost = source.utf8.count * 2 + lines.count * (MemoryLayout<FileCodeLine>.stride + 32)
+                + spans * MemoryLayout<FileCodeSpan>.stride
+        }
+    }
+
     enum Preview {
-        case text(String, [FileCodeLine])
+        case text(TextPreview)
         case image(CGImage, svgSource: String?)
     }
 
@@ -157,13 +172,13 @@ private enum FileBrowserIO {
                 return .image(try FileImagePreview.decode(data, path: path), svgSource: svgSource)
             } catch {
                 // Keep malformed SVG source available for repair.
-                if let svgSource { return .text(svgSource, FileSourceSyntax.lines(for: svgSource, path: path)) }
+                if let svgSource { return .text(TextPreview(svgSource, path: path)) }
                 throw error
             }
         }
         let source = try text(root, path)
         try Task.checkCancellation()
-        return .text(source, FileSourceSyntax.lines(for: source, path: path))
+        return .text(TextPreview(source, path: path))
     }
 
     static func save(_ root: URL, path: String, original: String, edited: String) throws {
@@ -315,11 +330,57 @@ final class FileBrowserState: ObservableObject {
     var selectedDiffID: ChangedFile.ID?
     private(set) var root: URL?
     private var children: [String: [FileEntry]] = [:]
-    private var previewCache: [String: (source: String, code: [FileCodeLine])] = [:]
+    private var previewCache: [String: FileBrowserIO.TextPreview] = [:]
+    private var recentPaths: [String] = []
+    private var cachedBytes = 0
+    private static let cacheBudget = 12 * 1024 * 1024
+    private var visibleViews = Set<UUID>()
+    private var suspended = false
     private var loading: Set<String> = []
     private var generation = UUID()
     private var selectionRevision = UUID()
     private var previewTask: Task<Result<FileBrowserIO.Preview, Error>, Never>?
+
+    func show(in view: UUID) {
+        visibleViews.insert(view)
+        suspended = false
+    }
+
+    func hide(from view: UUID) {
+        guard visibleViews.remove(view) != nil, visibleViews.isEmpty else { return }
+        suspended = true
+        previewTask?.cancel()
+        previewTask = nil
+        generation = UUID()
+        loading.removeAll()
+        clearPreviewCache()
+        children.removeAll()
+        rows.removeAll()
+        reading = false
+        if draft == nil {
+            preview = ""
+            original = ""
+            code = []
+            image = nil
+        }
+    }
+
+    private func clearPreviewCache() {
+        previewCache.removeAll()
+        recentPaths.removeAll()
+        cachedBytes = 0
+    }
+
+    private func remember(_ item: FileBrowserIO.TextPreview, for path: String) {
+        guard item.cacheCost <= Self.cacheBudget else { return }
+        while cachedBytes + item.cacheCost > Self.cacheBudget || recentPaths.count >= 24 {
+            let oldest = recentPaths.removeFirst()
+            if let removed = previewCache.removeValue(forKey: oldest) { cachedBytes -= removed.cacheCost }
+        }
+        previewCache[path] = item
+        recentPaths.append(path)
+        cachedBytes += item.cacheCost
+    }
 
     func canEdit(_ path: String?) -> Bool {
         guard let path, selection == path, !reading, !saving, error == nil else { return false }
@@ -352,10 +413,11 @@ final class FileBrowserState: ObservableObject {
     }
 
     func refresh(_ root: URL, preserve: Bool) {
+        guard !suspended else { return }
         previewTask?.cancel()
         generation = UUID()
         loading = []
-        previewCache.removeAll(keepingCapacity: true)
+        clearPreviewCache()
         treeError = nil
         if !preserve {
             children = [:]; rows = []; expanded = []; selection = nil
@@ -412,18 +474,24 @@ final class FileBrowserState: ObservableObject {
     }
 
     func select(_ path: String, root: URL, reload: Bool = false) {
-        guard reload || !(selection == path && reading) else { return }
-        if !reload, selection == path, image != nil { return }
+        guard !suspended, reload || !(selection == path && reading) else { return }
+        if !reload, selection == path, image != nil || !code.isEmpty { return }
+        if reload, let previous = previewCache.removeValue(forKey: path) {
+            cachedBytes -= previous.cacheCost
+            recentPaths.removeAll { $0 == path }
+        }
         previewTask?.cancel()
         selectionRevision = UUID()
         let changed = selection != path
         selection = path
         if !reload, let cached = previewCache[path] {
+            recentPaths.removeAll { $0 == path }
+            recentPaths.append(path)
             image = nil
             reading = false
             error = nil
             preview = cached.source
-            code = cached.code
+            code = cached.lines
             return
         }
         if changed || (preview.isEmpty && code.isEmpty && image == nil) {
@@ -445,12 +513,12 @@ final class FileBrowserState: ObservableObject {
             previewTask = nil
             reading = false
             switch result {
-            case .success(.text(let source, let lines)):
+            case .success(.text(let item)):
                 error = nil
                 image = nil
-                preview = source
-                code = lines
-                previewCache[path] = (source, lines)
+                preview = item.source
+                code = item.lines
+                remember(item, for: path)
             case .success(.image(let bitmap, let svgSource)):
                 error = nil
                 preview = svgSource ?? ""
@@ -475,6 +543,7 @@ struct OneFiles: View {
     @AppStorage("oneTheme") private var theme = "Phosphor"
     @OneTypographyPreference private var typography
     @StateObject private var browser: FileBrowserState
+    @State private var viewID = UUID()
     private let referenceTarget: String
     private let showsTree: Bool
     @State private var linkedDirectory = false
@@ -570,7 +639,7 @@ struct OneFiles: View {
         } message: { Text(fileActionError ?? "") }
         .background(OneStyle.background(theme))
         .preferredColorScheme(.dark)
-        .onAppear { activate() }
+        .onAppear { browser.show(in: viewID); activate() }
         .onChange(of: project) { _ in activate() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refresh()
@@ -586,7 +655,7 @@ struct OneFiles: View {
         .onChange(of: browser.saving) { saving in
             if !saving, let request = browser.pendingLink { browser.requestOpen(request.link) }
         }
-        .onDisappear { copyFeedback?.cancel() }
+        .onDisappear { copyFeedback?.cancel(); browser.hide(from: viewID) }
         .task(id: project) {
             let monitor = ProjectFileEvents(project)
             branch = await branchName(at: project)

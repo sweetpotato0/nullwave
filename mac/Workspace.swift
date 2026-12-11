@@ -66,6 +66,7 @@ final class Workspace: ObservableObject {
     @Published private var historyIndex: [SessionThread]?
     private var historyStamp: CodexHistoryStamp?
     private var requestedStamp: CodexHistoryStamp?
+    private var isCurrentProject = true
     private var previousNativeSelection: String?
     private var uiUpdateScheduled = false
 
@@ -203,6 +204,7 @@ final class Workspace: ObservableObject {
         }
         if !keepUserSelection, let chosen = saved.selectedThread {
             selectedID = slots.first { $0.nativeID == chosen }?.id
+            attachRestoredSelection()
         }
     }
 
@@ -287,6 +289,7 @@ final class Workspace: ObservableObject {
         if selectedID == id {
             previousNativeSelection = previousNativeSelection ?? slot.nativeID
             selectedID = slots.first(where: { $0.id != id })?.id
+            attachRestoredSelection()
         }
         splitTerminalID = id
     }
@@ -354,15 +357,31 @@ final class Workspace: ObservableObject {
         let client = Session()
         let slot = WorkspaceSlot(id: UUID(), session: client, target: target, sequence: sequence)
         slots.append(slot)
-        if select { selectSlot(slot.id) }
         observers[slot.id] = client.objectWillChange.sink { [weak self] _ in self?.scheduleUIUpdate() }
-        client.openProject(projectURL, destination: target.map(SessionDestination.resume) ?? .newThread)
+        if let target, !select {
+            client.prepareRestoredTab(target, via: browser)
+        } else {
+            if select { selectSlot(slot.id) }
+            client.openProject(projectURL, destination: target.map(SessionDestination.resume) ?? .newThread)
+        }
+    }
+
+    func setCurrentProject(_ current: Bool) {
+        isCurrentProject = current
+        if current { attachRestoredSelection() }
+    }
+
+    private func attachRestoredSelection() {
+        guard isCurrentProject, let slot = selectedSlot, slot.session.isRestoredTab,
+              let target = slot.target, let projectURL else { return }
+        slot.session.openProject(projectURL, destination: .resume(target))
     }
 
     func selectSlot(_ id: UUID) {
         guard let slot = slots.first(where: { $0.id == id }) else { return }
         previousNativeSelection = selectedSlot?.nativeID ?? previousNativeSelection
         selectedID = id
+        attachRestoredSelection()
         // A restored terminal from an older saved layout may still carry the
         // pre-launch marker. Selecting it should attach immediately.
         if let terminal = slot.terminal, terminal.statusText == "等待启动" {
@@ -387,6 +406,7 @@ final class Workspace: ObservableObject {
         slot.claude?.close()
         if selectedID == id {
             selectedID = slots.isEmpty ? nil : slots[min(i, slots.count - 1)].id
+            attachRestoredSelection()
         }
         refreshHistory()
     }

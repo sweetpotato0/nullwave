@@ -497,3 +497,7 @@ swiftc mac/TranscriptFileLink.swift tests/TranscriptFileLinkTests.swift -o /tmp/
 | 交互与隔离 | 在独立 macOS 窗口依次选择两类原生会话和六种终端。每个胶囊均能点开，退出状态会同步，切换后旧会话的弹窗和用量随之清除。 |
 
 在 macOS 上运行 `tests/run-macos-tests.sh session-badge` 可复验数据归属、用量和窗口交互。
+
+## 43. 新建项目的启动工具与资源占用
+
+新建与打开已有项目已通过真实窗口验收。六项工具的安装状态、选择、悬停提示及键盘行为，以及会话恢复、文件浏览、Git 刷新和后台采样的同机对照，见[性能与新建项目验收](performance-audit-2026-12-12.md)。

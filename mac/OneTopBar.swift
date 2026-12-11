@@ -3,7 +3,6 @@ import SwiftUI
 struct OneTopBar: View {
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var workspace: Workspace
-    @ObservedObject var telemetry: OneTelemetry
     let sidebar: Bool
     let overviewOpen: Bool
     let usageOpen: Bool
@@ -54,7 +53,7 @@ struct OneTopBar: View {
 
     private func trailing(width: CGFloat) -> some View {
         HStack(spacing: width >= 1100 ? 7 : 3) {
-            StationStatus(shelf: shelf, telemetry: telemetry, showsChart: width >= 1030)
+            StationStatus(shelf: shelf, showsChart: width >= 1030)
             actionButton(.palette, keycap: width >= 1280)
             if width >= 1100 {
                 actionButton(.settings)

@@ -48,7 +48,8 @@ final class GitChanges: ObservableObject {
 
     @Published private(set) var loadingDiff = false
     private var currentProject: URL?
-    private var listRevision = 0
+    private var refreshingProjects: Set<URL> = []
+    private var pendingRefresh: (project: URL, selectFirst: Bool, preferredID: ChangedFile.ID?)?
     private var diffRevision = 0
 
     func refreshIfActive(_ project: URL, selectFirst: Bool) {
@@ -63,45 +64,53 @@ final class GitChanges: ObservableObject {
             loadingDiff = false
             currentProject = project
         }
-        listRevision += 1
         diffRevision += 1
-        let revision = listRevision
-        loading = true
-        error = nil
+        pendingRefresh = (project, selectFirst, preferredID)
+        if error != nil { error = nil }
+        if !loading { loading = true }
+        guard refreshingProjects.insert(project).inserted else { return }
         Task {
-            do {
-                let data = try await Self.invoke("status", project: project)
-                guard revision == listRevision else { return }
-                var updated: [ChangedFile] = []
-                var positions: [Data: Int] = [:]
-                for row in data.split(separator: 0) where row.count > 3 {
-                    let name = Data(row.dropFirst(3))
-                    let state = String(decoding: row.prefix(2), as: UTF8.self)
-                    if let i = positions[name] {
-                        updated[i] = ChangedFile(nameBytes: name, status: updated[i].status + "/" + state)
-                    } else {
-                        positions[name] = updated.count
-                        updated.append(ChangedFile(nameBytes: name, status: state))
-                    }
-                }
-                files = updated
-                let keepID = preferredID ?? selected?.id
-                if let candidate = updated.first(where: { $0.id == keepID }) ?? (selectFirst ? updated.first : nil) {
-                    select(candidate, in: project)
+            while let request = pendingRefresh, request.project == project {
+                pendingRefresh = nil
+                await loadStatus(request.project, selectFirst: request.selectFirst, preferredID: request.preferredID)
+            }
+            refreshingProjects.remove(project)
+            if currentProject == project { loading = false }
+        }
+    }
+
+    private func loadStatus(_ project: URL, selectFirst: Bool, preferredID: ChangedFile.ID?) async {
+        do {
+            let data = try await Self.invoke("status", project: project)
+            guard currentProject == project, pendingRefresh == nil else { return }
+            var updated: [ChangedFile] = []
+            var positions: [Data: Int] = [:]
+            for row in data.split(separator: 0) where row.count > 3 {
+                let name = Data(row.dropFirst(3))
+                let state = String(decoding: row.prefix(2), as: UTF8.self)
+                if let i = positions[name] {
+                    updated[i] = ChangedFile(nameBytes: name, status: updated[i].status + "/" + state)
                 } else {
-                    selected = nil
-                    diff = ""
-                    loadingDiff = false
+                    positions[name] = updated.count
+                    updated.append(ChangedFile(nameBytes: name, status: state))
                 }
-            } catch {
-                guard revision == listRevision else { return }
-                self.error = error.localizedDescription
-                files = []
+            }
+            files = updated
+            let keepID = preferredID ?? selected?.id
+            if let candidate = updated.first(where: { $0.id == keepID }) ?? (selectFirst ? updated.first : nil) {
+                select(candidate, in: project)
+            } else {
                 selected = nil
                 diff = ""
                 loadingDiff = false
             }
-            if revision == listRevision { loading = false }
+        } catch {
+            guard currentProject == project, pendingRefresh == nil else { return }
+            self.error = error.localizedDescription
+            files = []
+            selected = nil
+            diff = ""
+            loadingDiff = false
         }
     }
 

@@ -158,7 +158,7 @@ struct OneTerminal: View {
                                             Text(workspace.displayTitle(for: thread)).lineLimit(1)
                                             Spacer(minLength: 3)
                                             if let date = thread.updatedAt {
-                                                Text(date, style: .relative).font(NWInk.mono(10)).foregroundStyle(TerminalInk.subtle)
+                                                RelativeMinuteText(date: date).font(NWInk.mono(10)).foregroundStyle(TerminalInk.subtle)
                                             }
                                             Image(systemName: "chevron.right").font(.caption2).foregroundStyle(TerminalInk.subtle)
                                         }.font(.system(size: 13)).frame(height: 37).contentShape(Rectangle())
@@ -493,7 +493,7 @@ private struct LiveTerminal: View {
         .environment(\.addConversationImage, session.isReadOnly ? nil : { url in
             session.imageDraft.addFiles([url])
         })
-        .onAppear { session.setTranscriptVisible(true) }
+        .background { BackdropWindowObserver { session.setTranscriptVisible($0) } }
         .onDisappear { session.setTranscriptVisible(false); skillCompletion.invalidate() }
         .onChange(of: enabled) { active in if !active { skillCompletion.dismiss() } }
     }
@@ -1072,7 +1072,7 @@ private struct MatrixHistoryChannel: View {
                     Text("历史会话").font(.system(size: 10, weight: .medium)).foregroundStyle(TerminalInk.subtle)
                     Spacer()
                     if let date = thread.updatedAt {
-                        Text(date, style: .relative)
+                        RelativeMinuteText(date: date)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(TerminalInk.subtle)
                     }
@@ -1107,7 +1107,7 @@ private struct MatrixChannel: View {
     }
 
     private var state: String {
-        slot.terminal?.statusText ?? slot.claude?.statusText ?? slot.phase.terminalLabel
+        slot.terminal?.statusText ?? slot.claude?.statusText ?? (slot.session.isRestoredTab ? "历史" : slot.phase.terminalLabel)
     }
 
     private var tint: Color {
@@ -1158,6 +1158,7 @@ private struct MatrixChannel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(MatrixCardPressStyle())
+        .onAppear { slot.session.loadRestoredPreview() }
         .onHover { hovered = $0 }
     }
 

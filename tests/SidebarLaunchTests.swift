@@ -86,7 +86,19 @@ enum SidebarLaunchTests {
         try await wait("112 native sessions") { first.history.count == 112 && first.selectedSlot?.nativeID == "sidebar-4" }
         check(ids(first) == expected, "first complete list has all 114 ordered, unique rows and the saved selection")
         cold.save(enabled: true, defaults: defaults)
+        try await wait("selected writer") { first.selectedSlot?.session.threadID == "sidebar-4" }
+        guard let dormant = first.slots.first(where: { $0.nativeID == "sidebar-2" }) else {
+            throw Failure(description: "Missing restored tab")
+        }
+        check(dormant.session.isRestoredTab && dormant.session.threadID == nil, "offscreen restored tab has no writer")
+        dormant.session.loadRestoredPreview()
+        try await wait("read-only overview preview") { dormant.session.messages.first?.text == "Preview sidebar-2" }
+        check(dormant.session.threadID == nil, "overview preview uses the shared project connection")
         let completeSnapshot = cold.snapshot
+        first.selectSlot(dormant.id)
+        first.selectSlot(dormant.id)
+        try await wait("selected dormant writer") { dormant.session.threadID == "sidebar-2" }
+        check(!dormant.session.isRestoredTab && first.selectedID == dormant.id, "click opens the restored tab at its original identity")
         try await stop(first)
 
         try resetPages()

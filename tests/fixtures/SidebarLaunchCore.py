@@ -48,6 +48,9 @@ for line in sys.stdin:
     response = {"result": {}}
     if method == "thread/list":
         response = page(params)
+    elif method == "thread/items/list":
+        item = {"id": "preview", "type": "agentMessage", "text": "Preview " + params["threadId"]}
+        response = {"result": {"data": [{"turnId": "turn", "item": item}], "nextCursor": None}}
     elif method in ("thread/resume", "thread/read"):
         index = int(params["threadId"].split("-")[-1])
         response = {"result": {"thread": dict(row(index), turns=[]), "model": "fixture-model"}}
