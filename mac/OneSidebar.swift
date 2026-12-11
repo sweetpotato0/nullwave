@@ -7,7 +7,7 @@ enum SidebarEntry: Identifiable {
 
     @MainActor var id: String {
         switch self {
-        case .live(let slot): return slot.session.threadID ?? slot.id.uuidString
+        case .live(let slot): return slot.sidebarID
         case .saved(let row): return row.id
         }
     }
@@ -124,8 +124,7 @@ struct OneSidebar: View {
     }
 
     private func entries(_ owner: Workspace) -> [SidebarEntry] {
-        let ids = Set(owner.slots.compactMap(\.nativeID))
-        return owner.slots.map(SidebarEntry.live) + owner.history.filter { !ids.contains($0.id) }.map(SidebarEntry.saved)
+        owner.sidebarEntries ?? []
     }
 
     private func title(_ entry: SidebarEntry, _ owner: Workspace) -> String {
@@ -140,8 +139,8 @@ struct OneSidebar: View {
         case .saved(let thread):
             return (thread.model ?? "Codex", thread.updatedAt)
         case .live(let slot):
-            let model = slot.claude?.model ?? slot.session.model ?? slot.tool.title
-            let nativeDate = slot.session.threads.first { $0.id == slot.session.threadID }?.updatedAt
+            let model = slot.claude?.model ?? slot.session.model ?? slot.threadSummary?.model ?? slot.tool.title
+            let nativeDate = slot.threadSummary?.updatedAt
             return (model, slot.claude?.lastUpdatedAt ?? nativeDate ?? slot.terminal?.createdAt)
         }
     }
@@ -185,6 +184,18 @@ struct OneSidebar: View {
                 SidebarFilesRow(branch: shelf.branch(for: owner), scale: scale, selected: current && filesOpen) {
                     shelf.activate(owner); onFiles()
                 }
+                if owner.sidebarEntriesAreLoading {
+                    HStack(spacing: 7) {
+                        ProgressView().controlSize(.small)
+                        Text("正在读取会话列表…")
+                    }.font(.caption).foregroundStyle(NWInk.muted).padding(.leading, 27).padding(.vertical, 6)
+                }
+                if let problem = owner.sidebarLoadError {
+                    Button { owner.refreshHistory() } label: {
+                        Label("会话列表读取失败，重试", systemImage: "arrow.clockwise")
+                    }.buttonStyle(.plain).font(.caption).foregroundStyle(NWInk.amber)
+                        .padding(.leading, 27).padding(.vertical, 5).help(problem)
+                }
                 ForEach(rows) { entry in session(entry, owner) }
             }
         }
@@ -213,7 +224,8 @@ struct OneSidebar: View {
                 }
             }
         case .saved:
-            selected = false; selectedTool = .codex; state = "历史"; statusColor = NWInk.muted
+            selected = owner === shelf.current && !filesOpen && owner.sidebarSelectedID == entry.id
+            selectedTool = .codex; state = "历史"; statusColor = NWInk.muted
         }
         return Button {
             shelf.activate(owner)

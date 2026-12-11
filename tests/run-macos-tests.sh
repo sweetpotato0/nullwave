@@ -4,8 +4,10 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 case "${1:-}" in
     file-preview) tests=("$repo/tests/FileSelectionTests.swift" "$repo/tests/FileImagePreviewTests.swift") ;;
     markdown-first-frame) tests=("$repo/tests/MarkdownFirstFrameTests.swift") ;;
-    *) echo "Usage: $0 {file-preview|markdown-first-frame} [arguments ...]" >&2; exit 2 ;;
+    sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
+    *) echo "Usage: $0 {file-preview|markdown-first-frame|sidebar-launch} [arguments ...]" >&2; exit 2 ;;
 esac
+suite="$1"
 shift
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
@@ -18,6 +20,17 @@ for file in "$repo"/mac/*.swift; do
         sources+=("$file")
     fi
 done
+executable="$stage/test"
+if [[ "$suite" == sidebar-launch ]]; then
+    contents="$stage/SidebarTests.app/Contents"
+    executable="$contents/MacOS/Nullwave"
+    mkdir -p "$contents/MacOS" "$stage/codex" "$stage/claude"
+    cp "$repo/mac/Info.plist" "$contents/Info.plist"
+    /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.sidebar' "$contents/Info.plist"
+    install -m 755 "$repo/tests/fixtures/SidebarLaunchCore.py" "$contents/MacOS/workbench-core"
+    export CODEX_HOME="$stage/codex" CLAUDE_CONFIG_DIR="$stage/claude"
+    set -- "$stage" "$@"
+fi
 xcrun swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
-    "${sources[@]}" "${tests[@]}" -o "$stage/test"
-"$stage/test" "$@"
+    "${sources[@]}" "${tests[@]}" -o "$executable"
+"$executable" "$@"

@@ -25,15 +25,17 @@ struct WorkspaceSlot: Identifiable {
             let name = terminal.tool == .shell ? terminal.shellName : terminal.tool.title
             return sequence == 1 ? name : "\(name) · \(sequence)"
         }
-        let summary = session.threads.first { $0.id == session.threadID } ?? target
-        if let name = summary?.title, name != "新会话" { return name }
+        if let name = threadSummary?.title, name != "新会话" { return name }
         if let prompt = session.messages.first(where: { $0.role == "user" }) {
             return String(prompt.text.prefix(60))
         }
         return "新会话 \(sequence)"
     }
 
+    var threadSummary: SessionThread? { session.threads.first { $0.id == session.threadID } ?? target }
     var nativeID: String? { session.threadID ?? target?.id }
+    // A newly created slot keeps its UUID when its first native ID arrives.
+    var sidebarID: String { target?.id ?? id.uuidString }
     var conversationID: String? { claude?.sessionID ?? nativeID }
 
     var canClose: Bool { claude.map { !$0.isRunning } ?? (terminal != nil || session.canNavigate) }
@@ -61,6 +63,9 @@ final class Workspace: ObservableObject {
     private var closing: [UUID: AnyCancellable] = [:]
     private var sequence = 0
     private var pendingRestore: SavedProject?
+    @Published private var historyIndex: [SessionThread]?
+    private var historyStamp: CodexHistoryStamp?
+    private var requestedStamp: CodexHistoryStamp?
     private var previousNativeSelection: String?
     private var uiUpdateScheduled = false
 
@@ -79,14 +84,49 @@ final class Workspace: ObservableObject {
     }
 
     init() {
-        browser.historyDidLoad = { [weak self] rows in self?.restoreTabs(from: rows) }
+        browser.historyWillLoad = { [weak self] in self?.requestedStamp = CodexHistoryStamp.current() }
+        browser.historyDidLoad = { [weak self] rows in
+            guard let self else { return }
+            self.historyStamp = self.requestedStamp
+            self.restoreTabs(from: rows)
+            self.historyIndex = rows
+        }
         browserObserver = browser.objectWillChange.sink { [weak self] _ in
             self?.scheduleUIUpdate()
         }
     }
 
     var projectURL: URL? { browser.projectURL }
-    var history: [SessionThread] { browser.threads }
+    var history: [SessionThread] { historyIndex ?? [] }
+    var sidebarLoadError: String? {
+        browser.historyLoadError ?? (browser.phase == .failed ? browser.errorMessage : nil)
+    }
+    var sidebarEntriesAreLoading: Bool { historyIndex == nil && sidebarLoadError == nil }
+    var sidebarSelectedID: String? { selectedSlot?.sidebarID ?? pendingRestore?.selectedThread }
+
+    /// Cached and connected rows use the same IDs and the same tab order.
+    /// A nil list keeps a cold launch from presenting a terminal-only subset.
+    var sidebarEntries: [SidebarEntry]? {
+        var entries = slots.map(SidebarEntry.live)
+        guard let historyIndex else { return sidebarLoadError == nil ? nil : entries }
+        var openIDs = Set(slots.compactMap(\.nativeID))
+        if let saved = pendingRestore {
+            let byID = Dictionary(historyIndex.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for id in saved.threads {
+                if let row = byID[id], openIDs.insert(id).inserted { entries.append(.saved(row)) }
+            }
+            if let order = saved.tabOrder {
+                let ranks = Self.tabRanks(order)
+                entries.sort { ranks[$0.id, default: .max] < ranks[$1.id, default: .max] }
+            }
+        }
+        entries.append(contentsOf: historyIndex.lazy.filter { !openIDs.contains($0.id) }.map(SidebarEntry.saved))
+        return entries
+    }
+
+    private static func tabRanks(_ order: [String]) -> [String: Int] {
+        Dictionary(order.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
+    }
     var selectedSlot: WorkspaceSlot? { slots.first { $0.id == selectedID } }
     var session: Session { selectedSlot?.session ?? browser }
     var canChangeProject: Bool { browser.canNavigate && slots.allSatisfy(\.canClose) }
@@ -115,10 +155,13 @@ final class Workspace: ObservableObject {
                             selectedThread: selectedSlot?.isNativeCodex == true ? selected.flatMap { ids.contains($0) ? $0 : nil } : (selectedSlot == nil ? pendingRestore?.selectedThread : nil),
                             terminals: terminals.isEmpty ? nil : terminals,
                             selectedTerminal: selectedSlot.flatMap { $0.isNativeCodex ? nil : $0.id },
-                            tabOrder: pendingRestore?.tabOrder ?? order)
+                            tabOrder: pendingRestore?.tabOrder ?? order,
+                            historyIndex: historyIndex,
+                            historyHome: CodexHistoryStamp.home.path, historyStamp: historyStamp)
     }
 
-    func prepareRestoration(_ saved: SavedProject) {
+    func prepareRestoration(_ saved: SavedProject, stamp: CodexHistoryStamp?) {
+        guard projectURL?.path == URL(fileURLWithPath: saved.path).standardizedFileURL.resolvingSymlinksInPath().path else { return }
         for spec in saved.terminals ?? [] where !slots.contains(where: { $0.id == spec.id }) {
             if spec.tool == .claude, spec.presentation != .console, let id = spec.sessionID, UUID(uuidString: id) != nil {
                 restoreClaudeTranscript(spec, sessionID: id)
@@ -130,9 +173,16 @@ final class Workspace: ObservableObject {
             }
         }
         if let chosen = saved.selectedTerminal { selectSlot(chosen) }
-        guard !saved.threads.isEmpty else { return }
-        objectWillChange.send()
-        pendingRestore = saved
+        if saved.historyHome == CodexHistoryStamp.home.path, let stamp, saved.historyStamp == stamp,
+           let index = saved.historyIndex,
+           Set(saved.threads).isSubset(of: Set(index.map(\.id))) {
+            historyStamp = stamp
+            historyIndex = index
+        }
+        if !saved.threads.isEmpty {
+            objectWillChange.send()
+            pendingRestore = saved
+        }
     }
 
     private func restoreTabs(from history: [SessionThread]) {
@@ -148,11 +198,11 @@ final class Workspace: ObservableObject {
             if let row = byID[id], opened.insert(id).inserted { openSlot(target: row, select: false) }
         }
         if let order = saved.tabOrder {
-            let ranks = Dictionary(order.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
-            slots.sort { ranks[$0.nativeID ?? $0.id.uuidString, default: .max] < ranks[$1.nativeID ?? $1.id.uuidString, default: .max] }
+            let ranks = Self.tabRanks(order)
+            slots.sort { ranks[$0.sidebarID, default: .max] < ranks[$1.sidebarID, default: .max] }
         }
         if !keepUserSelection, let chosen = saved.selectedThread {
-            selectedID = (slots.first { $0.nativeID == chosen } ?? slots.last)?.id
+            selectedID = slots.first { $0.nativeID == chosen }?.id
         }
     }
 
@@ -178,6 +228,7 @@ final class Workspace: ObservableObject {
         selectedID = nil
         sequence = 0
         pendingRestore = nil
+        historyIndex = nil
         previousNativeSelection = nil
         browser.openProject(next)
     }
@@ -189,7 +240,10 @@ final class Workspace: ObservableObject {
         refreshHistory()
     }
 
-    func refreshHistory() { browser.refreshThreads() }
+    func refreshHistory() {
+        if browser.phase == .failed, let projectURL { browser.openProject(projectURL) }
+        else { browser.refreshThreads() }
+    }
 
     func newThread() {
         guard canOpenThread else { return }
@@ -289,7 +343,8 @@ final class Workspace: ObservableObject {
             selectSlot(existing.id)
             return
         }
-        guard canOpenThread, let row = history.first(where: { $0.id == id }) else { return }
+        // Each native slot connects independently, including clicks on a restored index.
+        guard let row = history.first(where: { $0.id == id }) else { return }
         openSlot(target: row)
     }
 
@@ -318,6 +373,11 @@ final class Workspace: ObservableObject {
     func closeSlot(_ id: UUID) {
         guard let i = slots.firstIndex(where: { $0.id == id }), slots[i].canClose else { return }
         let slot = slots.remove(at: i)
+        if let id = slot.nativeID {
+            pendingRestore?.threads.removeAll { $0 == id }
+            if pendingRestore?.selectedThread == id { pendingRestore?.selectedThread = nil }
+        }
+        pendingRestore?.tabOrder?.removeAll { $0 == slot.sidebarID }
         if splitTerminalID == id { splitTerminalID = nil }
         initialActions[id] = nil
         closing[id] = nil

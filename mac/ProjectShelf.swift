@@ -8,6 +8,10 @@ struct SavedProject: Codable, Equatable {
     var terminals: [SavedTerminal]?
     var selectedTerminal: UUID?
     var tabOrder: [String]?
+    // Only complete, project-filtered thread/list results belong in this snapshot.
+    var historyIndex: [SessionThread]?
+    var historyHome: String?
+    var historyStamp: CodexHistoryStamp?
 }
 
 struct SavedTerminal: Codable, Equatable {
@@ -69,10 +73,12 @@ final class ProjectShelf: ObservableObject {
         func normalized(_ path: String) -> URL {
             URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
         }
+        // Inspect once, before launching any project's app-server can change the store.
+        let stamp = previous == nil ? nil : CodexHistoryStamp.current()
         if let url = explicitDirectory {
             open(url)
             if let workspace = selected, let saved = previous?.projects.first(where: { normalized($0.path) == workspace.projectURL }) {
-                workspace.prepareRestoration(saved)
+                workspace.prepareRestoration(saved, stamp: stamp)
             }
             return
         }
@@ -81,7 +87,7 @@ final class ProjectShelf: ObservableObject {
             let url = normalized(saved.path)
             guard !projects.contains(where: { $0.projectURL == url }) else { continue }
             open(url)
-            if current.projectURL == url { current.prepareRestoration(saved) }
+            if current.projectURL == url { current.prepareRestoration(saved, stamp: stamp) }
         }
         if let path = previous.selectedProject,
            let target = projects.first(where: { $0.projectURL == normalized(path) }) {

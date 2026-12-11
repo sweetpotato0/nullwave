@@ -229,7 +229,7 @@ private final class ProjectStarts: ObservableObject {
 }
 
 private struct Desktop: View {
-    @StateObject private var shelf = ProjectShelf()
+    @StateObject private var shelf = Self.launchShelf()
     @StateObject private var telemetry = OneTelemetry()
     @StateObject private var changes = GitChanges()
     @AppStorage("oneRestore") private var restore = true
@@ -245,7 +245,6 @@ private struct Desktop: View {
     @StateObject private var inspectorState = StationInspectorState()
     @State private var layer: Layer?
     @State private var sidebar = true
-    @State private var started = false
     @State private var drafts: [UUID: String] = [:]
     @State private var wheelProject: Workspace?
     @State private var wheelCenter: CGPoint = .zero
@@ -323,7 +322,7 @@ private struct Desktop: View {
         .background(WindowChrome()).ignoresSafeArea()
         .frame(minWidth: 800, minHeight: 510)
         .tint(NWInk.green).foregroundStyle(NWInk.text)
-        .onAppear { launch(); telemetry.start() }
+        .onAppear { telemetry.start() }
         .onDisappear { telemetry.stop() }
         .onChange(of: shelf.snapshot) { _ in shelf.save(enabled: restore) }
         .onChange(of: restore) { enabled in shelf.save(enabled: enabled) }
@@ -717,8 +716,9 @@ private struct Desktop: View {
         navigate(.terminal)
     }
 
-    private func launch() {
-        guard !started else { return }; started = true
+    @MainActor private static func launchShelf() -> ProjectShelf {
+        let shelf = ProjectShelf()
+        let restore = UserDefaults.standard.object(forKey: "oneRestore") as? Bool ?? true
         let args = ProcessInfo.processInfo.arguments
         let directory: URL?
         if let i = args.firstIndex(of: "--project"), args.indices.contains(i + 1) {
@@ -727,6 +727,7 @@ private struct Desktop: View {
             directory = nil
         }
         shelf.launch(explicitDirectory: directory, restoreEnabled: restore)
+        return shelf
     }
     private func chooseProject() { pickProject(startCodex: false) }
 

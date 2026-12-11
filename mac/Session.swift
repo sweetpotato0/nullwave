@@ -9,7 +9,7 @@ enum SessionPhase: String {
     case idle, connecting, ready, readOnly, running, waiting, failed
 }
 
-struct SessionThread: Identifiable {
+struct SessionThread: Identifiable, Codable, Equatable {
     let id: String
     var title: String
     let updatedAt: Date?
@@ -302,6 +302,8 @@ final class Session: ObservableObject {
     private var approvalItems = Set<String>()
     private var messageIndex: [String: Int] = [:]
     private var listRevision = 0
+    @Published private(set) var historyLoadError: String?
+    var historyWillLoad: (() -> Void)?
     var historyDidLoad: (([SessionThread]) -> Void)?
 
     func openProject(_ url: URL, destination: SessionDestination = .history) {
@@ -316,6 +318,7 @@ final class Session: ObservableObject {
         disconnect()
         projectURL = directory
         threads = []
+        historyLoadError = nil
         clearThread()
         phase = .connecting
         errorMessage = nil
@@ -414,6 +417,9 @@ final class Session: ObservableObject {
         guard connected, let path = projectURL?.path else { return }
         listRevision += 1
         let revision = listRevision
+        historyWillLoad?()
+        if let historyLoadError, errorMessage == historyLoadError { errorMessage = nil }
+        historyLoadError = nil
         var rows: [SessionThread] = []
         var seen = Set<String>()
         var cursors = Set<String>()
@@ -423,14 +429,21 @@ final class Session: ObservableObject {
             if let cursor { params["cursor"] = cursor }
             request("thread/list", params) { [weak self] result, problem in
                 guard let self, self.listRevision == revision else { return }
-                if let problem { self.errorMessage = problem; return }
-                for item in result?["data"] as? [Object] ?? [] {
+                guard problem == nil, let page = result?["data"] as? [Object] else {
+                    self.reportHistoryError(problem ?? "Codex 返回的会话列表不完整。")
+                    return
+                }
+                for item in page {
                     guard let cwd = item["cwd"] as? String,
                           URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath().path == path,
                           let summary = Self.summary(item), seen.insert(summary.id).inserted else { continue }
                     rows.append(summary)
                 }
-                if let next = result?["nextCursor"] as? String, cursors.insert(next).inserted {
+                if let cursor = result?["nextCursor"], !(cursor is NSNull) {
+                    guard let next = cursor as? String, !next.isEmpty, cursors.insert(next).inserted else {
+                        self.reportHistoryError("Codex 返回的分页游标无效或重复。")
+                        return
+                    }
                     readPage(next)
                 } else {
                     self.threads = rows
@@ -439,6 +452,11 @@ final class Session: ObservableObject {
             }
         }
         readPage(nil)
+    }
+
+    private func reportHistoryError(_ problem: String) {
+        historyLoadError = problem
+        errorMessage = problem
     }
 
     func newThread() { selectThread(nil) }
