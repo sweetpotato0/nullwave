@@ -121,12 +121,16 @@ struct CommandExecutionInfo: Equatable {
     }
 }
 
+struct AgentThreadTarget: Identifiable, Equatable {
+    let id: String
+    let path: String
+}
+
 struct SessionActivity: Equatable {
     var context = ""
     var output = ""
     var status = ""
-    var agentID: String? = nil
-    var agentPath: String? = nil
+    var agentTargets: [AgentThreadTarget] = []
     var exitCode: Int? = nil
     var command: CommandExecutionInfo? = nil
     var approvalBoundary = false
@@ -168,12 +172,22 @@ struct SessionActivity: Equatable {
         case "subAgentActivity":
             let kind = item["kind"] as? String ?? "started"
             title = ["started": "Started", "interacted": "Interacted with", "interrupted": "Interrupted", "completed": "Completed"][kind] ?? kind.capitalized
-            data.agentID = item["agentThreadId"] as? String
-            data.agentPath = item["agentPath"] as? String
+            let id = item["agentThreadId"] as? String ?? ""
+            let path = item["agentPath"] as? String ?? ""
+            if !id.isEmpty || !path.isEmpty {
+                data.agentTargets = [AgentThreadTarget(id: id, path: path.isEmpty ? id : path)]
+            }
             data.status = kind
         case "collabAgentToolCall":
             title = item["tool"] as? String ?? "Agent"
             let states = item["agentsStates"] as? [String: [String: Any]] ?? [:]
+            var seen = Set<String>()
+            let receivers = (item["receiverThreadIds"] as? [String] ?? []) + states.keys.sorted()
+            if !receivers.isEmpty {
+                data.agentTargets = receivers.filter { !$0.isEmpty && seen.insert($0).inserted }.map { id in
+                    AgentThreadTarget(id: id, path: states[id]?["agentPath"] as? String ?? id)
+                }
+            }
             let rows = states.sorted { $0.key < $1.key }.map { id, state in
                 [id, state["status"] as? String, state["message"] as? String].compactMap { $0 }.joined(separator: " · ")
             }
@@ -264,7 +278,10 @@ final class Session: ObservableObject {
     private let markdownWarmup = HistoryMarkdownWarmup()
     private var followTimer: Task<Void, Never>?
     private var followGeneration = 0
-    private var followReady = false
+    @Published private(set) var followReady = false
+    private weak var historySource: Session?
+    private var historyTransport: Session { historySource ?? self }
+    var canReadHistory: Bool { connected }
     private var legacyHistory = false
     // The recent page can change until the external writer finishes the turn.
     private var newestReadTurn: String?
@@ -459,7 +476,7 @@ final class Session: ObservableObject {
                 if let id, problem.localizedCaseInsensitiveContains("already has an active writer") {
                     self.threadID = id
                     self.phase = .readOnly
-                    self.readOccupiedThread(id, revision: revision)
+                    self.readOnlyThread(id, revision: revision)
                 } else if self.isReadOnly {
                     self.errorMessage = problem
                     self.phase = .readOnly
@@ -521,7 +538,7 @@ final class Session: ObservableObject {
     }
 
     private func scheduleFollow(after delay: Double = 1) {
-        guard transcriptVisible, connected, isReadOnly, phase == .readOnly, let id = threadID else { return }
+        guard transcriptVisible, historyTransport.connected, isReadOnly, phase == .readOnly, let id = threadID else { return }
         let stamp = followGeneration
         followTimer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -530,8 +547,8 @@ final class Session: ObservableObject {
         }
     }
 
-    private func readOccupiedThread(_ id: String, revision: Int) {
-        request("thread/read", ["threadId": id, "includeTurns": false]) { [weak self] result, problem in
+    private func readOnlyThread(_ id: String, revision: Int) {
+        historyTransport.request("thread/read", ["threadId": id, "includeTurns": false]) { [weak self] result, problem in
             guard let self, self.threadRevision == revision, self.threadID == id, self.isReadOnly else { return }
             if let thread = result?["thread"] as? Object, let summary = Self.summary(thread), summary.id == id {
                 self.applySummary(summary)
@@ -547,7 +564,7 @@ final class Session: ObservableObject {
     /// including its current items: the external client may still be updating them.
     private func readTurnChanges(_ id: String, revision: Int, stamp: Int) {
         func current() -> Bool {
-            connected && isReadOnly && threadID == id && threadRevision == revision && followGeneration == stamp
+            historyTransport.connected && isReadOnly && threadID == id && threadRevision == revision && followGeneration == stamp
         }
         func finish(_ problem: String? = nil) {
             guard current() else { return }
@@ -557,11 +574,11 @@ final class Session: ObservableObject {
             } else if errorMessage?.hasPrefix("无法同步会话记录：") == true {
                 errorMessage = nil
             }
-            followReady = true
+            if !followReady { followReady = true }
             scheduleFollow(after: problem == nil ? 1 : 3)
         }
         func readLegacy() {
-            request("thread/read", ["threadId": id, "includeTurns": true]) { [weak self] result, error in
+            historyTransport.request("thread/read", ["threadId": id, "includeTurns": true]) { [weak self] result, error in
                 guard let self, current() else { return }
                 if let thread = result?["thread"] as? Object, thread["id"] as? String == id, let turns = thread["turns"] as? [Object] {
                     self.replaceReadTurns(turns, preservingPrefix: false)
@@ -575,7 +592,7 @@ final class Session: ObservableObject {
         func page(_ cursor: String?) {
             var params: Object = ["threadId": id, "itemsView": "full", "sortDirection": "desc", "limit": newestReadTurn == nil ? 20 : 4]
             if let cursor { params["cursor"] = cursor }
-            request("thread/turns/list", params) { [weak self] result, error in
+            historyTransport.request("thread/turns/list", params) { [weak self] result, error in
                 guard let self, current() else { return }
                 guard let turns = result?["data"] as? [Object] else {
                     if cursor == nil, let error, error.localizedCaseInsensitiveContains("method not found")
@@ -1133,24 +1150,28 @@ final class Session: ObservableObject {
         upsert(Self.interruption(id))
     }
 
-    func isCurrentTurn(messageID: String) -> Bool {
-        activeTurn.map { messageID.hasPrefix($0 + ":") } ?? false
-    }
-
-    func childCommands(for messageID: String, completion: @escaping ([SessionMessage]?) -> Void) {
-        guard connected, let i = messageIndex[messageID], let child = messages[i].activity?.agentID else {
-            completion(nil); return
+    /// A separate read cursor shares the parent's connection without resuming the child or taking its writer.
+    func watchChild(_ requestedID: String, path: String, via parent: Session) {
+        threadRevision += 1
+        clearThread()
+        errorMessage = nil
+        historySource = parent
+        projectURL = parent.projectURL
+        var id = requestedID
+        if id.isEmpty {
+            let matching = Set(parent.messages.flatMap { $0.activity?.agentTargets ?? [] }
+                .filter { $0.path == path && !$0.id.isEmpty }.map(\.id))
+            guard matching.count == 1, let match = matching.first else {
+                fail("这条活动没有可读取的子代理会话 ID。")
+                return
+            }
+            id = match
         }
-        let revision = threadRevision
-        request("thread/items/list", ["threadId": child, "sortDirection": "desc", "limit": 24]) { [weak self] result, _ in
-            guard self?.threadRevision == revision, let rows = result?["data"] as? [Object] else { completion(nil); return }
-            completion(rows.reversed().compactMap { row in
-                guard let item = row["item"] as? Object, let id = item["id"] as? String,
-                      item["type"] as? String == "commandExecution" else { return nil }
-                let turn = row["turnId"] as? String ?? id
-                return SessionActivity.message(item, key: child + ":" + turn + ":" + id, turn: turn)
-            })
-        }
+        guard parent.connected else { fail("Codex 连接已断开。"); return }
+        threadID = id
+        phase = .readOnly
+        setTranscriptVisible(true)
+        readOnlyThread(id, revision: threadRevision)
     }
 
     private static func project(_ item: Object, turn: String, previous: SessionActivity? = nil) -> SessionMessage? {

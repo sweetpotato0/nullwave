@@ -74,6 +74,14 @@ private enum FileBrowserIO {
         return fd
     }
 
+    static func isDirectory(_ root: URL, _ relative: String) throws -> Bool {
+        let fd = try descriptor(root, relative, directory: relative.isEmpty)
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return (info.st_mode & S_IFMT) == S_IFDIR
+    }
+
     static func children(_ root: URL, _ relative: String) throws -> [FileEntry] {
         let fd = try descriptor(root, relative, directory: true)
         guard let dir = fdopendir(fd) else {
@@ -269,6 +277,7 @@ final class FileBrowserState: ObservableObject {
     @Published var saving = false
     @Published var saveError: String?
     @Published var showingDiff = false
+    @Published fileprivate var pendingLink: TranscriptFileRequest?
     var original = ""
     var selectedDiffID: ChangedFile.ID?
     private(set) var root: URL?
@@ -277,6 +286,25 @@ final class FileBrowserState: ObservableObject {
     private var loading: Set<String> = []
     private var generation = UUID()
     private var selectionRevision = UUID()
+
+    func requestOpen(_ link: TranscriptFileLink) {
+        pendingLink = TranscriptFileRequest(link: link)
+    }
+
+    fileprivate func revealFile(_ path: String, root: URL) {
+        if self.root != root || (!scope.isEmpty && !path.hasPrefix(scope + "/")) {
+            browse("", root: root)
+        }
+        var parent = scope
+        let relative = scope.isEmpty ? path[...] : path.dropFirst(scope.count + 1)
+        for part in relative.split(separator: "/").dropLast() {
+            parent = parent.isEmpty ? String(part) : parent + "/" + part
+            expanded.insert(parent)
+            if children[parent] == nil { load(parent, root: root) }
+        }
+        updateRows()
+        select(path, root: root)
+    }
 
     func browse(_ directory: String, root: URL) {
         self.root = root
@@ -295,7 +323,7 @@ final class FileBrowserState: ObservableObject {
         }
         load(scope, root: root)
         for dir in expanded { load(dir, root: root) }
-        if let path = selection, draft == nil { select(path, root: root) }
+        if let path = selection, draft == nil { select(path, root: root, reload: true) }
     }
 
     private func load(_ path: String, root: URL) {
@@ -343,8 +371,8 @@ final class FileBrowserState: ObservableObject {
         }
     }
 
-    func select(_ path: String, root: URL) {
-        guard !(selection == path && reading) else { return }
+    func select(_ path: String, root: URL, reload: Bool = false) {
+        guard reload || !(selection == path && reading) else { return }
         if selection == path, let cached = previewCache[path] {
             reading = false
             error = nil
@@ -393,6 +421,11 @@ struct OneFiles: View {
     @OneTypographyPreference private var typography
     @StateObject private var browser: FileBrowserState
     private let referenceTarget: String
+    private let showsTree: Bool
+    @State private var linkedDirectory = false
+    @State private var linkedPath: String?
+    @State private var linkFocus: TranscriptFileRequest?
+    @State private var linkError: String?
     @AppStorage("nullwave.indexZoomPercent") private var indexZoom = 100
     @AppStorage("nullwave.fileTreeWidth") private var desiredTreeWidth = 211.0
     @State private var copied = false
@@ -426,13 +459,14 @@ struct OneFiles: View {
     private var palette: FileSyntaxPalette { FileSyntaxPalette(theme) }
     private var fileMuted: Color { palette.muted }
 
-    @MainActor init(project: URL, changes: GitChanges, browser: FileBrowserState? = nil, referenceTarget: String = "Codex",
+    @MainActor init(project: URL, changes: GitChanges, browser: FileBrowserState? = nil, referenceTarget: String = "Codex", showsTree: Bool = true,
                     onClose: @escaping () -> Void, onReference: @escaping (String) -> Void,
                     onReferenceRange: ((String, Int, Int) -> Void)? = nil) {
         _browser = StateObject(wrappedValue: browser ?? FileBrowserState())
         self.project = project
         self.changes = changes
         self.referenceTarget = referenceTarget
+        self.showsTree = showsTree
         self.onClose = onClose
         self.onReference = onReference
         self.onReferenceRange = onReferenceRange
@@ -451,15 +485,17 @@ struct OneFiles: View {
             let maximum = max(minimum, min(410, box.size.width * 0.49, box.size.width - 306))
             let treeWidth = min(maximum, max(minimum, CGFloat(desiredTreeWidth)))
             HStack(spacing: 0) {
-                VStack(spacing: 0) {
-                    filesHeader
-                    index(height: box.size.height - 44)
-                }.frame(width: treeWidth)
-                    .background(OneStyle.sidebar(theme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                StationColumnDivider(width: $desiredTreeWidth, visibleWidth: treeWidth, limits: minimum...maximum,
-                                     defaultWidth: 211, label: "文件目录宽度")
-                document(width: max(1, box.size.width - treeWidth - 8))
+                if showsTree || linkedDirectory {
+                    VStack(spacing: 0) {
+                        filesHeader
+                        index(height: box.size.height - 44)
+                    }.frame(width: treeWidth)
+                        .background(OneStyle.sidebar(theme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    StationColumnDivider(width: $desiredTreeWidth, visibleWidth: treeWidth, limits: minimum...maximum,
+                                         defaultWidth: 211, label: "文件目录宽度")
+                }
+                document(width: max(1, box.size.width - (showsTree || linkedDirectory ? treeWidth + 8 : 0)))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(OneStyle.background(theme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -485,7 +521,18 @@ struct OneFiles: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refresh()
         }
-        .onChange(of: path) { _ in markdownSource = false; copied = false; editorSelection = nil }
+        .onChange(of: path) { current in
+            if linkedPath != current { linkedPath = nil; linkFocus = nil }
+            markdownSource = linkFocus?.link.location != nil
+            copied = false
+            editorSelection = nil
+        }
+        .task(id: browser.pendingLink?.id) {
+            if let request = browser.pendingLink { await openReference(request) }
+        }
+        .onChange(of: browser.saving) { saving in
+            if !saving, let request = browser.pendingLink { browser.requestOpen(request.link) }
+        }
         .onChange(of: browser.draft != nil) { editing in if !editing { editorSelection = nil } }
         .onDisappear { copyFeedback?.cancel() }
         .task(id: project) {
@@ -507,6 +554,40 @@ struct OneFiles: View {
                 browser.saveError = nil
                 action?()
             }
+        }
+    }
+
+    @MainActor private func openReference(_ request: TranscriptFileRequest) async {
+        guard !browser.saving else { return }
+        let root = project
+        let target = await Task.detached(priority: .userInitiated) {
+            Result { () -> (String, Bool) in
+                let path = try request.link.relativePath(in: root)
+                return (path, try FileBrowserIO.isDirectory(root, path))
+            }
+        }.value
+        guard !Task.isCancelled, browser.pendingLink?.id == request.id else { return }
+        browser.pendingLink = nil
+        switch target {
+        case .failure(let error):
+            linkError = request.link.path + " · " + error.localizedDescription
+        case .success(let (path, directory)):
+            linkError = nil
+            let open = {
+                rootOpen = true
+                filesOpen = true
+                gitOpen = false
+                browser.showingDiff = false
+                linkedDirectory = directory
+                if path.split(separator: "/").contains(where: { $0.hasPrefix(".") }) { includeHidden = true }
+                linkedPath = path
+                linkFocus = request
+                markdownSource = request.link.location != nil
+                if directory { browse(path) }
+                else if browser.draft == nil { browser.revealFile(path, root: root) }
+            }
+            if !directory, browser.selection == path, browser.draft != nil { open() }
+            else { navigate(open) }
         }
     }
 
@@ -705,6 +786,13 @@ struct OneFiles: View {
                 }.padding(.horizontal, 9).padding(.bottom, 7)
             }
             Capsule().fill(NWInk.edge).frame(height: 1).padding(.horizontal, 8)
+            if let linkError {
+                HStack {
+                    Text(verbatim: linkError).foregroundColor(palette.yellow).textSelection(.enabled)
+                    Spacer()
+                    tool("xmark", "收起文件引用提示") { self.linkError = nil }
+                }.font(.caption).padding(8)
+            }
             preview.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -789,6 +877,8 @@ struct OneFiles: View {
 
     private func navigate(_ action: @escaping () -> Void) {
         guard !browser.saving else { return }
+        browser.pendingLink = nil
+        linkError = nil
         if let draft = browser.draft, draft != browser.original { pendingAction = action; askDiscard = true }
         else { browser.draft = nil; browser.saveError = nil; action() }
     }
@@ -1023,7 +1113,7 @@ struct OneFiles: View {
                 }
                 FileEditor(text: Binding(get: { browser.draft ?? "" }, set: { browser.draft = $0 }), typography: typography,
                            size: fileSize, wrap: wrap, tabSize: tabSize, textColor: NSColor(palette.text), path: browser.selection ?? "",
-                           syntaxTheme: theme, editable: !browser.saving,
+                           syntaxTheme: theme, editable: !browser.saving, linkFocus: linkFocus,
                            onSelectionChange: { selection in
                                editorSelection = selection.length > 0 ? selection : nil
                            })
@@ -1072,7 +1162,7 @@ struct OneFiles: View {
         else if browser.reading { ProgressView().controlSize(.small) }
         else if let error = browser.error { Text(error).foregroundColor(fileMuted).padding() }
         else if markdown && !markdownSource { MarkdownFilePreview(text: browser.preview, size: fileSize, wrap: wrap, typography: typography) }
-        else { FileCodeView(lines: browser.code, diff: false, wrap: wrap, size: fileSize, typography: typography, palette: palette) }
+        else { FileCodeView(lines: browser.code, diff: false, wrap: wrap, size: fileSize, typography: typography, palette: palette, linkFocus: linkFocus) }
     }
     private func hint(_ label: String) -> some View {
         Text(label).font(.system(size: 12)).foregroundColor(fileMuted)
@@ -1098,29 +1188,44 @@ private struct FileCodeView: View {
     let size: CGFloat
     let typography: TerminalTypography
     let palette: FileSyntaxPalette
+    var linkFocus: TranscriptFileRequest? = nil
     var body: some View {
         let gutter = max(36, CGFloat(String(lines.count).count + 2) * size * 0.62)
         let rowHeight = typography.lineHeight(size: size)
         let gap = typography.lineSpacing(size: size)
+        let location = linkFocus?.link.location
+        let focusRow = location.map { min($0.line, lines.count) }
+        let lastRow = location.map { min($0.endLine, lines.count) }
         GeometryReader { box in
-            ScrollView(wrap ? [.vertical] : [.horizontal, .vertical]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(lines.indices, id: \.self) { i in
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            if !diff {
-                                Text("\(i + 1)").font(typography.font(size: size * 0.79))
-                                    .foregroundColor(palette.muted.opacity(0.8)).frame(width: gutter, alignment: .trailing)
+            ScrollViewReader { scroll in
+                ScrollView(wrap ? [.vertical] : [.horizontal, .vertical]) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(lines.indices, id: \.self) { i in
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                if !diff {
+                                    Text("\(i + 1)").font(typography.font(size: size * 0.79))
+                                        .foregroundColor(palette.muted.opacity(0.8)).frame(width: gutter, alignment: .trailing)
+                                }
+                                Text(lines[i].attributed(palette))
+                                    .font(typography.font(size: size)).lineSpacing(gap).textSelection(.enabled)
+                                    .fixedSize(horizontal: !wrap, vertical: true)
+                                Spacer(minLength: 0)
+                            }.padding(.horizontal, diff ? 12 : 0).frame(minWidth: box.size.width, minHeight: rowHeight, alignment: .leading)
+                            .background {
+                                if let focusRow, let lastRow, (focusRow...lastRow).contains(i + 1) {
+                                    palette.blue.opacity(0.12)
+                                }
                             }
-                            Text(lines[i].attributed(palette))
-                                .font(typography.font(size: size)).lineSpacing(gap).textSelection(.enabled)
-                                .fixedSize(horizontal: !wrap, vertical: true)
-                            Spacer(minLength: 0)
-                        }.padding(.horizontal, diff ? 12 : 0).frame(minWidth: box.size.width, minHeight: rowHeight, alignment: .leading)
-                    }
-                }.padding(.vertical, 9)
-                    .background(alignment: .leading) {
-                        if !diff { Rectangle().fill(palette.muted.opacity(0.10)).frame(width: 1).padding(.leading, gutter + 5) }
-                    }
+                            .id(i)
+                        }
+                    }.padding(.vertical, 9)
+                        .background(alignment: .leading) {
+                            if !diff { Rectangle().fill(palette.muted.opacity(0.10)).frame(width: 1).padding(.leading, gutter + 5) }
+                        }
+                }
+                .task(id: linkFocus?.id) {
+                    if let focusRow, focusRow > 0 { scroll.scrollTo(focusRow - 1, anchor: .center) }
+                }
             }
         }
     }
@@ -1210,6 +1315,7 @@ struct FileEditor: NSViewRepresentable {
     let path: String
     let syntaxTheme: String
     let editable: Bool
+    var linkFocus: TranscriptFileRequest? = nil
     let onSelectionChange: (NSRange) -> Void
 
     final class Coordinator: NSObject, NSTextViewDelegate {
@@ -1222,6 +1328,7 @@ struct FileEditor: NSViewRepresentable {
         var appliedHighlightedText: String?
         var appliedPath: String?
         var appliedSyntaxTheme: String?
+        var appliedLinkFocus: UUID?
 
         init(_ owner: FileEditor) { self.owner = owner }
 
@@ -1288,6 +1395,14 @@ struct FileEditor: NSViewRepresentable {
         }
         let styleChanged = state.appliedTypography != typography || state.appliedSize != size || state.appliedColor != textColor || state.appliedTabSize != tabSize
         let syntaxChanged = state.appliedHighlightedText != text || state.appliedPath != path || state.appliedSyntaxTheme != syntaxTheme
+        defer {
+            if state.appliedLinkFocus != linkFocus?.id, let focus = linkFocus, let location = focus.link.location {
+                state.appliedLinkFocus = focus.id
+                let range = location.range(in: view.string)
+                view.setSelectedRange(range)
+                view.scrollRangeToVisible(range)
+            }
+        }
         guard replaced || styleChanged || syntaxChanged else { return }
         let font = typography.nsFont(size: size)
         let style = typography.paragraphStyle(size: size)

@@ -365,15 +365,18 @@ private struct Desktop: View {
                                      onReferenceRange: reference)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    OneTerminal(workspace: workspace, draft: draft, onNew: startThread, onOpen: chooseProject,
-                                onLaunchTool: launchTool, onStartPrompt: { prompt in
-                                    workspace.newCodexSession { $0.send(prompt) }
-                                }, onOpenRecent: { url in openProject(url) }, onStartDraft: { text in
-                                    projectStarts.start(in: workspace) { drafts[$0] = text }
-                                })
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(NWInk.edge).allowsHitTesting(false))
+                    ConversationInspector(workspace: workspace, changes: changes, files: inspectorState,
+                                          onReference: reference, onReferenceRange: reference) {
+                        OneTerminal(workspace: workspace, draft: draft, onNew: startThread, onOpen: chooseProject,
+                                    onLaunchTool: launchTool, onStartPrompt: { prompt in
+                                        workspace.newCodexSession { $0.send(prompt) }
+                                    }, onOpenRecent: { url in openProject(url) }, onStartDraft: { text in
+                                        projectStarts.start(in: workspace) { drafts[$0] = text }
+                                    })
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(NWInk.edge).allowsHitTesting(false))
+                    }
                 }
                 if splitVisible, let shell = workspace.splitTerminal {
                     StationResizeHandle(fraction: $splitFraction, available: space.size.height, limits: 0.22...0.59)

@@ -378,3 +378,26 @@ swiftc mac/OneMarkdown.swift tests/TerminalMarkdownTests.swift -o /tmp/nullwave-
 | 30 张表格 | 在 760 × 480 pt 的滚动区域首次加载和重新打开包含标题、编号和 30 张表的会话。 | 五项回归中的两次表格检查均通过，可见区域首帧已排版。 |
 
 运行 `tests/run-markdown-first-frame.sh` 可使用仓库内置样例复验，也可传入本地 Markdown 文件路径。流式分块测试使用追加与整段重新解析的结果作对照，覆盖围栏、表格分隔行、CRLF 和文本替换。
+
+## 32. 并排查看 Codex 子代理
+
+| 操作 | 验收结果 |
+| --- | --- |
+| 打开两个不同子代理 | 在 macOS 窗口依次点击两条真实子代理活动。右栏分别显示对应子代理的正文，左栏保留父会话。 |
+| 读取子会话 | 使用本机 Codex 0.177.1 的 `thread/read` 和 `thread/turns/list` 读取记录，与父会话共用连接。子代理阅读区域没有输入框。 |
+| 切换父会话 | 子栏打开时，点项目索引里的另一条父会话。右栏随选择关闭。 |
+
+## 33. 在会话右侧打开文件引用
+
+| 操作 | 验收结果 |
+| --- | --- |
+| 点击父会话的文件行号链接 | 点击 `Full.swift:21`，右侧的项目文件浏览器显示第 21 行 `static func main(){`。关闭后父会话仍可见。 |
+| 点击子代理回复中的文件 | 点击 `ToolTerminal.swift`，右侧切换至文件。关闭文件后回到刚才的子代理。 |
+| 解析不同链接格式 | 使用 Foundation 解析 Markdown，覆盖相对路径、绝对路径、`file://`、空格、行列和行范围。项目外路径交给文件浏览器提示，网页链接交给系统打开。 |
+
+窗口验收使用真实会话 `01a2618a-3ca7-7573-9fca-edc5764fbe32` 的活动记录，在独立 macOS 测试窗口中挂载生产用的项目索引、会话行、双栏和文件浏览器，执行按钮和鼠标点击。链接解析可在仓库根目录复验。
+
+```sh
+swiftc mac/TranscriptFileLink.swift tests/TranscriptFileLinkTests.swift -o /tmp/nullwave-file-links
+/tmp/nullwave-file-links
+```

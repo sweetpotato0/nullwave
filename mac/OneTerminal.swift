@@ -363,7 +363,7 @@ private struct LiveTerminal: View {
                         }
                         ForEach(TranscriptRow.project(session.messages)) { row in
                             switch row {
-                            case .message(let message): TerminalItem(message: message, session: session)
+                            case .message(let message): TerminalItem(message: message)
                             case .commands(let commands): CommandSummaryRow(messages: commands)
                             }
                         }
@@ -580,14 +580,8 @@ struct TerminalItem: View {
     @Environment(\.nativeTerminalType) private var typography
     private var pointSize: CGFloat { typography.pointSize }
     let message: SessionMessage
-    var session: Session? = nil
     @AppStorage("oneTheme") private var theme = "Phosphor"
     @State private var expanded = false
-
-    init(message: SessionMessage, session: Session? = nil) {
-        self.message = message
-        self.session = session
-    }
 
     var body: some View {
         if message.role == "user" {
@@ -601,8 +595,8 @@ struct TerminalItem: View {
             .padding(.horizontal, 13).padding(.vertical, pointSize * 0.62)
             .background(TerminalInk.prompt, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(TerminalInk.blue.opacity(0.30)))
-        } else if let activity = message.activity, let path = activity.agentPath {
-            AgentActivityRow(message: message, path: path, session: session)
+        } else if let targets = message.activity?.agentTargets, !targets.isEmpty {
+            AgentActivityRow(title: message.text, targets: targets)
                 .padding(.leading, 3)
         } else if message.role == "tool", message.activity?.command != nil {
             CommandDetailRow(message: message).padding(.horizontal, 3)
@@ -672,64 +666,29 @@ struct TerminalItem: View {
 }
 
 private struct AgentActivityRow: View {
-    let message: SessionMessage
-    let path: String
-    let session: Session?
+    let title: String
+    let targets: [AgentThreadTarget]
+    @Environment(\.openChildThread) private var openChild
     @Environment(\.nativeTerminalType) private var typography
-    private var pointSize: CGFloat { typography.pointSize }
     @AppStorage("oneTheme") private var theme = "Phosphor"
-    @State private var shown = true
-    @State private var requested = false
-    @State private var commands: [SessionMessage] = []
-    @State private var unavailable = false
-    @State private var pending: UUID?
 
-    private var live: Bool {
-        guard let session else { return false }
-        return session.isCurrentTurn(messageID: message.id)
-    }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Button {
-                if commands.isEmpty && !requested { requested = true; shown = true }
-                else { shown.toggle() }
-            } label: {
-                HStack(spacing: 8) {
-                    Text("•").foregroundStyle(TerminalInk.cyan)
-                    Text(verbatim: message.text).foregroundStyle(TerminalInk.text)
-                    Text(verbatim: "`" + path + "`").underline().foregroundStyle(OneStyle.fileSwatches(theme)[1])
-                }
-            }.buttonStyle(.plain).accessibilityLabel(message.text + " " + path + "，查看执行详情")
-            if shown {
-                ForEach(commands) { command in TerminalItem(message: command).padding(.leading, pointSize * 2) }
-                if requested && commands.isEmpty && !live {
-                    Text(unavailable ? "当前无法读取子任务记录" : "暂无命令记录").font(typography.font(size: max(10, pointSize * 0.72))).foregroundStyle(.secondary)
-                        .padding(.leading, pointSize * 2)
-                }
-            }
-        }.font(typography.font(size: pointSize))
-            .task(id: Query(message: message.id, live: live, shown: shown, requested: requested)) {
-                guard let session, shown, live || requested || !commands.isEmpty else { return }
-                let token = UUID()
-                pending = nil
-                repeat {
-                    if pending == nil {
-                        pending = token
-                        session.childCommands(for: message.id) { records in
-                            guard pending == token else { return }
-                            pending = nil
-                            if let records { commands = records }
-                            unavailable = records == nil
-                        }
+            ForEach(targets, id: \.id) { target in
+                Button { openChild?(target.id, target.path) } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("•").foregroundStyle(TerminalInk.cyan)
+                        Text(verbatim: title).foregroundStyle(TerminalInk.text)
+                        Text(verbatim: target.path).underline().foregroundStyle(OneStyle.fileSwatches(theme)[1])
                     }
-                    if live { try? await Task.sleep(nanoseconds: 1_500_000_000) }
-                } while live && !Task.isCancelled
+                }
+                .accessibilityLabel(title + " " + target.path + "，查看子代理会话")
+                .help("在右侧查看 " + target.path)
             }
-    }
-
-    private struct Query: Equatable {
-        let message: String
-        let live, shown, requested: Bool
+        }
+        .font(typography.font(size: typography.pointSize))
+        .buttonStyle(.plain)
+        .disabled(openChild == nil)
     }
 }
 
@@ -1211,7 +1170,7 @@ private struct MatrixTranscriptPreview: View {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     if !transcriptMessages.isEmpty {
                         ForEach(transcriptMessages) { message in
-                            TerminalItem(message: message, session: slot?.isNativeCodex == true ? slot?.session : nil)
+                            TerminalItem(message: message)
                                 .environment(\.nativeTerminalType, previewTypography)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
