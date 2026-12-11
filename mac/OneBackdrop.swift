@@ -15,6 +15,8 @@ struct OneBackdrop: View {
         case "电影雷雨夜": return 24
         case "夏夜萤火": return 16
         case "深空星雨": return 12
+        case "极光脉冲": return 12
+        case "电路网格": return 14
         default: return 10
         }
     }
@@ -54,6 +56,8 @@ struct OneBackdrop: View {
             case "夏夜萤火": Self.fireflies(context, size, time)
             case "深空星雨": Self.stars(context, size, time)
             case "午夜窗影": Self.bokeh(context, size, time)
+            case "极光脉冲": Self.aurora(context, size, time)
+            case "电路网格": Self.circuit(context, size, time)
             default: break
             }
         }
@@ -151,6 +155,52 @@ struct OneBackdrop: View {
                                  y: size.height * noise(i, 1) + 6 * cos(time * 0.08 + offset * 9))
             let color = i.isMultiple(of: 3) ? Color(red: 0.85, green: 0.57, blue: 0.47) : Color(red: 0.50, green: 0.58, blue: 0.88)
             glow(context, at: center, radius: 12 + offset * 36, color: color, opacity: 0.10)
+        }
+    }
+
+    private static func aurora(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        let colors = [Color(red: 0.28, green: 0.92, blue: 0.76),
+                      Color(red: 0.38, green: 0.52, blue: 1.0),
+                      Color(red: 0.75, green: 0.38, blue: 0.92)]
+        for index in 0..<3 {
+            let phase = noise(index, 7) * .pi * 2
+            let baseline = size.height * (0.30 + CGFloat(index) * 0.20)
+            let amplitude = size.height * (0.06 + CGFloat(index) * 0.012)
+            var path = Path()
+            path.move(to: CGPoint(x: -20, y: baseline))
+            for column in stride(from: CGFloat(-20), through: size.width + 20, by: CGFloat(24)) {
+                let normalized = column / max(1, size.width)
+                let y = baseline + amplitude * sin(normalized * 7 + time * (0.12 + Double(index) * 0.04) + phase)
+                path.addLine(to: CGPoint(x: column, y: y))
+            }
+            context.stroke(path, with: .color(colors[index].opacity(0.08)), lineWidth: 18)
+            context.stroke(path, with: .color(colors[index].opacity(0.16)), lineWidth: 1.1)
+        }
+    }
+
+    private static func circuit(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        let grid = Color(red: 0.30, green: 0.76, blue: 0.88)
+        let step: CGFloat = 54
+        for x in stride(from: 0, through: size.width, by: step) {
+            var line = Path(); line.move(to: CGPoint(x: x, y: 0)); line.addLine(to: CGPoint(x: x, y: size.height))
+            context.stroke(line, with: .color(grid.opacity(0.045)), lineWidth: 0.55)
+        }
+        for y in stride(from: 0, through: size.height, by: step) {
+            var line = Path(); line.move(to: CGPoint(x: 0, y: y)); line.addLine(to: CGPoint(x: size.width, y: y))
+            context.stroke(line, with: .color(grid.opacity(0.045)), lineWidth: 0.55)
+        }
+        let count = max(8, min(32, Int(size.width * size.height / 90_000)))
+        for index in 0..<count {
+            let phase = noise(index, 12)
+            let x = size.width * noise(index, 13)
+            let y = size.height * noise(index, 14)
+            let pulse = 0.12 + 0.14 * (0.5 + 0.5 * sin(time * 1.4 + phase * 8))
+            context.fill(Path(ellipseIn: CGRect(x: x - 2, y: y - 2, width: 4, height: 4)),
+                         with: .color(grid.opacity(pulse)))
+            if index.isMultiple(of: 2) {
+                var trace = Path(); trace.move(to: CGPoint(x: x, y: y)); trace.addLine(to: CGPoint(x: x + step, y: y))
+                context.stroke(trace, with: .color(grid.opacity(0.10)), lineWidth: 0.9)
+            }
         }
     }
 }

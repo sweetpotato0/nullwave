@@ -23,6 +23,10 @@ struct FileSyntaxPalette {
         case "Rosé Pine": foreground = (0xe0def4, 0x908caa)
         case "Kanagawa Wave": foreground = (0xdcd7ba, 0x939383)
         case "Tokyo Night Night": foreground = (0xc0caf5, 0x8590b5)
+        case "One Dark": foreground = (0xabb2bf, 0x7f848e)
+        case "Solarized Dark": foreground = (0x839496, 0x657b83)
+        case "Material Ocean": foreground = (0xa6accd, 0x767c9e)
+        case "Ayu Mirage": foreground = (0xcbccc6, 0x707a8c)
         default: foreground = (0xcdd6f4, 0x9399b2)
         }
         text = OneStyle.ink(foreground.0); muted = OneStyle.ink(foreground.1)

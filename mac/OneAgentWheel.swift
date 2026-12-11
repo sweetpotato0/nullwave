@@ -19,9 +19,6 @@ struct OneToolGlyph: View {
     private var symbol: String {
         switch tool {
         case .claude: return "sun.max.fill"
-        // SF Symbols keep the tool marks consistent everywhere in the app.
-        // Codex uses the platform asterisk mark everywhere its identity is
-        // shown, which stays crisp at both sidebar and overview sizes.
         case .codex: return "asterisk"
         case .shell: return "terminal.fill"
         case .kimi: return "moon.stars.fill"
@@ -31,9 +28,36 @@ struct OneToolGlyph: View {
     }
 
     var body: some View {
-        Image(systemName: symbol).font(.system(size: size * 0.88, weight: .semibold))
-            .frame(width: size, height: size).foregroundStyle(Self.tint(for: tool)).accessibilityHidden(true)
+        Group {
+            if let image = Self.officialImage(for: tool) {
+                Image(nsImage: image)
+                    .resizable()
+                    .renderingMode(.template)
+                    .scaledToFit()
+                    .padding(size * 0.08)
+            } else {
+                Image(systemName: symbol)
+                    .font(.system(size: size * 0.88, weight: .semibold))
+            }
+        }
+        .frame(width: size, height: size)
+        .foregroundStyle(Self.tint(for: tool))
+        .accessibilityHidden(true)
     }
+
+    private static func officialImage(for tool: WorkbenchTool) -> NSImage? {
+        officialImages[tool]
+    }
+
+    private static let officialImages: [WorkbenchTool: NSImage] = {
+        [WorkbenchTool.codex, .claude].reduce(into: [WorkbenchTool: NSImage]()) { images, tool in
+            let name = tool == .codex ? "ToolIcons-codex" : "ToolIcons-claude"
+            guard let url = Bundle.main.url(forResource: name, withExtension: "svg"),
+                  let image = NSImage(contentsOf: url) else { return }
+            image.isTemplate = true
+            images[tool] = image
+        }
+    }()
 }
 
 private struct DialSector: Shape {

@@ -22,6 +22,8 @@ xcrun swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-ma
 install -m 644 mac/Info.plist "$contents/Info.plist"
 mkdir -p "$contents/Resources"
 install -m 644 mac/Resources/AppIcon.icns "$contents/Resources/AppIcon.icns"
+install -m 644 mac/Resources/ToolIcons-codex.svg "$contents/Resources/ToolIcons-codex.svg"
+install -m 644 mac/Resources/ToolIcons-claude.svg "$contents/Resources/ToolIcons-claude.svg"
 /usr/bin/ditto mac/Resources/FileSyntax "$contents/Resources/FileSyntax"
 /usr/bin/ditto mac/Resources/Terminal "$contents/Resources/Terminal"
 codesign --force --sign - "$contents/MacOS/workbench-core"

@@ -179,8 +179,10 @@ enum NullwavePreferences {
         guard !prefs.bool(forKey: "nullwave.preferencesImported") else { return }
         let legacy = prefs.persistentDomain(forName: "local.codexworkbench.desktop") ?? [:]
         for key in [TerminalTypography.familyKey, TerminalTypography.sizeKey, TerminalTypography.heightKey,
+                    TerminalTypography.weightKey, TerminalTypography.trackingKey,
                     "oneComposerCommandReturn", "oneComposerVim", "oneComposerSavedPresets", "onePinnedProjects",
-                    "oneProjectLocation", "oneModelRateOverrides", "oneRestore"] {
+                    "oneProjectLocation", "oneModelRateOverrides", "oneRestore",
+                    "nullwave.fileWordWrap", "nullwave.editorTabSize"] {
             if prefs.object(forKey: key) == nil, let value = legacy[key] { prefs.set(value, forKey: key) }
         }
         prefs.set(true, forKey: "nullwave.preferencesImported")

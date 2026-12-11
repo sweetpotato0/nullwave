@@ -402,7 +402,8 @@ struct OneFiles: View {
     @State private var filesOpen = true
     @State private var branch: String?
     @State private var includeHidden = false
-    @State private var wrap = true
+    @AppStorage("nullwave.fileWordWrap") private var wrap = true
+    @AppStorage("nullwave.editorTabSize") private var tabSize = 4
     @AppStorage("nullwave.filePreviewZoom") private var zoom = 100
     @State private var gitOpen = false
     @State private var pendingAction: (() -> Void)?
@@ -1021,7 +1022,7 @@ struct OneFiles: View {
                         .allowsHitTesting(false)
                 }
                 FileEditor(text: Binding(get: { browser.draft ?? "" }, set: { browser.draft = $0 }), typography: typography,
-                           size: fileSize, wrap: wrap, textColor: NSColor(palette.text), path: browser.selection ?? "",
+                           size: fileSize, wrap: wrap, tabSize: tabSize, textColor: NSColor(palette.text), path: browser.selection ?? "",
                            syntaxTheme: theme, editable: !browser.saving,
                            onSelectionChange: { selection in
                                editorSelection = selection.length > 0 ? selection : nil
@@ -1204,6 +1205,7 @@ struct FileEditor: NSViewRepresentable {
     let typography: TerminalTypography
     let size: CGFloat
     let wrap: Bool
+    let tabSize: Int
     let textColor: NSColor
     let path: String
     let syntaxTheme: String
@@ -1216,6 +1218,7 @@ struct FileEditor: NSViewRepresentable {
         var appliedSize: CGFloat?
         var appliedColor: NSColor?
         var appliedWrap: Bool?
+        var appliedTabSize: Int?
         var appliedHighlightedText: String?
         var appliedPath: String?
         var appliedSyntaxTheme: String?
@@ -1283,7 +1286,7 @@ struct FileEditor: NSViewRepresentable {
             view.string = text
             state.appliedHighlightedText = nil
         }
-        let styleChanged = state.appliedTypography != typography || state.appliedSize != size || state.appliedColor != textColor
+        let styleChanged = state.appliedTypography != typography || state.appliedSize != size || state.appliedColor != textColor || state.appliedTabSize != tabSize
         let syntaxChanged = state.appliedHighlightedText != text || state.appliedPath != path || state.appliedSyntaxTheme != syntaxTheme
         guard replaced || styleChanged || syntaxChanged else { return }
         let font = typography.nsFont(size: size)
@@ -1299,6 +1302,7 @@ struct FileEditor: NSViewRepresentable {
         state.appliedTypography = typography
         state.appliedSize = size
         state.appliedColor = textColor
+        state.appliedTabSize = tabSize
         state.appliedHighlightedText = text
         state.appliedPath = path
         state.appliedSyntaxTheme = syntaxTheme

@@ -97,6 +97,7 @@ struct OneTerminal: View {
         .foregroundStyle(TerminalInk.text)
         .environment(\.nativeTerminalType, typography)
         .lineSpacing(typography.lineSpacing(size: pointSize))
+        .tracking(typography.tracking)
     }
 
     private var pointSize: CGFloat { typography.pointSize }
@@ -591,7 +592,8 @@ struct TerminalItem: View {
         if message.role == "user" {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "chevron.right").font(.system(size: pointSize * 0.69, weight: .semibold)).foregroundStyle(TerminalInk.blue)
-                Text(verbatim: message.text).foregroundStyle(TerminalInk.text).textSelection(.enabled)
+                TerminalAnswer(source: message.text, blockMarkdown: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Spacer(minLength: 0)
             }
             .font(typography.font(size: pointSize))
@@ -732,6 +734,7 @@ private struct AgentActivityRow: View {
 // Full block Markdown can normalize list spacing, so keep the CLI's source line breaks.
 private struct TerminalAnswer: View {
     let source: String
+    var blockMarkdown = false
     @State private var rendered: AttributedString?
     @State private var renderedSource = ""
 
@@ -744,16 +747,18 @@ private struct TerminalAnswer: View {
         .task(id: source) {
             try? await Task.sleep(nanoseconds: 100_000_000)
             guard !Task.isCancelled, source.utf8.count <= 128 * 1024 else { return }
-            rendered = Self.style(source)
+            rendered = Self.style(source, blockMarkdown: blockMarkdown)
             renderedSource = source
         }
     }
 
-    static func style(_ source: String) -> AttributedString {
+    static func style(_ source: String, blockMarkdown: Bool = false) -> AttributedString {
         var output = AttributedString()
         var prose = ""
         var fence: (marker: Character, length: Int)?
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        let syntax: AttributedString.MarkdownParsingOptions.InterpretedSyntax =
+            blockMarkdown ? .full : .inlineOnlyPreservingWhitespace
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: syntax)
         func flushProse() {
             guard !prose.isEmpty else { return }
             var parsed = (try? AttributedString(markdown: prose, options: options)) ?? AttributedString(prose)
@@ -898,11 +903,32 @@ private struct TerminalEditor: NSViewRepresentable {
                     return
                 }
                 if flags.contains(.shift) || flags.contains(.option) {
-                    insertNewline(nil)
+                    insertComposerNewline()
                     return
                 }
             }
             super.keyDown(with: event)
+        }
+
+        private func insertComposerNewline() {
+            let continuation = numberedListContinuation()
+            insertText(continuation ?? "\n", replacementRange: selectedRange())
+        }
+
+        private func numberedListContinuation() -> String? {
+            let selection = selectedRange()
+            guard selection.length == 0 else { return nil }
+            let before = (string as NSString).substring(to: selection.location)
+            let lineStart = before.lastIndex(of: "\n").map { before.index(after: $0) } ?? before.startIndex
+            let line = String(before[lineStart...])
+            let indentation = line.prefix { $0 == " " || $0 == "\t" }
+            let body = line.dropFirst(indentation.count)
+            guard let dot = body.firstIndex(of: "."), dot > body.startIndex else { return nil }
+            let digits = body[..<dot]
+            guard digits.allSatisfy(\.isNumber), let number = Int(digits) else { return nil }
+            let afterDot = body.index(after: dot)..<body.endIndex
+            guard let first = body[afterDot].first, first == " " || first == "\t" else { return nil }
+            return "\n" + String(indentation) + "\(number + 1). "
         }
     }
 

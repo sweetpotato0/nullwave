@@ -18,6 +18,10 @@ enum OneStyle {
         .init(name: "Gruvbox Dark", bg: 0x282828, side: 0x232323, swatches: [0xd3869b, 0x83a598, 0xb8bb26, 0xfabd2f, 0xfb4934]),
         .init(name: "Rosé Pine", bg: 0x191724, side: 0x16141f, swatches: [0xc4a7e7, 0x9ccfd8, 0x31748f, 0xf6c177, 0xeb6f92]),
         .init(name: "Kanagawa Wave", bg: 0x1f1f28, side: 0x191922, swatches: [0x957fb8, 0x7e9cd8, 0x98bb6c, 0xe6c384, 0xe46876]),
+        .init(name: "One Dark", bg: 0x282c34, side: 0x21252b, swatches: [0xc678dd, 0x61afef, 0x98c379, 0xe5c07b, 0xe06c75]),
+        .init(name: "Solarized Dark", bg: 0x002b36, side: 0x073642, swatches: [0xd33682, 0x268bd2, 0x859900, 0xb58900, 0xdc322f]),
+        .init(name: "Material Ocean", bg: 0x0f111a, side: 0x171b2a, swatches: [0xc792ea, 0x82aaff, 0xc3e88d, 0xffcb6b, 0xff5370]),
+        .init(name: "Ayu Mirage", bg: 0x1f2430, side: 0x171b24, swatches: [0xd4bfff, 0x5ccfe6, 0xbae67e, 0xffcc66, 0xf28779]),
     ]
     static func ink(_ rgb: Int) -> Color {
         Color(.sRGB, red: Double((rgb >> 16) & 255) / 255,
@@ -188,7 +192,9 @@ struct OneSettings: View {
                 let options = [("电影雷雨夜", "bolt", "斜雨 · 滑落水珠 · 分叉闪电", OneStyle.ink(0x89b4fa)),
                                ("夏夜萤火", "sparkles", "有机慢游 · 微光尾迹", OneStyle.ink(0xf9e2af)),
                                ("深空星雨", "globe", "三层星海 · 暗星云 · 流星", OneStyle.ink(0xf5c2e7)),
-                               ("午夜窗影", "eye", "周边散景 · 护眼留白 · 流光掠窗", OneStyle.ink(0xfab387))]
+                               ("午夜窗影", "eye", "周边散景 · 护眼留白 · 流光掠窗", OneStyle.ink(0xfab387)),
+                               ("极光脉冲", "waveform.path.ecg", "柔和极光 · 慢速波纹 · 低对比度", OneStyle.ink(0x72dfdd)),
+                               ("电路网格", "point.3.connected.trianglepath.dotted", "细线网格 · 节点脉冲 · 科技感", OneStyle.ink(0x82aaff))]
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                     ForEach(options, id: \.0) { name, icon, detail, tint in
                         Button { backdrop = name } label: {
@@ -293,10 +299,16 @@ struct AppearanceTypography: View {
     @AppStorage(TerminalTypography.familyKey) private var family = ""
     @AppStorage(TerminalTypography.sizeKey) private var size = TerminalTypography.defaultSize
     @AppStorage(TerminalTypography.heightKey) private var height = TerminalTypography.defaultHeight
+    @AppStorage(TerminalTypography.weightKey) private var weight = TerminalTypography.defaultWeight
+    @AppStorage(TerminalTypography.trackingKey) private var tracking = TerminalTypography.defaultTracking
+    @AppStorage("nullwave.fileWordWrap") private var wordWrap = true
+    @AppStorage("nullwave.editorTabSize") private var tabSize = 4
     @State private var families: [TerminalTypography.Family] = []
     @State private var picking = false
     @State private var query = ""
-    private var typography: TerminalTypography { .init(family: family, size: size, lineHeight: height) }
+    private var typography: TerminalTypography {
+        .init(family: family, size: size, lineHeight: height, weight: weight, tracking: tracking)
+    }
     private var familyLabel: String {
         if family.isEmpty { return "系统默认（等宽）" }
         return families.first { $0.id == family }?.label ?? family
@@ -317,6 +329,10 @@ struct AppearanceTypography: View {
                     family = ""
                     size = TerminalTypography.defaultSize
                     height = TerminalTypography.defaultHeight
+                    weight = TerminalTypography.defaultWeight
+                    tracking = TerminalTypography.defaultTracking
+                    wordWrap = true
+                    tabSize = 4
                 }.controlSize(.small)
             }
             HStack {
@@ -347,6 +363,39 @@ struct AppearanceTypography: View {
                     Text(typography.heightMultiplier.formatted(.number.precision(.fractionLength(2))) + "×").monospacedDigit()
                 }.fixedSize().accessibilityLabel("行高").accessibilityValue(typography.heightMultiplier.formatted())
             }
+            HStack {
+                Text("字重")
+                Spacer()
+                Slider(value: $weight, in: TerminalTypography.weightRange, step: 0.05)
+                    .frame(width: 132)
+                Text(weightLabel).font(.system(size: 11, design: .monospaced)).frame(width: 48, alignment: .trailing)
+            }
+            HStack {
+                Text("字间距")
+                Spacer()
+                Slider(value: $tracking, in: TerminalTypography.trackingRange, step: 0.1)
+                    .frame(width: 132)
+                Text(String(format: "%+.1f", tracking)).font(.system(size: 11, design: .monospaced))
+                    .frame(width: 48, alignment: .trailing)
+            }
+            Divider()
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("文件自动换行")
+                    Text("在文件预览和编辑器中按窗口宽度折行").font(.system(size: 10)).foregroundStyle(NWInk.muted)
+                }
+                Spacer()
+                Toggle("文件自动换行", isOn: $wordWrap).labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
+            HStack {
+                Text("编辑器缩进")
+                Spacer()
+                Picker("编辑器缩进", selection: $tabSize) {
+                    Text("2 空格").tag(2)
+                    Text("4 空格").tag(4)
+                    Text("8 空格").tag(8)
+                }.labelsHidden().pickerStyle(.menu).frame(width: 92)
+            }
             Text(verbatim: "Codex › 你好，世界\nClaude › 字 A1  中  B2")
                 .font(typography.font(size: typography.pointSize))
                 .lineSpacing(typography.lineSpacing(size: typography.pointSize))
@@ -375,6 +424,14 @@ struct AppearanceTypography: View {
                 }
             }
         }.padding(12).frame(width: 300, height: 304)
+    }
+
+    private var weightLabel: String {
+        switch weight {
+        case ..<0.34: return "Light"
+        case 0.34..<0.67: return "Regular"
+        default: return "Semibold"
+        }
     }
 
     private func familyRow(id: String, label: String) -> some View {
