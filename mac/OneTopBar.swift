@@ -15,18 +15,12 @@ struct OneTopBar: View {
     var body: some View {
         GeometryReader { proxy in
             let width = proxy.size.width
-            let center = min(350, width * 0.31)
-            let side = (width - center) / 2
-            HStack(spacing: 0) {
+            CenteredStatusBar {
                 leading(width: width)
                     .padding(.leading, 76).padding(.trailing, 8)
-                    .frame(width: side, alignment: .leading)
                 session
-                    .frame(maxWidth: center)
-                    .frame(width: center)
                 trailing(width: width)
                     .padding(.leading, 8).padding(.trailing, 12)
-                    .frame(width: side, alignment: .trailing)
             }
             .frame(maxHeight: .infinity)
         }
@@ -48,23 +42,8 @@ struct OneTopBar: View {
 
     @ViewBuilder private var session: some View {
         if let slot = workspace.selectedSlot {
-            if slot.tool == .codex {
-                OneUsageBadge(session: slot.session, onDashboard: onDashboard,
-                              onPrompts: onPrompts, onHandoff: onHandoff,
-                              statusOverride: slot.terminal?.statusText,
-                              modelOverride: slot.terminal?.tool.title).id(slot.id)
-            } else {
-                HStack(spacing: 7) {
-                    OneToolGlyph(tool: slot.tool, size: 15)
-                    Text(verbatim: slot.claude?.model ?? slot.tool.title)
-                        .font(NWInk.mono(12, .semibold)).lineLimit(1).truncationMode(.middle)
-                    Text(verbatim: slot.terminal?.statusText ?? slot.claude?.statusText ?? "")
-                        .font(NWInk.mono(10)).foregroundStyle(NWInk.cyan)
-                }
-                .padding(.horizontal, 12).frame(height: 28)
-                .background(NWInk.cyan.opacity(0.055), in: Capsule())
-                .overlay(Capsule().strokeBorder(NWInk.cyan.opacity(0.3)))
-            }
+            WorkspaceSessionBadge(slot: slot, actions: SessionBadgeActions(onDashboard: onDashboard,
+                                                                          onPrompts: onPrompts, onHandoff: onHandoff))
         } else {
             HStack(spacing: 5) {
                 NullwaveMark().frame(width: 22, height: 22)
@@ -116,6 +95,24 @@ struct OneTopBar: View {
         .accessibilityLabel(action.title).accessibilityHint(action.shortcut)
         .accessibilityAddTraits(active ? .isSelected : [])
         .help(action.title + "  " + action.shortcut)
+    }
+}
+
+/// Keep the badge on the window midpoint and give it the space left by the wider toolbar.
+private struct CenteredStatusBar: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 3 else { return }
+        let leading = subviews[0], badge = subviews[1], trailing = subviews[2]
+        let reserved = max(leading.sizeThatFits(.unspecified).width, trailing.sizeThatFits(.unspecified).width)
+        let remaining = max(0, bounds.width - 2 * reserved)
+        leading.place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading, proposal: .unspecified)
+        badge.place(at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center,
+                    proposal: ProposedViewSize(width: remaining, height: bounds.height))
+        trailing.place(at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing, proposal: .unspecified)
     }
 }
 

@@ -1,0 +1,233 @@
+import AppKit
+import SwiftUI
+
+@MainActor private struct BadgeTestWindow: View {
+    @ObservedObject var workspace: Workspace
+    let actions: SessionBadgeActions
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                if let slot = workspace.selectedSlot { WorkspaceSessionBadge(slot: slot, actions: actions) }
+                Spacer()
+            }.frame(height: 49)
+            Color.black
+        }
+        .oneUsageOverlay(enabled: true)
+        .environment(\.accessibilityEnabled, true)
+    }
+}
+
+/// Invoked as workbench-core by the temporary app bundle, or directly as the test runner.
+@main @MainActor enum SessionBadgeTests {
+    private struct Failure: Error, CustomStringConvertible { let description: String }
+
+    nonisolated private static func serveCodex() throws {
+        typealias Packet = [String: Any]
+        let project = CommandLine.arguments.last!
+        let thread: Packet = ["id": "badge-thread", "name": "Badge fixture", "cwd": project,
+                              "model": "codex-badge-model", "turns": [], "status": ["type": "idle"]]
+        func emit(_ packet: Packet) throws {
+            var data = try JSONSerialization.data(withJSONObject: packet)
+            data.append(10)
+            FileHandle.standardOutput.write(data)
+        }
+        var turns = 0
+        while let line = readLine(), let packet = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Packet {
+            guard let method = packet["method"] as? String, let id = packet["id"] else { continue }
+            var result: Packet = [:]
+            switch method {
+            case "thread/list": result["data"] = [thread]
+            case "thread/start", "thread/resume", "thread/read":
+                result = ["thread": thread, "model": "codex-badge-model", "reasoningEffort": "high"]
+            case "turn/start":
+                turns += 1
+                result = ["turn": ["id": "badge-turn-\(turns)"]]
+            default: break
+            }
+            try emit(["id": id, "result": result])
+            if method == "turn/start" {
+                let initial = ["totalTokens": 765, "inputTokens": 700, "outputTokens": 65, "cachedInputTokens": 50]
+                let compacted = ["totalTokens": 150, "inputTokens": 130, "outputTokens": 20, "cachedInputTokens": 0]
+                let cumulative = turns == 1 ? initial : initial.merging(compacted, uniquingKeysWith: +)
+                try emit(["method": "thread/tokenUsage/updated", "params": ["threadId": "badge-thread",
+                          "tokenUsage": ["total": cumulative, "last": turns == 1 ? initial : compacted, "modelContextWindow": 1000]]])
+                try emit(["method": "turn/completed", "params": ["threadId": "badge-thread", "turn":
+                          ["id": "badge-turn-\(turns)", "status": "completed", "items": []] as Packet]])
+            }
+        }
+    }
+
+    private static func wait(_ condition: String, until ready: () -> Bool) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while !ready() {
+            if ProcessInfo.processInfo.systemUptime >= deadline { throw Failure(description: condition) }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    // SwiftUI's native accessibility nodes expose the AppKit selectors through Objective-C
+    // without adopting NSAccessibilityProtocol. Reading the window's own tree needs no AX permission.
+    private struct Element {
+        let object: NSObject
+        func attribute<T>(_ name: String) -> T? {
+            guard object.responds(to: NSSelectorFromString(name)) else { return nil }
+            return object.value(forKey: name) as? T
+        }
+        var id: String { attribute("accessibilityIdentifier") ?? "" }
+        var text: String {
+            ["accessibilityLabel", "accessibilityTitle", "accessibilityValue", "accessibilityValueDescription"].compactMap {
+                if let plain: String = attribute($0) { return plain }
+                return (attribute($0) as NSAttributedString?)?.string
+            }
+                .joined(separator: " ")
+        }
+        var frame: CGRect { (attribute("accessibilityFrame") as NSValue?)?.rectValue ?? .zero }
+        var tree: [Element] {
+            let children: [NSObject] = attribute("accessibilityChildren") ?? []
+            return [self] + children.flatMap { Element(object: $0).tree }
+        }
+    }
+
+    private static func checkWindow(stage: URL) async throws {
+        let project = stage.appendingPathComponent("badge-project", isDirectory: true).resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let workspace = Workspace()
+        var actions: [String] = []
+        let host = NSHostingView(rootView: BadgeTestWindow(workspace: workspace, actions: .init(
+            onDashboard: { actions.append("dashboard") }, onPrompts: { actions.append("prompts") },
+            onHandoff: { actions.append("handoff") })))
+        let window = NSWindow(contentRect: .init(x: 20, y: 30, width: 850, height: 540),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        window.isReleasedWhenClosed = false
+        window.level = .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
+        window.orderBack(nil)
+        defer {
+            workspace.browser.close()
+            for slot in workspace.slots { slot.session.close(); slot.claude?.close(); slot.terminal?.close() }
+            window.orderOut(nil)
+        }
+        func element(_ id: String) -> Element? { Element(object: host).tree.first { $0.id == id } }
+        func badge() -> Element? { element("session-status-badge") }
+        func card() -> Element? { element("session-status-details") }
+        func click(_ element: Element) {
+            let rect = element.frame
+            precondition(!rect.isEmpty)
+            let point = window.convertPoint(fromScreen: CGPoint(x: rect.midX, y: rect.midY))
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+                NSApp.postEvent(event, atStart: false)
+            }
+        }
+        func openCard(containing title: String) async throws -> Element {
+            try await wait("Missing \(title) badge") { badge()?.text.contains(title) == true && card() == nil }
+            click(badge()!)
+            try await wait("Could not open details for \(title)") { card()?.tree.contains { $0.text.contains(title) } == true }
+            return card()!
+        }
+
+        workspace.openProject(project)
+        try await wait("Project fixture did not initialize") { workspace.canOpenThread }
+        workspace.newThread()
+        try await wait("Native Codex did not connect") { workspace.session.canSend }
+        _ = try await openCard(containing: "codex-badge-model")
+        workspace.session.send("Fixture input")
+        try await wait("Codex usage did not update while details were open") {
+            workspace.session.canSend && badge()?.text.contains("765") == true && badge()?.text.contains("77%") == true
+                && card()?.tree.contains { $0.text.contains("77%") } == true
+        }
+        workspace.session.send("After compaction")
+        try await wait("Context bar must shrink when current context falls, even while cumulative usage increases") {
+            badge()?.text.contains("915") == true && badge()?.text.contains("上下文已占用 15%") == true
+                && card()?.tree.contains { $0.text.contains("15%") } == true
+        }
+        print("PASS context usage drops from 77% to 15% while cumulative tokens rise from 765 to 915")
+        let native = workspace.selectedID!
+        window.setContentSize(.init(width: 440, height: 520))
+        try await wait("Card does not fit the narrow window") {
+            guard let frame = card()?.frame, !frame.isEmpty else { return false }
+            return window.frame.contains(frame)
+        }
+        click(badge()!)
+        try await wait("Clicking the same badge must close its details") { card() == nil }
+        print("PASS native Codex opens, updates live, fits a narrow window and dismisses on a second click")
+
+        let claudeID = UUID().uuidString
+        let logs = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]!, isDirectory: true)
+            .appendingPathComponent("projects").appendingPathComponent("badge-fixture")
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let assistant: [String: Any] = ["type": "assistant", "cwd": project.path, "sessionId": claudeID,
+            "uuid": UUID().uuidString, "timestamp": "2026-01-01T00:00:00.000Z",
+            "message": ["id": "badge-message", "model": "claude-badge-model", "role": "assistant",
+                        "usage": ["input_tokens": 200, "output_tokens": 21, "cache_read_input_tokens": 0,
+                                  "cache_creation_input_tokens": 0], "content": [["type": "text", "text": "A fixture"]]]]
+        try JSONSerialization.data(withJSONObject: assistant).write(to: logs.appendingPathComponent(claudeID + ".jsonl"))
+        let restored = SavedTerminal(id: UUID(), tool: .claude, name: nil, sessionID: claudeID, presentation: .transcript)
+        workspace.prepareRestoration(.init(path: project.path, threads: [], selectedThread: nil,
+                                           terminals: [restored], selectedTerminal: restored.id), stamp: nil)
+        let claude = try await openCard(containing: "claude-badge-model")
+        precondition(claude.tree.contains { $0.text.contains("221") })
+        print("PASS restored Claude transcript displays its own model and token count")
+
+        for tool in WorkbenchTool.allCases {
+            let id = workspace.openTerminal(tool, restoring: true)!
+            workspace.selectSlot(id)
+            let terminal = workspace.selectedSlot!.terminal!
+            let title = tool == .shell ? terminal.shellName : tool.title
+            let details = try await openCard(containing: title)
+            let labels = details.tree.map(\.text)
+            precondition(badge()?.text.contains("上下文已占用") == false, "Unknown context must hide the meter")
+            precondition(!labels.contains { $0.contains("badge-model") || $0.contains("915") || $0.contains("221") },
+                         "Usage leaked into \(tool.title)")
+            if tool == .shell {
+                guard labels.contains(where: { $0.contains(terminal.projectURL.path) }) else {
+                    throw Failure(description: "Missing Shell directory \(terminal.projectURL.path). Fields \(labels)")
+                }
+                precondition(!labels.contains { $0.contains("Tokens") || $0.contains("花费") })
+                guard let handoff = details.tree.first(where: { $0.text == "交接" }) else { throw Failure(description: "Missing Shell handoff") }
+                click(handoff)
+                try await wait("Shell handoff did not route and dismiss") { actions == ["handoff"] && card() == nil }
+                _ = try await openCard(containing: title)
+            }
+            terminal.close()
+            try await wait("Terminal status did not update while its card was open") {
+                badge()?.text.contains(terminal.statusText) == true && card()?.tree.contains { $0.text.contains(terminal.statusText) } == true
+            }
+            print("PASS \(tool.title) CLI opens, updates and stays isolated from previous sessions")
+        }
+        workspace.selectSlot(native)
+        let again = try await openCard(containing: "codex-badge-model")
+        precondition(again.tree.contains { $0.text.contains("915") } && badge()?.text.contains("15%") == true)
+        window.makeKey()
+        let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+        NSApp.postEvent(escape, atStart: false)
+        try await wait("Escape did not dismiss session details") { card() == nil }
+        print("PASS switching back restores the correct usage and Escape dismisses")
+    }
+
+    static func main() throws {
+        if CommandLine.arguments.dropFirst().first == "codex" { try serveCodex(); return }
+        setbuf(stdout, nil)
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            do {
+                try await ClaudeBadgeTests.run()
+                try await TerminalBadgeTests.run()
+                try AntigravityBadgeTests.run()
+                try await checkWindow(stage: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))
+                exit(0)
+            } catch {
+                print("FAIL", error)
+                exit(1)
+            }
+        }
+        app.run()
+    }
+}

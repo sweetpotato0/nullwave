@@ -15,6 +15,170 @@ final class ToolTerminal: ObservableObject {
     @Published private(set) var prompts: [String] = []
     @Published private(set) var launchDraft: String?
 
+    private(set) var badgePhase: SessionPhase = .idle
+    private var turnStatus: String?
+    var badgeStatus: String { turnStatus ?? (isRunning ? "进程运行中" : statusText) }
+    private var processStarted: Date?
+    private var codexIdentity: String?
+    private var claudeObserver: URL?
+    private var antigravity: AntigravityBadge?
+    private var antigravityProgramStatus = false
+    private var observedTranscriptID: String?
+    private var kimiSessionEnded = false
+    private var kimiSessionID: String?
+    private var kimiToken = UUID().uuidString + UUID().uuidString
+    private var kimiOutputTail = Data()
+    private lazy var kimiExitHint = Data(("To resume this session: kimi -r " + id.uuidString.lowercased()).utf8)
+    private var badgeRead: TerminalBadgeReport?
+    private var badgeReader = TerminalBadgeReader()
+
+    func badgeMetrics(customPricing: Data) -> SessionBadgeMetrics {
+        var metrics = antigravity?.metrics ?? badgeRead?.metrics(custom: customPricing) ?? SessionBadgeMetrics()
+        if metrics.started == nil { metrics.started = processStarted }
+        return metrics
+    }
+
+    /// Only the selected tool's badge polls. File IO, lookup, and JSON parsing run off the UI actor.
+    func observeBadgeMetrics() async {
+        guard tool == .codex || tool == .claude || tool == .kimi else { return }
+        while !Task.isCancelled {
+            let process = processStarted
+            let identity: String?
+            var claudeState: TerminalTurnState?
+            switch tool {
+            case .codex: identity = codexIdentity
+            case .claude:
+                if let claudeObserver {
+                    let event = await badgeReader.claudeEvent(observer: claudeObserver, project: projectURL, initial: id.uuidString.lowercased())
+                    identity = event?.id
+                    claudeState = event?.state
+                }
+                else { identity = id.uuidString.lowercased() }
+            case .kimi: identity = kimiSessionEnded ? nil : (kimiSessionID ?? id.uuidString.lowercased())
+            default: return
+            }
+            guard !Task.isCancelled, process == processStarted else { continue }
+            if observedTranscriptID != identity {
+                objectWillChange.send()
+                badgeRead = nil
+                observedTranscriptID = identity
+                badgeReader = TerminalBadgeReader()
+            }
+            let reader = badgeReader
+            if tool == .claude { applyObservedTurn(claudeState) }
+            if tool == .kimi, identity == nil { applyObservedTurn(nil) }
+            if let identity {
+                let report = await reader.read(tool: tool, id: identity, project: projectURL)
+                if !Task.isCancelled, reader === badgeReader, tool != .codex || codexIdentity == identity, !kimiSessionEnded,
+                   process == processStarted {
+                    if report?.version != badgeRead?.version {
+                        objectWillChange.send()
+                        badgeRead = report
+                    }
+                    if tool == .kimi { applyObservedTurn(report?.currentTurn(processStarted: process, isRunning: isRunning)) }
+                }
+            }
+            do { try await Task.sleep(nanoseconds: tool == .kimi || tool == .claude ? 500_000_000 : 2_000_000_000) } catch { return }
+        }
+    }
+
+    private func applyObservedTurn(_ state: TerminalTurnState?) {
+        guard isRunning else { return }
+        let phase = state?.display.0 ?? .running
+        let status = state?.display.1
+        if phase != badgePhase || status != turnStatus {
+            objectWillChange.send()
+            badgePhase = phase
+            turnStatus = status
+        }
+    }
+
+    fileprivate func acceptTitle(_ title: String) {
+        if tool == .antigravity, isRunning, let value = AntigravityBadge(title: title, token: sessionToken) {
+            objectWillChange.send()
+            antigravity = value
+            badgePhase = value.phase
+            turnStatus = value.status
+            return
+        }
+        guard tool == .codex, isRunning else { return }
+        let prefix = TerminalBadgeReader.codexIdentity(in: title)
+        if prefix != codexIdentity {
+            objectWillChange.send()
+            codexIdentity = prefix
+            badgeRead = nil
+        }
+    }
+
+    fileprivate func acceptKimiReport(_ value: String) {
+        guard tool == .kimi, isRunning,
+              let identity = KimiTerminalReport.parse(value, token: kimiToken, pid: child, project: projectURL) else { return }
+        let id: String?
+        switch identity {
+        case .session(let session): id = session
+        case .clear: id = nil
+        }
+        guard kimiSessionID != id || kimiSessionEnded != (id == nil) else { return }
+        objectWillChange.send()
+        kimiSessionID = id
+        kimiSessionEnded = id == nil
+        badgeRead = nil
+        badgeReader = TerminalBadgeReader()
+        applyObservedTurn(nil)
+    }
+
+    fileprivate func acceptProgramStatus(_ payload: String) {
+        guard isRunning, tool == .codex || tool == .grok || tool == .antigravity else { return }
+        if payload == "?" {
+            write(Data("\u{1b}]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\u{1b}\\".utf8))
+            return
+        }
+        guard let update = Self.programStatus(payload, app: tool.rawValue) else { return }
+        if tool == .antigravity { antigravityProgramStatus = payload != "state=clear" }
+        if turnStatus != update.1 || badgePhase != update.0 {
+            objectWillChange.send()
+            badgePhase = update.0
+            turnStatus = update.1
+        }
+    }
+
+    nonisolated static func codexProgramStatus(_ payload: String) -> (SessionPhase, String?)? {
+        programStatus(payload, app: "codex")
+    }
+
+    nonisolated static func programStatus(_ payload: String, app: String) -> (SessionPhase, String?)? {
+        if payload == "state=clear" { return (.running, nil) }
+        let parts = payload.split(separator: ":")
+        guard parts.contains(Substring("app=" + app)), !parts.contains(where: { $0.hasPrefix("id=") }) else { return nil }
+        switch parts.first {
+        case "state=idle": return (.ready, "就绪")
+        case "state=working": return (.running, "执行中")
+        case "state=done": return (.ready, "已完成")
+        case "state=error": return (.failed, "执行出错")
+        case "state=blocked":
+            if parts.contains("kind=permission") { return (.waiting, "等待授权") }
+            if parts.contains("kind=auth") { return (.waiting, "等待登录") }
+            return (.waiting, "等待输入")
+        default: return nil
+        }
+    }
+
+    fileprivate func acceptProgress(_ state: Int) {
+        guard tool == .antigravity, isRunning, antigravity?.status == nil, !antigravityProgramStatus else { return }
+        let update: (SessionPhase, String?)
+        switch state {
+        case 4: update = (.waiting, "等待输入")
+        case 2: update = (.failed, "执行出错")
+        case 0, 1, 3: update = (.running, nil)
+        default: return
+        }
+        if turnStatus != update.1 || badgePhase != update.0 {
+            objectWillChange.send()
+            badgePhase = update.0
+            turnStatus = update.1
+        }
+    }
+
     private var child: pid_t = 0
     private var master: Int32 = -1
     private var readSource: DispatchSourceRead?
@@ -46,6 +210,7 @@ final class ToolTerminal: ObservableObject {
         }
         started = true
         guard let command = tool.executableURL else {
+            badgePhase = .failed
             statusText = "未找到 " + tool.title + " CLI"
             preview = "安装相应 CLI，或将 " + tool.configurationVariable + " 指向可执行文件。"
             return
@@ -54,6 +219,7 @@ final class ToolTerminal: ObservableObject {
               FileManager.default.isExecutableFile(atPath: helper.path),
               let resources = Bundle.main.resourceURL?.appendingPathComponent("Terminal"),
               FileManager.default.fileExists(atPath: resources.appendingPathComponent("index.html").path) else {
+            badgePhase = .failed
             statusText = "终端组件缺失"
             return
         }
@@ -93,7 +259,21 @@ final class ToolTerminal: ObservableObject {
             env["NULLWAVE_COMMAND"] = tool.commandNames[0]
             env["NULLWAVE_ALT_COMMAND"] = tool.commandNames.dropFirst().first
             env["NULLWAVE_INITIAL_PROMPT"] = argumentPrompt
+            if tool == .antigravity {
+                env["NULLWAVE_AGY_TOKEN"] = sessionToken
+                env["NULLWAVE_AGY_PROJECT"] = projectURL.path
+            }
+            if tool == .kimi {
+                env["NULLWAVE_KIMI_ID"] = id.uuidString.lowercased()
+                env["OSC7577_TOKEN"] = kimiToken
+            }
             if tool == .claude {
+                let observer = FileManager.default.temporaryDirectory.appendingPathComponent("nullwave-claude-" + UUID().uuidString, isDirectory: true)
+                if (try? FileManager.default.createDirectory(at: observer, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])) != nil {
+                    claudeObserver = observer
+                    env["NULLWAVE_CLAUDE_OBSERVER"] = observer.path
+                    env["NULLWAVE_CLAUDE_PLUGIN"] = resources.appendingPathComponent("session-observer").path
+                }
                 env["NULLWAVE_CLAUDE_ID"] = id.uuidString.lowercased()
                 env["NULLWAVE_CLAUDE_MODE"] = hasClaudeTranscript() ? "--resume" : "--session-id"
             }
@@ -125,9 +305,12 @@ final class ToolTerminal: ObservableObject {
         let observed = fcntl(master, F_DUPFD_CLOEXEC, 3)
         guard observed >= 0 else { failure(errno); return }
         var pid: pid_t = 0
+        let launchTime = Date()
         let error = posix_spawn(&pid, helper.path, &actions, &attributes, argv, envp)
         guard error == 0 else { Darwin.close(observed); failure(error); return }
         child = pid
+        processStarted = launchTime
+        badgePhase = .running
         isRunning = true
         if let argumentPrompt { prompts.append(argumentPrompt) }
         statusText = "运行中"
@@ -184,6 +367,20 @@ final class ToolTerminal: ObservableObject {
     func restart() {
         guard !closed, !isRunning, child == 0 else { return }
         started = false
+        if let claudeObserver { try? FileManager.default.removeItem(at: claudeObserver); self.claudeObserver = nil }
+        antigravity = nil
+        antigravityProgramStatus = false
+        observedTranscriptID = nil
+        kimiSessionEnded = false
+        kimiSessionID = nil
+        kimiToken = UUID().uuidString + UUID().uuidString
+        kimiOutputTail.removeAll()
+        codexIdentity = nil
+        turnStatus = nil
+        badgeRead = nil
+        badgeReader = TerminalBadgeReader()
+        processStarted = nil
+        badgePhase = .idle
         ready = false
         inFlight = false
         recoveringScreen = false
@@ -199,6 +396,7 @@ final class ToolTerminal: ObservableObject {
 
     private func failure(_ code: Int32) {
         if master >= 0 { Darwin.close(master); master = -1 }
+        badgePhase = .failed
         statusText = "终端启动失败"
         preview = String(cString: strerror(code))
     }
@@ -213,6 +411,8 @@ final class ToolTerminal: ObservableObject {
         }
         stopIO()
         isRunning = false
+        turnStatus = nil
+        badgePhase = .idle
         statusText = "已关闭"
         renderer = nil
         child = 0
@@ -224,7 +424,9 @@ final class ToolTerminal: ObservableObject {
         let wasRunning = isRunning
         isRunning = false
         if wasRunning {
+            turnStatus = nil
             let signal = status & 0x7f
+            badgePhase = status == 0 ? .idle : .failed
             statusText = signal == 0 ? "已退出（" + String((status >> 8) & 255) + "）" : "已终止（信号 " + String(signal) + "）"
         }
         // Drain buffered terminal output before closing. An exited leader can
@@ -245,7 +447,21 @@ final class ToolTerminal: ObservableObject {
         var bytes = [UInt8](repeating: 0, count: 32_768)
         while output.count < 256 * 1024 {
             let count = Darwin.read(master, &bytes, bytes.count)
-            if count > 0 { output.append(contentsOf: bytes[0..<count]); continue }
+            if count > 0 {
+                if tool == .kimi, kimiSessionID == nil, !kimiSessionEnded {
+                    // Kimi can immediately redraw its TUI after /new or /resume. Observe
+                    // its lifecycle notice before the renderer coalesces that output.
+                    kimiOutputTail.append(contentsOf: bytes[..<count])
+                    if kimiOutputTail.range(of: kimiExitHint) != nil {
+                        objectWillChange.send()
+                        kimiSessionEnded = true
+                        badgeRead = nil
+                    }
+                    kimiOutputTail = Data(kimiOutputTail.suffix(kimiExitHint.count - 1))
+                }
+                output.append(contentsOf: bytes[..<count])
+                continue
+            }
             if count < 0 && errno == EINTR { continue }
             if count == 0 || (errno != EWOULDBLOCK && errno != EAGAIN) || child == 0 { stopIO() }
             break
@@ -378,6 +594,7 @@ final class ToolTerminal: ObservableObject {
     fileprivate var webView: WKWebView? { renderer?.web }
 
     deinit {
+        if let claudeObserver { try? FileManager.default.removeItem(at: claudeObserver) }
         if paused { readSource?.resume() }
         readSource?.cancel(); writeSource?.cancel()
         if master >= 0 { Darwin.close(master) }
@@ -425,6 +642,14 @@ private final class ToolScreen: NSObject, WKScriptMessageHandler, WKNavigationDe
         case "drained": owner.drained()
         case "resize":
             if let dims = event["value"] as? [Int], dims.count == 2 { owner.resize(columns: dims[0], rows: dims[1]) }
+        case "kimi-resume":
+            if let value = event["value"] as? String { owner.acceptKimiReport(value) }
+        case "program-status":
+            if let text = event["value"] as? String { owner.acceptProgramStatus(text) }
+        case "progress-state":
+            if let state = event["value"] as? Int { owner.acceptProgress(state) }
+        case "title":
+            if let title = event["value"] as? String { owner.acceptTitle(title) }
         case "preview":
             if let text = event["value"] as? String { owner.acceptPreview(String(text.prefix(2000))) }
         case "command":

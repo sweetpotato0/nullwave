@@ -1,0 +1,16 @@
+#!/bin/sh
+# The title is private to the embedded terminal. Leave the user's visible status line intact.
+exe=$1
+root=$2
+export AGY_CLI_OSC94=on
+if [ -x /usr/bin/ruby ] && [ -f "$root/antigravity-title.rb" ] &&
+    [ -n "${NULLWAVE_AGY_TOKEN:-}" ] && [ -n "${NULLWAVE_AGY_PROJECT:-}" ] &&
+    "$exe" --help </dev/null 2>&1 | /usr/bin/grep -E -q -- '^[[:space:]]*--settings[[:space:]]+Settings for this session only'; then
+    config="${HOME}/.gemini/antigravity-cli/settings.json"
+    if [ ! -e "$config" ] || /usr/bin/ruby -rjson -e 'exit(JSON.parse(File.read(ARGV[0])).key?("title") ? 1 : 0)' "$config" 2>/dev/null; then
+        NULLWAVE_AGY_SCRIPT=$root/antigravity-title.rb
+        export NULLWAVE_AGY_SCRIPT
+        exec "$exe" --settings '{"title":{"type":"command","command":"/usr/bin/ruby \"$NULLWAVE_AGY_SCRIPT\""}}'
+    fi
+fi
+exec "$exe"

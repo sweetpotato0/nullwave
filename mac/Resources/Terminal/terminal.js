@@ -19,6 +19,21 @@ const terminal = new Terminal({
 const screen = document.getElementById('screen');
 terminal.open(screen);
 terminal.onData(data => report('input', data));
+terminal.onTitleChange(title => report('title', title.slice(0, title.startsWith('NW-AGY:') ? 4096 : 240)));
+terminal.parser.registerOscHandler(7577, value => {
+  if (value.length <= 2048) report('kimi-resume', value);
+  return true;
+});
+terminal.parser.registerOscHandler(7501, value => {
+  if (value.length <= 4096) report('program-status', value);
+  return true;
+});
+terminal.parser.registerOscHandler(9, value => {
+  const progress = /^4;([0-4])(?:;(\d{0,3}))?$/.exec(value);
+  if (!progress || Number(progress[2] || 0) > 100) return false;
+  report('progress-state', Number(progress[1]));
+  return true;
+});
 terminal.onBinary(data => report('binary', btoa(data)));
 terminal.onResize(size => report('resize', [size.cols, size.rows]));
 terminal.parser.registerOscHandler(777, value => {

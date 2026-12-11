@@ -15,7 +15,9 @@ final class ClaudeSession: ObservableObject {
     let projectURL: URL
     @Published private(set) var sessionID: String?
     @Published private(set) var messages: [SessionMessage] = []
-    @Published private(set) var model: String?
+    private var ledger = ClaudeUsageLedger()
+    var model: String? { ledger.model }
+    func badgeMetrics(customPricing: Data) -> SessionBadgeMetrics { ledger.badgeMetrics(customPricing: customPricing) }
     @Published private(set) var isRunning = false
     @Published private(set) var loading = false
     @Published private(set) var runningSince: Date?
@@ -27,6 +29,14 @@ final class ClaudeSession: ObservableObject {
     }
     @Published private var status: Status = .ready
     var statusText: String { status.rawValue }
+    var badgeStatusText: String {
+        if loading { return "载入中" }
+        switch status {
+        case .working: return "运行中"
+        case .ready: return receivedAssistantReply ? "已完成" : "就绪"
+        default: return status.rawValue
+        }
+    }
     var prompts: [String] { messages.filter { $0.role == "user" }.map(\.text) }
     var canSend: Bool { !closed && !isRunning && !loading }
     var phase: SessionPhase {
@@ -43,6 +53,7 @@ final class ClaudeSession: ObservableObject {
     private var assistantID = ""
     private var textBlocks: [Int: String] = [:]
     private var receivedAssistantText = false
+    private var receivedAssistantReply = false
     private var queue: [ClaudeApproval] = []
     private var process: Process?
     private var input: FileHandle?
@@ -55,6 +66,7 @@ final class ClaudeSession: ObservableObject {
     private var historyTask: Task<Void, Never>?
     private let markdownWarmup = HistoryMarkdownWarmup()
     private var transcriptVisible = false
+    private var expectedSessionID: String?
 
     init(projectURL: URL, resumeID: String? = nil) {
         self.projectURL = projectURL.standardizedFileURL.resolvingSymlinksInPath()
@@ -64,8 +76,9 @@ final class ClaudeSession: ObservableObject {
         let directory = self.projectURL
         historyTask = Task { [weak self] in
             let task = Task.detached(priority: .utility) { Self.history(project: directory, id: resumeID) }
-            let rows = await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+            let (rows, usage) = await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
             guard let self, !Task.isCancelled, !self.closed else { return }
+            self.ledger = usage
             self.prepareHistoryMarkdown(rows)
             for row in rows { self.restore(row) }
             self.loading = false
@@ -93,29 +106,36 @@ final class ClaudeSession: ObservableObject {
         })
     }
 
-    private nonisolated static func history(project: URL, id: String) -> [Packet] {
+    private nonisolated static func history(project: URL, id: String) -> ([Packet], ClaudeUsageLedger) {
         let fm = FileManager.default
         let base =
             ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".claude", isDirectory: true)
         let root = base.appendingPathComponent("projects", isDirectory: true)
         let dirs = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-        var rows: [Packet] = []
         for dir in dirs {
             let path = dir.appendingPathComponent(id + ".jsonl")
             guard let handle = try? FileHandle(forReadingFrom: path) else { continue }
             defer { try? handle.close() }
+            var rows: [Packet] = []
+            var usage = ClaudeUsageLedger()
             readLines(handle) { row in
-                guard !Task.isCancelled, row["sessionId"] as? String == id, let cwd = row["cwd"] as? String,
+                guard !Task.isCancelled, row["sessionId"] as? String == id else { return }
+                if row["type"] as? String == "cost-state", row["cwd"] == nil {
+                    usage.consume(row)
+                    return
+                }
+                guard let cwd = row["cwd"] as? String,
                     URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath().path == project.path,
-                    row["isSidechain"] as? Bool != true, row["isMeta"] as? Bool != true,
-                    ["user", "assistant"].contains(row["type"] as? String ?? "")
+                    row["isSidechain"] as? Bool != true, row["isMeta"] as? Bool != true
                 else { return }
-                rows.append(row)
+                usage.consume(row)
+                if ["user", "assistant"].contains(row["type"] as? String ?? "") { rows.append(row) }
             }
-            if !rows.isEmpty || Task.isCancelled { break }
+            if !rows.isEmpty { return (rows, usage) }
+            if Task.isCancelled { break }
         }
-        return rows
+        return ([], ClaudeUsageLedger())
     }
 
     func send(_ text: String) {
@@ -161,6 +181,8 @@ final class ClaudeSession: ObservableObject {
         _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         process = child
         input = stdin.fileHandleForWriting
+        expectedSessionID = proposed
+        ledger.beginTurn(at: Date())
         token = UUID()
         canceled = false
         hadResult = false
@@ -288,10 +310,12 @@ final class ClaudeSession: ObservableObject {
 
     private func receive(_ row: Packet) {
         let kind = row["type"] as? String
-        if let id = row["session_id"] as? String, UUID(uuidString: id) != nil { sessionID = id }
+        if let id = row["session_id"] as? String {
+            guard id.caseInsensitiveCompare(expectedSessionID ?? "") == .orderedSame else { return }
+            if sessionID != id { sessionID = id }
+        }
+        if ledger.consume(row) { objectWillChange.send() }
         switch kind {
-        case "system":
-            if row["subtype"] as? String == "init" { model = row["model"] as? String }
         case "control_request":
             guard !canceled, let id = row["request_id"] as? String, let request = row["request"] as? Packet else { return }
             guard request["subtype"] as? String == "can_use_tool" else {
@@ -338,7 +362,6 @@ final class ClaudeSession: ObservableObject {
         case "message_start":
             let message = event["message"] as? Packet
             assistantID = message?["id"] as? String ?? UUID().uuidString
-            if let name = message?["model"] as? String { model = name }
             textBlocks = [:]
         case "content_block_start", "content_block_delta":
             guard let index = event["index"] as? Int else { return }
@@ -363,7 +386,6 @@ final class ClaudeSession: ObservableObject {
     }
 
     private func fullAssistant(_ message: Packet) {
-        if let name = message["model"] as? String { model = name }
         let id = message["id"] as? String ?? UUID().uuidString
         let blocks = message["content"] as? [Packet] ?? []
         for (index, block) in blocks.enumerated() {
@@ -438,6 +460,7 @@ final class ClaudeSession: ObservableObject {
     }
     private func notice(_ message: String) { put(SessionMessage(id: UUID().uuidString, role: "system", text: message)) }
     private func put(_ row: SessionMessage) {
+        if row.role == "assistant" { receivedAssistantReply = true }
         if let i = applied[row.id] {
             messages[i] = row
         } else {

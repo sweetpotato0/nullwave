@@ -30,7 +30,7 @@ enum WorkbenchTool: String, CaseIterable, Identifiable, Codable {
     private static let searchDirectories: [URL] = {
         let env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let userPaths = [".local/bin", ".cargo/bin", ".volta/bin", ".npm-global/bin", ".bun/bin", ".asdf/shims", ".kimi/bin", ".antigravity/bin"]
+        let userPaths = [".local/bin", ".cargo/bin", ".volta/bin", ".npm-global/bin", ".bun/bin", ".asdf/shims", ".kimi/bin", ".kimi-code/bin", ".antigravity/bin"]
         var paths = (env["PATH"] ?? "").split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
         paths += userPaths.map { home.appendingPathComponent($0).path }
         let nvm = env["NVM_DIR"].map { URL(fileURLWithPath: $0) } ?? home.appendingPathComponent(".nvm")

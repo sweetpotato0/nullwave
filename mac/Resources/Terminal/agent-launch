@@ -4,8 +4,14 @@
 cd -- "$NULLWAVE_PROJECT" || exit 1
 exe=$NULLWAVE_EXECUTABLE
 set --
+# Only the embedded terminal's invisible OSC title is used for identity. Leave
+# the visible status line and the user's on-disk configuration untouched.
+case "$NULLWAVE_COMMAND" in
+    codex) set -- -c 'tui.terminal_title=["session-id","thread"]' ;;
+esac
 if [ -n "${NULLWAVE_CLAUDE_ID:-}" ]; then
     set -- "$NULLWAVE_CLAUDE_MODE" "$NULLWAVE_CLAUDE_ID"
+    if [ -n "${NULLWAVE_CLAUDE_PLUGIN:-}" ]; then set -- "$@" --plugin-dir "$NULLWAVE_CLAUDE_PLUGIN"; fi
 fi
 if [ -n "${NULLWAVE_INITIAL_PROMPT:-}" ]; then
     set -- "$@" -- "$NULLWAVE_INITIAL_PROMPT"
@@ -21,6 +27,16 @@ if [ ! -x "$exe" ]; then
     printf '%s CLI 未安装或无法执行。请检查设置中的工具路径。\r\n' "$NULLWAVE_COMMAND" >&2
     exit 127
 fi
+case "$NULLWAVE_COMMAND" in
+    kimi) if [ -n "${NULLWAVE_KIMI_ID:-}" ]; then
+        # Python kimi-cli creates a missing ID. Kimi Code 2 accepts only existing
+        # IDs here and announces its own generated ID via OSC 7577.
+        case "$("$exe" --version 2>/dev/null)" in
+            *"version 1."*|1.*) set -- --session "$NULLWAVE_KIMI_ID" ;;
+        esac
+    fi ;;
+    agy) exec /bin/sh "${0%/*}/antigravity-launch" "$exe" "${0%/*}" ;;
+esac
 unset NULLWAVE_PROJECT NULLWAVE_EXECUTABLE NULLWAVE_COMMAND NULLWAVE_ALT_COMMAND NULLWAVE_AGENT_RUNNER
-unset NULLWAVE_INITIAL_PROMPT NULLWAVE_CLAUDE_ID NULLWAVE_CLAUDE_MODE NULLWAVE_EXPLICIT_BIN
+unset NULLWAVE_CLAUDE_PLUGIN NULLWAVE_KIMI_ID NULLWAVE_INITIAL_PROMPT NULLWAVE_CLAUDE_ID NULLWAVE_CLAUDE_MODE NULLWAVE_EXPLICIT_BIN
 exec "$exe" "$@"

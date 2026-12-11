@@ -5,10 +5,11 @@ case "${1:-}" in
     overview-scroll) tests=("$repo/tests/OverviewScrollTests.swift") ;;
     composer-images) tests=("$repo/tests/ComposerImageTests.swift") ;;
     transcript-images) tests=("$repo/tests/TranscriptImageTests.swift") ;;
+    session-badge) tests=("$repo"/tests/*BadgeTests.swift) ;;
     file-preview) tests=("$repo/tests/FileSelectionTests.swift" "$repo/tests/FileImagePreviewTests.swift") ;;
     markdown-first-frame) tests=("$repo/tests/MarkdownFirstFrameTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
-    *) echo "Usage: $0 {overview-scroll|composer-images|transcript-images|file-preview|markdown-first-frame|sidebar-launch} [arguments ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {session-badge|overview-scroll|composer-images|transcript-images|file-preview|markdown-first-frame|sidebar-launch} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift
@@ -31,6 +32,16 @@ if [[ "$suite" == sidebar-launch ]]; then
     cp "$repo/mac/Info.plist" "$contents/Info.plist"
     /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.sidebar' "$contents/Info.plist"
     install -m 755 "$repo/tests/fixtures/SidebarLaunchCore.py" "$contents/MacOS/workbench-core"
+    export CODEX_HOME="$stage/codex" CLAUDE_CONFIG_DIR="$stage/claude"
+    set -- "$stage" "$@"
+fi
+if [[ "$suite" == session-badge ]]; then
+    contents="$stage/SessionBadgeTests.app/Contents"
+    executable="$contents/MacOS/Nullwave"
+    mkdir -p "$contents/MacOS" "$stage/codex" "$stage/claude"
+    cp "$repo/mac/Info.plist" "$contents/Info.plist"
+    /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.session-badge' "$contents/Info.plist"
+    ln -s Nullwave "$contents/MacOS/workbench-core"
     export CODEX_HOME="$stage/codex" CLAUDE_CONFIG_DIR="$stage/claude"
     set -- "$stage" "$@"
 fi

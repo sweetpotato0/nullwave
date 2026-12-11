@@ -38,7 +38,7 @@ struct OnePricing {
 
     func rate(for model: String) -> ModelRate? {
         if let rate = overrides[model], rate.isValid { return rate }
-        return Self.catalog[model]
+        return Self.catalog[model] ?? ClaudeUsageLedger.standardRate(model)
     }
 
     mutating func encode(_ rate: ModelRate?, for model: String) -> Data? {
@@ -87,15 +87,43 @@ private enum CardInk {
     static let edge = OneStyle.ink(0x454b65)
 }
 
-private struct CardNumbers {
-    let total: Int?
-    let last: SessionUsage?
-    let window: Int?
-    let model: String?
-    let effort: String?
-    let started: Date?
-    let cost: UsageCost
+struct SessionBadgeMetrics {
+    var model: String?
+    var effort: String?
+    var total: Int?
+    var last: SessionUsage?
+    var window: Int?
+    var reportedContextUsed: Int?
+    var reportedContextFraction: Double?
+    var started: Date?
+    var cost = UsageCost()
+    var reportedCost = false
 
+    var costDetail: String {
+        guard reportedCost else { return cost.detail }
+        return cost.missing ? "CLI 报告的部分用量估算 · USD" : "CLI 报告的费用估算 · USD"
+    }
+
+    static func compact(_ count: Int?) -> String {
+        guard let count else { return "—" }
+        if count < 1000 { return String(count) }
+        let divisor: Double = count >= 1_000_000_000 ? 1e9 : (count >= 1_000_000 ? 1e6 : 1000)
+        let n = Double(count) / divisor
+        return String(format: n < 10 && n != n.rounded() ? "%.1f" : "%.0f", n) + (divisor == 1000 ? "k" : (divisor == 1e6 ? "M" : "B"))
+    }
+    var hit: Int? {
+        guard let input = last?.input, input > 0, let read = last?.cachedInput, read <= input else { return nil }
+        return Int((Double(read) * 100 / Double(input)).rounded())
+    }
+    var contextUsed: Int? { reportedContextUsed ?? last?.input ?? last?.total }
+    var fraction: Double? {
+        if let fraction = reportedContextFraction, fraction.isFinite, (0...1).contains(fraction) { return fraction }
+        guard let used = contextUsed, let window, window > 0 else { return nil }
+        return min(1, Double(used) / Double(window))
+    }
+}
+
+extension SessionBadgeMetrics {
     @MainActor init(session: Session, summary: SessionThread?, log: LogSummary?, custom: Data) {
         let pricing = OnePricing(custom: custom)
         let diskTotal = log?.totalUsage?.total
@@ -103,6 +131,7 @@ private struct CardNumbers {
         total = newer ? session.usage?.total : diskTotal
         last = newer ? (session.lastUsage ?? log?.lastUsage) : log?.lastUsage
         window = newer ? (session.contextWindow ?? log?.contextWindow) : log?.contextWindow
+        reportedContextUsed = last?.total
         model = session.model ?? log?.latestModel ?? summary?.model
         effort = session.effort ?? log?.latestEffort
         started = summary?.createdAt
@@ -126,22 +155,6 @@ private struct CardNumbers {
         cost = priced
     }
 
-    static func compact(_ count: Int?) -> String {
-        guard let count else { return "—" }
-        if count < 1000 { return String(count) }
-        let divisor: Double = count >= 1_000_000_000 ? 1e9 : (count >= 1_000_000 ? 1e6 : 1000)
-        let n = Double(count) / divisor
-        return String(format: n < 10 && n != n.rounded() ? "%.1f" : "%.0f", n) + (divisor == 1000 ? "k" : (divisor == 1e6 ? "M" : "B"))
-    }
-    var hit: Int? {
-        guard let input = last?.input, input > 0, let read = last?.cachedInput, read <= input else { return nil }
-        return Int((Double(read) * 100 / Double(input)).rounded())
-    }
-    var contextUsed: Int? { last?.input ?? last?.total }
-    var fraction: Double? {
-        guard let used = contextUsed, let window, window > 0 else { return nil }
-        return min(1, Double(used) / Double(window))
-    }
 }
 
 private struct CardAnchor {
@@ -208,42 +221,60 @@ extension View {
     }
 }
 
-struct OneUsageBadge: View {
-    @ObservedObject var session: Session
+struct SessionBadgeActions {
     let onDashboard: () -> Void
     let onPrompts: () -> Void
     let onHandoff: () -> Void
-    let statusOverride: String?
-    let modelOverride: String?
-    @State private var log: LogSummary?
+}
+
+struct WorkspaceSessionBadge: View {
+    let slot: WorkspaceSlot
+    let actions: SessionBadgeActions
+    @AppStorage(OnePricing.preferenceKey) private var pricing = Data()
+
+    var body: some View {
+        Group {
+            if let terminal = slot.terminal {
+                TerminalUsageBadge(terminal: terminal, pricing: $pricing, actions: actions)
+            } else if let claude = slot.claude {
+                ClaudeUsageBadge(session: claude, pricing: $pricing, actions: actions)
+            } else {
+                CodexUsageBadge(session: slot.session, pricing: $pricing, actions: actions)
+            }
+        }.id(slot.id)
+    }
+}
+
+private struct CodexUsageBadge: View {
+    @ObservedObject var session: Session
+    @Binding var pricing: Data
+    let actions: SessionBadgeActions
+    @State private var loaded: (thread: String, path: String, log: LogSummary)?
     @State private var visible = false
-    @State private var hovered = false
-    @Environment(\.isEnabled) private var enabled
-    @AppStorage(OnePricing.preferenceKey) private var customPricing = Data()
 
-    init(session: Session, onDashboard: @escaping () -> Void, onPrompts: @escaping () -> Void,
-         onHandoff: @escaping () -> Void, statusOverride: String? = nil, modelOverride: String? = nil) {
-        self.session = session
-        self.onDashboard = onDashboard
-        self.onPrompts = onPrompts
-        self.onHandoff = onHandoff
-        self.statusOverride = statusOverride
-        self.modelOverride = modelOverride
+    var body: some View {
+        let summary = session.threads.first { $0.id == session.threadID }
+        let log = loaded.flatMap { $0.thread == session.threadID && $0.path == summary?.rolloutPath ? $0.log : nil }
+        let metrics = SessionBadgeMetrics(session: session, summary: summary, log: log, custom: pricing)
+        SessionStatusCapsule(tool: .codex, title: metrics.model ?? "Codex", source: "Codex", phase: session.phase,
+                             status: status, numbers: metrics, prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
+                             directory: session.projectURL, nativeCodex: true, pricing: $pricing, visible: $visible, actions: actions)
+            .task(id: DiskRevision(thread: session.threadID, path: summary?.rolloutPath, open: visible, ready: session.phase == .ready)) {
+                guard let summary, let path = summary.rolloutPath else { loaded = nil; return }
+                let entries = await DashboardIndex.shared.read([summary])
+                guard !Task.isCancelled, session.threadID == summary.id else { return }
+                loaded = entries[summary.id].map { (summary.id, path, $0) }
+            }
     }
 
-    private var summary: SessionThread? { session.threads.first { $0.id == session.threadID } }
-    private var numbers: CardNumbers { CardNumbers(session: session, summary: summary, log: log, custom: customPricing) }
-    private var tint: Color {
-        switch session.phase {
-        case .readOnly, .waiting: return CardInk.amber
-        case .ready: return CardInk.green
-        case .running, .connecting: return CardInk.blue
-        case .failed: return CardInk.pink
-        case .idle: return .gray
-        }
+    private struct DiskRevision: Equatable {
+        let thread: String?
+        let path: String?
+        let open: Bool
+        let ready: Bool
     }
 
-    private var statusText: String {
+    private var status: String {
         switch session.phase {
         case .ready: return session.messages.contains { $0.role == "assistant" } ? "已完成" : "就绪"
         case .running: return "运行中"
@@ -254,15 +285,85 @@ struct OneUsageBadge: View {
         case .idle: return "未启动"
         }
     }
+}
+
+private struct ClaudeUsageBadge: View {
+    @ObservedObject var session: ClaudeSession
+    @Binding var pricing: Data
+    let actions: SessionBadgeActions
+    @State private var visible = false
 
     var body: some View {
-        let data = numbers
+        let metrics = session.badgeMetrics(customPricing: pricing)
+        SessionStatusCapsule(tool: .claude, title: metrics.model ?? "Claude Code", source: "Claude Code",
+                             phase: session.phase, status: session.badgeStatusText, numbers: metrics,
+                             prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
+                             directory: session.projectURL, pricing: $pricing, visible: $visible, actions: actions)
+    }
+
+}
+
+private struct TerminalUsageBadge: View {
+    @ObservedObject var terminal: ToolTerminal
+    @Binding var pricing: Data
+    let actions: SessionBadgeActions
+    @State private var visible = false
+
+    var body: some View {
+        let metrics = terminal.badgeMetrics(customPricing: pricing)
+        let name = terminal.tool == .shell ? terminal.shellName : terminal.tool.title
+        let source = terminal.tool == .shell ? "Shell" : terminal.tool.title + " CLI"
+        SessionStatusCapsule(tool: terminal.tool, title: metrics.model ?? name, source: source,
+                             phase: terminal.badgePhase, status: terminal.badgeStatus, numbers: metrics,
+                             prompts: terminal.tool == .shell || !terminal.prompts.isEmpty ? terminal.prompts.count : nil,
+                             directory: terminal.projectURL,
+                             pricing: $pricing, visible: $visible, actions: actions)
+            .task { await terminal.observeBadgeMetrics() }
+    }
+}
+
+private struct SessionStatusCapsule: View {
+    let tool: WorkbenchTool
+    let title: String
+    let source: String
+    let phase: SessionPhase
+    let status: String
+    let numbers: SessionBadgeMetrics
+    let prompts: Int?
+    let directory: URL?
+    var nativeCodex = false
+    @Binding var pricing: Data
+    @Binding var visible: Bool
+    let actions: SessionBadgeActions
+    @State private var hovered = false
+    @Environment(\.isEnabled) private var enabled
+
+    private var contextLabel: String? {
+        numbers.fraction.map { "上下文已占用 \(Int(($0 * 100).rounded()))%" }
+    }
+
+    private var tint: Color {
+        switch phase {
+        case .readOnly, .waiting: return CardInk.amber
+        case .ready: return CardInk.green
+        case .running, .connecting: return CardInk.blue
+        case .failed: return CardInk.pink
+        case .idle: return .gray
+        }
+    }
+
+    private var costText: String? {
+        guard nativeCodex || numbers.cost.priced > 0 else { return nil }
+        return numbers.cost.label
+    }
+
+    var body: some View {
         Button { visible.toggle() } label: {
             HStack(spacing: 6) {
                 Circle().fill(tint).frame(width: 6, height: 6)
-                OneToolGlyph(tool: .codex, size: 15).foregroundStyle(CardInk.body)
-                Text(verbatim: modelOverride ?? data.model ?? "Codex").font(.system(size: 13, weight: .bold)).truncationMode(.tail)
-                if let effort = data.effort {
+                OneToolGlyph(tool: tool, size: 15).foregroundStyle(CardInk.body)
+                Text(verbatim: title).font(.system(size: 13, weight: .bold)).truncationMode(.tail)
+                if let effort = numbers.effort {
                     Text(verbatim: effort.uppercased()).font(.system(size: 9, weight: .bold))
                         .padding(.horizontal, 4).padding(.vertical, 1)
                         .background(CardInk.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
@@ -270,11 +371,15 @@ struct OneUsageBadge: View {
                         .fixedSize()
                 }
                 Rectangle().fill(CardInk.muted.opacity(0.24)).frame(width: 1, height: 15)
-                Text(verbatim: CardNumbers.compact(data.total)).foregroundStyle(CardInk.amber).fixedSize()
-                Text("·").foregroundStyle(CardInk.muted)
-                Text(verbatim: data.cost.label).foregroundStyle(CardInk.pink).fixedSize()
-                Text("·").foregroundStyle(CardInk.muted)
-                Text(statusOverride ?? statusText).foregroundStyle(tint).fixedSize()
+                if nativeCodex || numbers.total != nil {
+                    Text(verbatim: SessionBadgeMetrics.compact(numbers.total)).foregroundStyle(CardInk.amber).fixedSize()
+                    Text("·").foregroundStyle(CardInk.muted)
+                }
+                if let costText {
+                    Text(verbatim: costText).foregroundStyle(CardInk.pink).fixedSize()
+                    Text("·").foregroundStyle(CardInk.muted)
+                }
+                Text(verbatim: status).foregroundStyle(tint).lineLimit(1)
             }
             .lineLimit(1).font(.system(size: 12, weight: .semibold, design: .monospaced))
             .foregroundStyle(CardInk.blue).padding(.horizontal, 12).frame(height: 30)
@@ -282,72 +387,95 @@ struct OneUsageBadge: View {
                                        startPoint: .leading, endPoint: .trailing), in: Capsule())
             .overlay(Capsule().strokeBorder(CardInk.blue.opacity(visible || hovered ? 0.95 : 0.56)))
             .shadow(color: CardInk.blue.opacity(hovered ? 0.19 : 0), radius: 4)
-            .contentShape(Capsule())
+            .padding(.bottom, numbers.fraction == nil ? 0 : 11)
+            .overlay(alignment: .bottom) {
+                if let fraction = numbers.fraction {
+                    SessionContextBar(fraction: fraction)
+                        .padding(.horizontal, 9)
+                }
+            }
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).accessibilityLabel("模型与用量详情")
-        .accessibilityValue([modelOverride ?? data.model ?? "Codex", data.effort, CardNumbers.compact(data.total), data.cost.label,
-                             statusOverride ?? statusText]
+        .help(contextLabel ?? "查看会话详情")
+        .buttonStyle(.plain).accessibilityLabel(tool == .shell ? "终端状态详情" : "会话状态与用量详情")
+        .accessibilityIdentifier("session-status-badge")
+        .accessibilityValue([title, numbers.effort, numbers.total.map { SessionBadgeMetrics.compact($0) }, costText, status, contextLabel]
             .compactMap { $0 }.joined(separator: "，"))
         .accessibilityAddTraits(visible ? .isSelected : [])
         .onHover { hovered = $0 }
         .anchorPreference(key: UsageAnchorKey.self, value: .bounds) { anchor in
             guard visible && enabled else { return nil }
             return CardAnchor(anchor: anchor, card: AnyView(
-                OneUsageCard(session: session, numbers: data, data: $customPricing,
-                             onDashboard: { dismiss(); onDashboard() }, onPrompts: { dismiss(); onPrompts() },
-                             onHandoff: { dismiss(); onHandoff() })
+                OneUsageCard(tool: tool, title: title, source: source, status: status, tint: tint,
+                             numbers: numbers, promptCount: prompts, directory: directory, nativeCodex: nativeCodex,
+                             data: $pricing, actions: SessionBadgeActions(
+                                onDashboard: { dismiss(); actions.onDashboard() }, onPrompts: { dismiss(); actions.onPrompts() },
+                                onHandoff: { dismiss(); actions.onHandoff() }))
                     .padding(.vertical, 8)
             ), dismiss: dismiss)
         }
         .onChange(of: enabled) { enabled in if !enabled { dismiss() } }
-        .task(id: DiskRevision(thread: session.threadID, path: summary?.rolloutPath, active: visible, ready: session.phase == .ready)) {
-            guard let summary, summary.rolloutPath != nil else { log = nil; return }
-            let entries = await DashboardIndex.shared.read([summary])
-            guard !Task.isCancelled, session.threadID == summary.id else { return }
-            log = entries[summary.id]
-        }
         .onDisappear { dismiss() }
     }
 
-    private struct DiskRevision: Equatable {
-        let thread: String?
-        let path: String?
-        let active: Bool
-        let ready: Bool
-    }
     private func dismiss() { visible = false }
 }
 
-private struct OneUsageCard: View {
-    @ObservedObject var session: Session
-    let numbers: CardNumbers
-    @Binding var data: Data
-    let onDashboard: () -> Void
-    let onPrompts: () -> Void
-    let onHandoff: () -> Void
-    @State private var editing = false
+/// Sits in the space below the capsule, measured to match the capsule's intrinsic width.
+struct SessionContextBar: View {
+    let fraction: Double
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var state: (String, Color) {
-        switch session.phase {
-        case .ready: return (session.messages.contains { $0.role == "assistant" } ? "已完成" : "就绪", CardInk.green)
-        case .running: return ("运行中", CardInk.blue)
-        case .waiting: return ("等待输入", CardInk.amber)
-        case .connecting: return ("连接中", CardInk.blue)
-        case .readOnly: return ("只读", CardInk.amber)
-        case .failed: return ("出错", CardInk.pink)
-        case .idle: return ("未启动", .gray)
-        }
+    private var color: Color {
+        if fraction >= 0.9 { return CardInk.pink }
+        if fraction >= 0.7 { return CardInk.amber }
+        return CardInk.blue
     }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(CardInk.edge)
+                    Capsule().fill(color).frame(width: geo.size.width * fraction)
+                }
+            }
+            .frame(height: 3)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: fraction)
+            Text(verbatim: "\(Int((fraction * 100).rounded()))%")
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .foregroundStyle(color).fixedSize()
+        }
+        .frame(height: 10)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct OneUsageCard: View {
+    let tool: WorkbenchTool
+    let title: String
+    let source: String
+    let status: String
+    let tint: Color
+    let numbers: SessionBadgeMetrics
+    let promptCount: Int?
+    let directory: URL?
+    let nativeCodex: Bool
+    @Binding var data: Data
+    let actions: SessionBadgeActions
+    @State private var editing = false
+    private var showsUsage: Bool { nativeCodex || numbers.total != nil || numbers.cost.priced > 0 }
+    private var showsContext: Bool { nativeCodex || numbers.window != nil || numbers.contextUsed != nil || numbers.fraction != nil }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                OneToolGlyph(tool: .codex, size: 20).frame(width: 32, height: 32)
+                OneToolGlyph(tool: tool, size: 20).frame(width: 32, height: 32)
                     .background(CardInk.blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(CardInk.blue.opacity(0.48)))
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text(verbatim: numbers.model ?? "Codex").font(.system(size: 16, weight: .bold)).lineLimit(1)
+                        Text(verbatim: title).font(.system(size: 16, weight: .bold)).lineLimit(1)
                         if let effort = numbers.effort { Text(effort.uppercased()).bold().foregroundColor(CardInk.blue).font(.system(size: 11)) }
                     }
                     TimelineView(.periodic(from: .now, by: 60)) { time in
@@ -356,72 +484,99 @@ private struct OneUsageCard: View {
                 }
                 Spacer(minLength: 2)
                 HStack(spacing: 6) {
-                    Circle().fill(state.1).frame(width: 6, height: 6)
-                    Text(state.0).foregroundColor(state.1)
+                    Circle().fill(tint).frame(width: 6, height: 6)
+                    Text(verbatim: status).foregroundColor(tint)
                 }.font(.system(size: 12, weight: .semibold)).fixedSize()
             }.padding(.horizontal, 19).frame(height: 69)
                 .background(LinearGradient(colors: [CardInk.raised, CardInk.surface], startPoint: .topLeading, endPoint: .bottomTrailing))
             Divider()
-            HStack(spacing: 0) {
-                Button {
-                    editing = true
-                } label: {
-                    hero("花费", numbers.cost.label, CardInk.pink)
+            if showsUsage {
+                HStack(spacing: 0) {
+                    if numbers.reportedCost {
+                        hero("花费 · CLI 估算", numbers.cost.label, CardInk.pink).help(numbers.costDetail)
+                    } else if (tool == .codex || tool == .claude) && (nativeCodex || numbers.model != nil) {
+                        Button { editing = true } label: { hero("花费", numbers.cost.label, CardInk.pink) }
+                            .buttonStyle(.plain).help(numbers.costDetail + "。点击查看或设置模型费率")
+                            .accessibilityLabel("花费与模型费率").accessibilityValue(numbers.cost.label)
+                            .disabled(numbers.model == nil)
+                            .popover(isPresented: $editing) {
+                                if let model = numbers.model { RateEditor(model: model, data: $data, close: { editing = false }) }
+                            }
+                    } else if numbers.cost.priced > 0 {
+                        hero("费用估算", numbers.cost.label, CardInk.pink).help(numbers.costDetail)
+                    }
+                    if nativeCodex || numbers.total != nil { hero("Tokens", SessionBadgeMetrics.compact(numbers.total), CardInk.amber) }
+                }.frame(height: 76)
+            }
+            if !nativeCodex, let directory {
+                HStack(spacing: 8) {
+                    Image(systemName: "folder")
+                    Text(verbatim: directory.path).lineLimit(1).truncationMode(.middle).help(directory.path)
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.plain).help(numbers.cost.detail + "。点击查看或设置模型费率")
-                .accessibilityLabel("花费与模型费率").accessibilityValue(numbers.cost.label)
-                .disabled(numbers.model == nil)
-                .popover(isPresented: $editing) {
-                    if let model = numbers.model { RateEditor(model: model, data: $data, close: { editing = false }) }
-                }
-                hero("Tokens", CardNumbers.compact(numbers.total), CardInk.amber)
-            }.frame(height: 76)
+                .accessibilityElement(children: .ignore).accessibilityLabel("项目目录").accessibilityValue(directory.path)
+                .font(.system(size: 12)).foregroundStyle(CardInk.muted).padding(.horizontal, 18).frame(height: 34)
+            }
             HStack(spacing: 0) {
-                metric("缓存比", numbers.hit.map { "\($0)%" } ?? "—", CardInk.green).help("最近一次模型调用的缓存读取占输入的比例")
-                Button(action: onPrompts) { metric("提示词  ›", "\(session.messages.filter { $0.role == "user" }.count) 条", CardInk.violet) }
-                    .buttonStyle(.plain).accessibilityLabel("展开提示词足迹")
-                metric("模型窗口", CardNumbers.compact(numbers.window), CardInk.blue)
+                if nativeCodex || numbers.hit != nil {
+                    metric("缓存比", numbers.hit.map { "\($0)%" } ?? "—", CardInk.green).help("最近一次模型调用的缓存读取占输入的比例")
+                }
+                if let promptCount {
+                    Button(action: actions.onPrompts) {
+                        metric(tool == .shell ? "输入记录  ›" : "提示词  ›", "\(promptCount) 条", CardInk.violet)
+                    }
+                    .buttonStyle(.plain).accessibilityLabel(tool == .shell ? "查看输入记录" : "展开提示词足迹")
+                }
+                if nativeCodex || numbers.window != nil { metric("模型窗口", SessionBadgeMetrics.compact(numbers.window), CardInk.blue) }
+                if !showsContext { handoff }
             }
             .padding(.horizontal, 18).frame(height: 59).background(CardInk.raised.opacity(0.58))
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Text("上下文").fontWeight(.bold).foregroundColor(CardInk.violet)
-                    Button(action: onHandoff) {
-                        Text("交接").font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 6).padding(.vertical, 3)
-                            .background(CardInk.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(CardInk.blue.opacity(0.42)))
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel("交接")
-                    Text(CardNumbers.compact(numbers.contextUsed) + " / " + CardNumbers.compact(numbers.window)).foregroundColor(CardInk.body)
-                    Spacer(minLength: 3)
-                    if let capacity = numbers.window, let used = numbers.contextUsed {
-                        Text("余 " + CardNumbers.compact(max(0, capacity - used))).foregroundColor(CardInk.green)
+            if showsContext {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("上下文").fontWeight(.bold).foregroundColor(CardInk.violet)
+                        handoff
+                        let used = numbers.contextUsed.map { SessionBadgeMetrics.compact($0) }
+                        let capacity = numbers.window.map { SessionBadgeMetrics.compact($0) }
+                        if let used {
+                            Text(verbatim: [used, capacity].compactMap { $0 }.joined(separator: " / ")).foregroundColor(CardInk.body)
+                        } else if let capacity {
+                            Text(verbatim: "上限 " + capacity).foregroundColor(CardInk.body)
+                        }
+                        Spacer(minLength: 3)
+                        if let capacity = numbers.window, let used = numbers.contextUsed {
+                            Text("余 " + SessionBadgeMetrics.compact(max(0, capacity - used))).foregroundColor(CardInk.green)
+                        }
+                        if let fraction = numbers.fraction { Text("\(Int((fraction * 100).rounded()))%").bold().foregroundColor(CardInk.blue) }
+                    }.font(.system(size: 12)).lineLimit(1)
+                    if let fraction = numbers.fraction {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(CardInk.edge.opacity(0.48))
+                                Capsule().fill(LinearGradient(colors: [CardInk.violet, CardInk.blue], startPoint: .leading, endPoint: .trailing))
+                                    .frame(width: geo.size.width * fraction)
+                            }
+                        }.frame(height: 5)
                     }
-                    Text(numbers.fraction.map { "\(Int(($0 * 100).rounded()))%" } ?? "—").bold().foregroundColor(CardInk.blue)
-                }.font(.system(size: 12)).lineLimit(1)
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(CardInk.edge.opacity(0.48))
-                        Capsule().fill(LinearGradient(colors: [CardInk.violet, CardInk.blue], startPoint: .leading, endPoint: .trailing))
-                            .frame(width: geo.size.width * (numbers.fraction ?? 0))
+                }.padding(.horizontal, 18).frame(height: 57).background(.black.opacity(0.13))
+            }
+            if tool == .codex || numbers.last?.cachedInput != nil || numbers.last?.output != nil {
+                Divider()
+                HStack(spacing: 9) {
+                    if nativeCodex || numbers.last?.cachedInput != nil {
+                        Text("读缓存  " + SessionBadgeMetrics.compact(numbers.last?.cachedInput)).foregroundColor(CardInk.green)
                     }
-                }.frame(height: 5)
-            }.padding(.horizontal, 18).frame(height: 57).background(.black.opacity(0.13))
-            Divider()
-            HStack(spacing: 9) {
-                Text("读缓存  " + CardNumbers.compact(numbers.last?.cachedInput)).foregroundColor(CardInk.green)
-                Text("·").foregroundColor(.secondary)
-                Text("输出  " + CardNumbers.compact(numbers.last?.output)).foregroundColor(CardInk.amber)
-                Spacer(minLength: 0)
-                Button(action: onDashboard) {
-                    HStack(spacing: 4) {
-                        Text("打开 Dashboard")
-                        Image(systemName: "arrow.right")
+                    if nativeCodex || numbers.last?.output != nil {
+                        Text("输出  " + SessionBadgeMetrics.compact(numbers.last?.output)).foregroundColor(CardInk.amber)
                     }
-                }.foregroundStyle(CardInk.blue).buttonStyle(.plain).accessibilityLabel("查看用量")
-            }.font(.system(size: 12, weight: .semibold)).padding(.horizontal, 18)
-                .frame(height: 45).background(.black.opacity(0.27))
+                    Spacer(minLength: 0)
+                    if tool == .codex {
+                        Button(action: actions.onDashboard) { Label("打开 Dashboard", systemImage: "arrow.right") }
+                            .foregroundStyle(CardInk.blue).buttonStyle(.plain).accessibilityLabel("查看用量")
+                    }
+                }.font(.system(size: 12, weight: .semibold)).padding(.horizontal, 18)
+                    .frame(height: 45).background(.black.opacity(0.27))
+            }
         }
         .frame(width: 364).foregroundColor(CardInk.body)
         .background(CardInk.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -429,16 +584,26 @@ private struct OneUsageCard: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(CardInk.edge.opacity(0.72)))
         .shadow(color: .black.opacity(0.25), radius: 10, y: 5)
         .preferredColorScheme(.dark)
+        .accessibilityElement(children: .contain).accessibilityIdentifier("session-status-details")
+    }
+
+    private var handoff: some View {
+        Button(action: actions.onHandoff) {
+            Text("交接").font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 6).padding(.vertical, 3)
+                .background(CardInk.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(CardInk.blue.opacity(0.42)))
+        }.buttonStyle(.plain).accessibilityLabel("交接")
     }
 
     private func elapsed(at now: Date) -> String {
-        guard let start = numbers.started else { return "Codex" }
+        guard let start = numbers.started else { return source }
         let mins = max(0, Int(now.timeIntervalSince(start)) / 60)
         let duration: String
         if mins >= 1440 { duration = "\(mins / 1440)d\((mins / 60) % 24)h" }
         else if mins >= 60 { duration = "\(mins / 60)h\(mins % 60)m" }
         else { duration = "\(mins)m" }
-        return "Codex · 已运行 " + duration
+        return source + " · " + duration
     }
 
     private func hero(_ label: String, _ value: String, _ tint: Color) -> some View {
