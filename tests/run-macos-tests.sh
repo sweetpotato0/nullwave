@@ -2,10 +2,13 @@
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 case "${1:-}" in
+    overview-scroll) tests=("$repo/tests/OverviewScrollTests.swift") ;;
+    composer-images) tests=("$repo/tests/ComposerImageTests.swift") ;;
+    transcript-images) tests=("$repo/tests/TranscriptImageTests.swift") ;;
     file-preview) tests=("$repo/tests/FileSelectionTests.swift" "$repo/tests/FileImagePreviewTests.swift") ;;
     markdown-first-frame) tests=("$repo/tests/MarkdownFirstFrameTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
-    *) echo "Usage: $0 {file-preview|markdown-first-frame|sidebar-launch} [arguments ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {overview-scroll|composer-images|transcript-images|file-preview|markdown-first-frame|sidebar-launch} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift

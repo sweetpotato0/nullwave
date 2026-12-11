@@ -97,6 +97,7 @@ struct OneTerminal: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .foregroundStyle(TerminalInk.text)
         .environment(\.nativeTerminalType, typography)
+        .environment(\.transcriptImageDirectory, workspace.projectURL)
         .lineSpacing(typography.lineSpacing(size: pointSize))
         .tracking(typography.tracking)
     }
@@ -270,8 +271,16 @@ struct OneTerminal: View {
         let text = Binding(get: { launchDrafts[project] ?? "" }, set: { launchDrafts[project] = $0 })
         let send = {
             let prompt = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard workspace.projectURL == project, workspace.canOpenThread, !prompt.isEmpty else { return }
-            if let onStartPrompt { onStartPrompt(prompt) }
+            let media = workspace.browser.imageDraft
+            let images = media.images
+            guard workspace.projectURL == project, workspace.canOpenThread, media.preparing == 0,
+                  !prompt.isEmpty || !images.isEmpty else { return }
+            if !images.isEmpty {
+                workspace.newCodexSession { session in
+                    session.send(prompt, images: images)
+                    media.remove(Set(images.map(\.id)))
+                }
+            } else if let onStartPrompt { onStartPrompt(prompt) }
             else { workspace.newCodexSession { $0.send(prompt) } }
             launchDrafts[project] = nil
         }
@@ -281,30 +290,34 @@ struct OneTerminal: View {
                 Spacer()
                 StationKeycap(text: Action.terminal.shortcut).help("聚焦输入框")
             }.padding(.horizontal, 12).padding(.top, 10)
-            HStack(spacing: 9) {
-                ZStack(alignment: .leading) {
-                    if text.wrappedValue.isEmpty {
-                        Text("输入第一条消息…").font(typography.font(size: pointSize))
-                            .foregroundStyle(TerminalInk.subtle).allowsHitTesting(false)
+            ComposerImageArea(draft: workspace.browser.imageDraft) {
+                HStack(spacing: 9) {
+                    ComposerImageMenu(draft: workspace.browser.imageDraft)
+                    ZStack(alignment: .leading) {
+                        if text.wrappedValue.isEmpty {
+                            Text("输入第一条消息…").font(typography.font(size: pointSize))
+                                .foregroundStyle(TerminalInk.subtle).allowsHitTesting(false)
+                        }
+                        TerminalEditor(text: text, enabled: enabled && workspace.canOpenThread,
+                                       completion: launchCompletion, session: workspace.browser,
+                                       initialFocus: false, enableSuggestions: false, submit: send)
                     }
-                    TerminalEditor(text: text, enabled: enabled && workspace.canOpenThread,
-                                   completion: launchCompletion, session: workspace.browser,
-                                   initialFocus: false, enableSuggestions: false, submit: send)
-                }
-                Button(action: send) {
-                    Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(NWInk.base).frame(width: 29, height: 29)
-                        .background(NWInk.green, in: RoundedRectangle(cornerRadius: 4))
-                }.buttonStyle(SignalControlStyle()).accessibilityLabel("发送首条消息")
-                    .help(commandReturn ? "⌘↵ 发送" : "↵ 发送")
-                    .disabled(!workspace.canOpenThread || text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }.padding(.horizontal, 13)
+                    Button(action: send) {
+                        Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(NWInk.base).frame(width: 29, height: 29)
+                            .background(NWInk.green, in: RoundedRectangle(cornerRadius: 4))
+                    }.buttonStyle(SignalControlStyle()).accessibilityLabel("发送首条消息")
+                        .help(commandReturn ? "⌘↵ 发送" : "↵ 发送")
+                        .disabled(!workspace.canOpenThread || workspace.browser.imageDraft.preparing > 0 ||
+                                  (text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && workspace.browser.imageDraft.images.isEmpty))
+                }.padding(.horizontal, 13)
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
         .background(NWInk.panel, in: RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(TerminalInk.blue.opacity(0.32)))
         .onChange(of: text.wrappedValue) { value in
-            guard let onStartDraft, workspace.canOpenThread, enabled,
+            guard let onStartDraft, workspace.canOpenThread, enabled, workspace.browser.imageDraft.images.isEmpty, workspace.browser.imageDraft.preparing == 0,
                   ComposerToken.atCaret(value, NSRange(location: (value as NSString).length, length: 0)) != nil else { return }
             launchDrafts[project] = nil
             onStartDraft(value)
@@ -340,6 +353,17 @@ private struct LiveTerminal: View {
             SignalHeading(tool: .codex, title: title, subtitle: session.projectURL.map(displayPath)) {
                 Text(verbatim: session.cliVersion.map { "Codex / " + $0 } ?? "Codex")
                     .lineLimit(1).foregroundStyle(TerminalInk.subtle)
+                if let id = session.threadID, let url = CodexDesktopThread.url(for: id) {
+                    Button {
+                        session.openInCodex { NSWorkspace.shared.open(url) }
+                    } label: {
+                        Image(systemName: "arrow.up.forward.app")
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!session.canNavigate || session.messages.isEmpty)
+                    .accessibilityLabel("在 Codex 中打开此会话")
+                    .help(session.canNavigate ? "在 Codex 官方客户端继续此会话" : "当前操作结束后可在 Codex 中继续")
+                }
                 StationKeycap(text: Action.terminal.shortcut).help("聚焦输入框")
             }
             ScrollViewReader { reader in
@@ -466,6 +490,9 @@ private struct LiveTerminal: View {
         .sheet(isPresented: $skillCompletion.feedbackOpen) {
             ComposerFeedbackView(session: session) { skillCompletion.feedbackOpen = false }
         }
+        .environment(\.addConversationImage, session.isReadOnly ? nil : { url in
+            session.imageDraft.addFiles([url])
+        })
         .onAppear { session.setTranscriptVisible(true) }
         .onDisappear { session.setTranscriptVisible(false); skillCompletion.invalidate() }
         .onChange(of: enabled) { active in if !active { skillCompletion.dismiss() } }
@@ -493,25 +520,28 @@ private struct LiveTerminal: View {
     }
 
     private var composer: some View {
-        HStack(alignment: .center, spacing: 3) {
-            Text("❯").font(typography.font(size: pointSize, weight: .bold))
-                .foregroundStyle(TerminalInk.green)
-            ZStack(alignment: .leading) {
-                if draft.isEmpty {
-                    Text("输入消息，@ 引用文件，/ 选择命令").foregroundStyle(TerminalInk.subtle)
-                        .font(typography.font(size: pointSize)).padding(.leading, 2)
-                        .allowsHitTesting(false)
+        ComposerImageArea(draft: session.imageDraft) {
+            HStack(alignment: .center, spacing: 3) {
+                ComposerImageMenu(draft: session.imageDraft)
+                Text("❯").font(typography.font(size: pointSize, weight: .bold))
+                    .foregroundStyle(TerminalInk.green)
+                ZStack(alignment: .leading) {
+                    if draft.isEmpty {
+                        Text("输入消息，@ 引用文件，/ 选择命令").foregroundStyle(TerminalInk.subtle)
+                            .font(typography.font(size: pointSize)).padding(.leading, 2)
+                            .allowsHitTesting(false)
+                    }
+                    TerminalEditor(text: $draft, enabled: enabled && session.threadID != nil,
+                                   completion: skillCompletion, session: session, submit: send)
                 }
-                TerminalEditor(text: $draft, enabled: enabled && session.threadID != nil,
-                               completion: skillCompletion, session: session, submit: send)
-            }
-            if session.phase == .running || session.phase == .waiting {
-                Button { session.stop() } label: { Label("停止", systemImage: "stop.fill") }
-                    .help("中断当前回复").controlSize(.small)
-            } else if !draft.isEmpty {
-                Button(action: send) { Image(systemName: "arrow.turn.down.left") }
-                    .accessibilityLabel("发送消息").help("发送消息")
-                    .disabled(!session.canSend || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if session.phase == .running || session.phase == .waiting {
+                    Button { session.stop() } label: { Label("停止", systemImage: "stop.fill") }
+                        .help("中断当前回复").controlSize(.small)
+                } else if !draft.isEmpty || !session.imageDraft.images.isEmpty {
+                    Button(action: send) { Image(systemName: "arrow.turn.down.left") }
+                        .accessibilityLabel("发送消息").help("发送消息")
+                        .disabled(!session.canSend || session.imageDraft.preparing > 0 || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.imageDraft.images.isEmpty))
+                }
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 3)
@@ -523,10 +553,12 @@ private struct LiveTerminal: View {
 
     private func send() {
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard session.canSend, !prompt.isEmpty else { return }
-        if skillCompletion.submitCommand(prompt, session: session) { return }
+        let images = session.imageDraft.images
+        guard session.canSend, session.imageDraft.preparing == 0, !prompt.isEmpty || !images.isEmpty else { return }
+        if images.isEmpty, skillCompletion.submitCommand(prompt, session: session) { return }
         session.send(prompt, skills: SkillMention.referencedSkills(in: prompt, chosen: session.draftSkillSelections),
-                     mentions: ComposerFileReference.mentions(in: prompt, selected: session.draftAppSelections))
+                     mentions: ComposerFileReference.mentions(in: prompt, selected: session.draftAppSelections), images: images)
+        session.imageDraft.remove(Set(images.map(\.id)))
         session.draftAppSelections.removeAll()
         skillCompletion.notice = nil
         session.draftSkillSelections.removeAll()
@@ -587,8 +619,10 @@ struct TerminalItem: View {
         if message.role == "user" {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "chevron.right").font(.system(size: pointSize * 0.69, weight: .semibold)).foregroundStyle(TerminalInk.blue)
-                TerminalAnswer(source: message.text)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 6) {
+                    if !message.images.isEmpty { TranscriptImageGallery(images: message.images) }
+                    if !message.text.isEmpty { TerminalAnswer(source: message.text) }
+                }.frame(maxWidth: .infinity, alignment: .leading)
                 Spacer(minLength: 0)
             }
             .font(typography.font(size: pointSize))
@@ -614,6 +648,7 @@ struct TerminalItem: View {
                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel(heading)
                     .accessibilityValue(detail.isEmpty ? "" : (expanded ? "已展开" : "已折叠"))
+                if !message.images.isEmpty { TranscriptImageGallery(images: message.images) }
                 if expanded, let activity = message.activity, !detail.isEmpty {
                     VStack(alignment: .leading, spacing: 3) {
                         if !activity.context.isEmpty {
@@ -777,6 +812,18 @@ private struct TerminalEditor: NSViewRepresentable {
 
     final class Input: NativeComposerInput {
         var send: (() -> Void)?
+        weak var imageDraft: ComposerImageDraft?
+
+        override func paste(_ sender: Any?) {
+            if isEditable, imageDraft?.paste(from: .general) == true { return }
+            super.paste(sender)
+        }
+
+        override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+            if item.action == #selector(paste(_:)), isEditable, imageDraft != nil, ComposerImageDraft.accepts(.general) { return true }
+            return super.validateUserInterfaceItem(item)
+        }
+
         var commandKey: ((UInt16) -> Bool)?
         var modalKey: ((NSEvent, Input) -> Bool)?
         override func keyDown(with event: NSEvent) {
@@ -879,6 +926,7 @@ private struct TerminalEditor: NSViewRepresentable {
         guard let input = scroll.documentView as? Input else { return }
         context.coordinator.owner = self
         input.send = submit
+        input.imageDraft = session.imageDraft
         input.commandKey = { code in
             guard enabled else { return false }
             if enableSuggestions && completion.key(code, session: session) { return true }
@@ -1166,15 +1214,14 @@ private struct MatrixTranscriptPreview: View {
                     .foregroundStyle(TerminalInk.subtle.opacity(0.8))
                 Spacer()
             }
-            ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: 4) {
-                    if !transcriptMessages.isEmpty {
-                        ForEach(transcriptMessages) { message in
-                            TerminalItem(message: message)
-                                .environment(\.nativeTerminalType, previewTypography)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    } else if !terminalLines.isEmpty {
+            if !transcriptMessages.isEmpty {
+                GeometryReader { box in
+                    MatrixPreviewImage(messages: transcriptMessages.map(MatrixPreviewImage.excerpt), width: box.size.width,
+                                       height: 196, typography: previewTypography, directory: slot?.claude?.projectURL ?? slot?.session.projectURL)
+                }.frame(height: 196)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !terminalLines.isEmpty {
                         ForEach(Array(terminalLines.enumerated()), id: \.offset) { index, line in
                             Text(verbatim: line)
                                 .font(previewTypography.font(size: previewTypography.pointSize))
@@ -1204,35 +1251,15 @@ private struct MatrixTranscriptPreview: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 2)
+                .frame(height: 196, alignment: .topLeading)
+                .clipped()
             }
-            .frame(maxHeight: 196, alignment: .topLeading)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(TerminalInk.input.opacity(0.42), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(TerminalInk.line.opacity(0.82)))
         .allowsHitTesting(false)
-    }
-}
-
-private struct MatrixOrbit: View {
-    let tint: Color
-    let phase: Double
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: reduceMotion ? nil : 0.08)) { context in
-            let seconds = context.date.timeIntervalSinceReferenceDate
-            let rotation = reduceMotion ? phase * 360 : seconds * 34 + phase * 360
-            RoundedRectangle(cornerRadius: 17, style: .continuous)
-                .strokeBorder(
-                    AngularGradient(colors: [tint.opacity(0), tint.opacity(0.85), tint.opacity(0.08), tint.opacity(0)],
-                                    center: .center, angle: .degrees(rotation)),
-                    lineWidth: 2
-                )
-                .shadow(color: tint.opacity(0.32), radius: 7)
-        }
     }
 }
 

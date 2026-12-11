@@ -3,6 +3,7 @@ import SwiftUI
 struct TerminalAnswer: View {
     let source: String
     @Environment(\.nativeTerminalType) private var typography
+    @Environment(\.isOverviewPreview) private var isOverviewPreview
     @State private var cursor = TranscriptMarkdownCursor()
 
     var body: some View {
@@ -29,13 +30,13 @@ struct TerminalAnswer: View {
     private func render(_ block: TerminalMarkdownBlock) -> some View {
         switch block {
         case .text(let source):
-            Text(TranscriptMarkdownDocument.styled(source))
+            inline(source)
                 .font(typography.font(size: typography.pointSize))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 2)
         case .heading(let level, let source):
             let size = typography.pointSize * (level == 1 ? 1.55 : level == 2 ? 1.28 : 1.08)
-            Text(TranscriptMarkdownDocument.styled(source)).font(typography.font(size: size, weight: .semibold))
+            inline(source).font(typography.font(size: size, weight: .semibold))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, level == 1 ? 8 : 5).padding(.bottom, 3)
@@ -43,7 +44,7 @@ struct TerminalAnswer: View {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 Text(verbatim: marker).foregroundStyle(TerminalInk.cyan)
                     .frame(minWidth: typography.pointSize, alignment: .trailing)
-                Text(TranscriptMarkdownDocument.styled(source)).fixedSize(horizontal: false, vertical: true)
+                inline(source).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .font(typography.font(size: typography.pointSize))
@@ -52,7 +53,7 @@ struct TerminalAnswer: View {
         case .quote(let source):
             HStack(alignment: .top, spacing: 8) {
                 Capsule().fill(TerminalInk.cyan.opacity(0.75)).frame(width: 2)
-                Text(TranscriptMarkdownDocument.styled(source)).fixedSize(horizontal: false, vertical: true)
+                inline(source).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .font(typography.font(size: typography.pointSize))
@@ -76,25 +77,39 @@ struct TerminalAnswer: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(TerminalInk.prompt, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         case .table(let rows, let alignments):
-            ScrollView(.horizontal) {
-                Grid(alignment: .leading, horizontalSpacing: 1, verticalSpacing: 1) {
-                    ForEach(rows.indices, id: \.self) { rowIndex in
-                        GridRow {
-                            ForEach(alignments.indices, id: \.self) { columnIndex in
-                                let alignment = alignments[columnIndex]
-                                Text(TranscriptMarkdownDocument.styled(rows[rowIndex][columnIndex]))
-                                    .font(typography.font(size: typography.pointSize * 0.9, weight: rowIndex == 0 ? .semibold : .regular))
-                                    .multilineTextAlignment(textAlignment(alignment))
-                                    .frame(minWidth: 72, maxWidth: 260, alignment: frameAlignment(alignment))
-                                    .padding(.horizontal, 9).padding(.vertical, 6)
-                                    .background(rowIndex == 0 ? TerminalInk.prompt : TerminalInk.raised.opacity(rowIndex.isMultiple(of: 2) ? 0.32 : 0.12))
-                            }
-                        }
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            if isOverviewPreview {
+                table(rows, alignments)
+            } else {
+                ScrollView(.horizontal) { table(rows, alignments) }
             }
         }
+    }
+
+    @ViewBuilder
+    private func inline(_ source: String) -> some View {
+        let value = TranscriptMarkdownDocument.styled(source)
+        if source.contains("!["), value.runs.contains(where: { $0.imageURL != nil }) {
+            TranscriptMarkdownImages(value: value)
+        } else { Text(value) }
+    }
+
+    private func table(_ rows: [[String]], _ alignments: [TerminalMarkdownAlignment]) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 1, verticalSpacing: 1) {
+            ForEach(rows.indices, id: \.self) { rowIndex in
+                GridRow {
+                    ForEach(alignments.indices, id: \.self) { columnIndex in
+                        let alignment = alignments[columnIndex]
+                        inline(rows[rowIndex][columnIndex])
+                            .font(typography.font(size: typography.pointSize * 0.9, weight: rowIndex == 0 ? .semibold : .regular))
+                            .multilineTextAlignment(textAlignment(alignment))
+                            .frame(minWidth: 72, maxWidth: 260, alignment: frameAlignment(alignment))
+                            .padding(.horizontal, 9).padding(.vertical, 6)
+                            .background(rowIndex == 0 ? TerminalInk.prompt : TerminalInk.raised.opacity(rowIndex.isMultiple(of: 2) ? 0.32 : 0.12))
+                    }
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func textAlignment(_ alignment: TerminalMarkdownAlignment) -> TextAlignment {
@@ -185,16 +200,21 @@ final class TranscriptMarkdownDocument {
         return cache
     }()
 
-    fileprivate static func styled(_ source: String) -> AttributedString {
+    static func styled(_ source: String) -> AttributedString {
         let key = source as NSString
         if let entry = inlineText.object(forKey: key) { return entry.value }
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         var parsed = (try? AttributedString(markdown: source, options: options)) ?? AttributedString(source)
+        TranscriptFileReferences.addLinks(to: &parsed)
         parsed.foregroundColor = TerminalInk.text.opacity(0.95)
         for run in Array(parsed.runs) {
             let intent = run.inlinePresentationIntent
-            if run.link != nil { parsed[run.range].foregroundColor = TerminalInk.blue }
-            else if intent?.contains(.stronglyEmphasized) == true { parsed[run.range].foregroundColor = TerminalInk.green }
+            if let link = run.link {
+                parsed[run.range].foregroundColor = TerminalInk.blue
+                if TranscriptFileLink(url: link) != nil {
+                    parsed[run.range].underlineStyle = .single
+                }
+            } else if intent?.contains(.stronglyEmphasized) == true { parsed[run.range].foregroundColor = TerminalInk.green }
             else if intent?.contains(.code) == true { parsed[run.range].foregroundColor = TerminalInk.cyan }
         }
         inlineText.setObject(InlineText(parsed), forKey: key, cost: source.utf8.count * 4 + 128)

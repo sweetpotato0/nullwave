@@ -2,7 +2,7 @@ import Foundation
 import Combine
 
 enum SessionDestination {
-    case history, newThread, resume(SessionThread)
+    case history, newThread, resume(SessionThread), follow(SessionThread)
 }
 
 enum SessionPhase: String {
@@ -62,6 +62,7 @@ struct SessionMessage: Identifiable, Equatable {
     let role: String
     var text: String
     var activity: SessionActivity? = nil
+    var images: [TranscriptImage] = []
 }
 
 /// Prepare only the newest substantial replies while their history is being restored.
@@ -252,6 +253,7 @@ final class Session: ObservableObject {
     }
     private var pendingText: PendingText?
     private var textFrame: Task<Void, Never>?
+    let imageDraft = ComposerImageDraft()
     var draftSkillSelections: [String: InlineSkill] = [:]
     var draftAppSelections: [String: InlineSkill] = [:]
     private(set) var liveUsage: [LiveUsageSample] = []
@@ -404,6 +406,10 @@ final class Session: ObservableObject {
             case .resume(let thread):
                 self.threads = [thread]
                 self.resumeThread(thread.id)
+            case .follow(let thread):
+                self.applySummary(thread)
+                self.phase = .readOnly
+                self.readOnlyThread(thread.id, revision: self.threadRevision)
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
@@ -473,6 +479,41 @@ final class Session: ObservableObject {
             selectThread(id)
         } else if let projectURL, let row = threads.first(where: { $0.id == id }) {
             openProject(projectURL, destination: .resume(row))
+        }
+    }
+
+    /// The CLI keeps its writer lock until the owning app-server exits, even after unsubscribe.
+    func openInCodex(_ open: @escaping () -> Bool) {
+        guard canNavigate, let id = threadID else { return }
+        guard ownsWriter else {
+            if !open() { errorMessage = "macOS 无法打开 Codex 客户端。" }
+            return
+        }
+        guard let project = projectURL, let row = threads.first(where: { $0.id == id }),
+              let owner = process else { return }
+        let previousPhase = phase
+        phase = .connecting
+        request("thread/unsubscribe", ["threadId": id]) { [weak self] response, problem in
+            guard let self, self.threadID == id else { return }
+            guard let status = response?["status"] as? String,
+                  ["unsubscribed", "notLoaded", "notSubscribed"].contains(status) else {
+                self.phase = previousPhase
+                self.errorMessage = problem ?? "Codex 未确认释放此会话。"
+                return
+            }
+            self.disconnect()
+            self.ownsWriter = false
+            let generation = self.generation
+            DispatchQueue.global(qos: .userInitiated).async {
+                owner.waitUntilExit()
+                DispatchQueue.main.async {
+                    guard self.generation == generation, self.threadID == id else { return }
+                    let opened = open()
+                    self.phase = .ready
+                    self.openProject(project, destination: opened ? .follow(row) : .resume(row))
+                    if !opened { self.errorMessage = "macOS 无法打开 Codex 客户端。" }
+                }
+            }
         }
     }
 
@@ -649,7 +690,7 @@ final class Session: ObservableObject {
             beforeLatest = start + suffix.count
             latest = id
             let items = turn["items"] as? [Object] ?? []
-            var rows = items.compactMap { Self.project($0, turn: id) }
+            var rows = items.compactMap { Self.project($0, turn: id, directory: projectURL) }
             for index in rows.indices where approvalItems.contains(rows[index].id) {
                 rows[index].activity?.approvalBoundary = true
             }
@@ -735,14 +776,15 @@ final class Session: ObservableObject {
         }
     }
 
-    func send(_ text: String, skills: [InlineSkill] = [], mentions: [InlineSkill] = []) {
+    func send(_ text: String, skills: [InlineSkill] = [], mentions: [InlineSkill] = [], images: [ComposerImage] = []) {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canSend, let threadID, !prompt.isEmpty else { return }
+        guard canSend, let threadID, !prompt.isEmpty || !images.isEmpty else { return }
         let userID = UUID().uuidString.lowercased()
-        let message = SessionMessage(id: userID, role: "user", text: prompt)
+        let message = SessionMessage(id: userID, role: "user", text: prompt, images: images.map { .url($0.dataURL) })
         outgoingMessage = message
         upsert(message)
-        var input: [Object] = [["type": "text", "text": prompt, "text_elements": []]]
+        var input: [Object] = images.map { ["type": "image", "url": $0.dataURL] }
+        if !prompt.isEmpty { input.append(["type": "text", "text": prompt, "text_elements": []]) }
         var seen = Set<String>()
         for skill in skills where seen.insert(skill.path).inserted {
             input.append(["type": "skill", "name": skill.name, "path": skill.path])
@@ -751,7 +793,9 @@ final class Session: ObservableObject {
             input.append(["type": "mention", "name": mention.name, "path": mention.path])
         }
         let params: Object = ["threadId": threadID, "clientUserMessageId": userID, "input": input]
-        start("turn/start", params: params, thread: threadID)
+        start("turn/start", params: params, thread: threadID) { [weak self] in
+            self?.imageDraft.restore(images)
+        }
     }
 
     func startReviewOfWorkingTree() {
@@ -774,7 +818,7 @@ final class Session: ObservableObject {
         }
     }
 
-    private func start(_ method: String, params: Object, thread threadID: String) {
+    private func start(_ method: String, params: Object, thread threadID: String, onFailure: (() -> Void)? = nil) {
         errorMessage = nil
         startingTurn = true
         runningSince = Date()
@@ -783,10 +827,12 @@ final class Session: ObservableObject {
             guard let self, self.threadID == threadID else { return }
             self.startingTurn = false
             if let problem {
+                onFailure?()
                 if self.activeTurn == nil { self.fail(problem) } else { self.errorMessage = problem }
                 return
             }
             guard let turn = result?["turn"] as? Object, let id = turn["id"] as? String else {
+                onFailure?()
                 self.fail("Codex 未返回本次运行的 ID。")
                 return
             }
@@ -1192,17 +1238,21 @@ final class Session: ObservableObject {
         readOnlyThread(id, revision: threadRevision)
     }
 
-    private static func project(_ item: Object, turn: String, previous: SessionActivity? = nil) -> SessionMessage? {
+    static func project(_ item: [String: Any], turn: String, directory: URL?, previous: SessionActivity? = nil) -> SessionMessage? {
         guard let id = item["id"] as? String, let type = item["type"] as? String else { return nil }
         let key = turn + ":" + id
-        if let message = SessionActivity.message(item, key: key, previous: previous, turn: turn) { return message }
+        let images = TranscriptImage.attachments(in: item, directory: directory)
+        if var message = SessionActivity.message(item, key: key, previous: previous, turn: turn) {
+            message.images = images
+            return message
+        }
         var role = "tool"
         var text: String
         switch type {
         case "userMessage":
             role = "user"
             let content = item["content"] as? [Object] ?? []
-            let body = content.filter { !["skill", "mention"].contains($0["type"] as? String ?? "") }.map { part in
+            let body = content.filter { !["skill", "mention", "image", "localImage"].contains($0["type"] as? String ?? "") }.map { part in
                 (part["text"] as? String) ?? (part["path"] as? String) ?? ("[" + (part["type"] as? String ?? "附件") + "]")
             }.joined(separator: "\n")
             if body.isEmpty {
@@ -1217,6 +1267,13 @@ final class Session: ObservableObject {
             role = "assistant"
             text = item["text"] as? String ?? ""
         case "webSearch": text = "网页搜索 · " + (item["query"] as? String ?? "")
+        case "imageGeneration":
+            let status = (item["status"] as? String) ?? ""
+            if status == "failed" { text = "图片生成失败" }
+            else { text = images.isEmpty && status != "completed" ? "正在生成图片…" : "生成的图片" }
+        case "functionCallOutput":
+            guard !images.isEmpty else { return nil }
+            text = item["name"] as? String ?? "图片"
         case "imageView": text = "查看图片 · " + (item["path"] as? String ?? "")
         case "enteredReviewMode": text = "进入审查模式 · " + (item["review"] as? String ?? "工作区变更")
         case "exitedReviewMode":
@@ -1225,15 +1282,15 @@ final class Session: ObservableObject {
         case "contextCompaction": text = "压缩会话上下文"
         default: return nil
         }
-        guard !text.isEmpty else { return nil }
-        if role == "tool", let state = item["status"] as? String { text = "[" + state + "] " + text }
-        return SessionMessage(id: key, role: role, text: text)
+        guard !text.isEmpty || !images.isEmpty else { return nil }
+        if role == "tool", type != "imageGeneration", let state = item["status"] as? String { text = "[" + state + "] " + text }
+        return SessionMessage(id: key, role: role, text: text, images: images)
     }
 
     private func render(_ item: Object, turn: String) {
         guard let id = item["id"] as? String else { return }
         let key = turn + ":" + id
-        guard var message = Self.project(item, turn: turn, previous: messageIndex[key].flatMap { messages[$0].activity }) else { return }
+        guard var message = Self.project(item, turn: turn, directory: projectURL, previous: messageIndex[key].flatMap { messages[$0].activity }) else { return }
         if approvalItems.contains(key) { message.activity?.approvalBoundary = true }
         if message.role == "user", let sent = outgoingMessage,
            (item["clientId"] as? String == sent.id || message.text == sent.text),

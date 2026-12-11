@@ -17,9 +17,8 @@ enum FileImagePreview {
         (path as NSString).pathExtension.caseInsensitiveCompare("svg") == .orderedSame
     }
 
-    static func decode(_ data: Data, path: String) throws -> CGImage {
+    static func decode(_ data: Data, path: String, maxDimension: Int = 3072) throws -> CGImage {
         // Downsample at decode time and apply EXIF orientation before displaying the first frame.
-        let maxDimension = 3072
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,

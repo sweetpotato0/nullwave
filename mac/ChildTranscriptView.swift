@@ -62,6 +62,10 @@ struct ChildTranscriptView: View {
                 }
             }
         }
+        .environment(\.addConversationImage, session.isReadOnly ? nil : { url in
+            session.imageDraft.addFiles([url])
+        })
+        .environment(\.transcriptImageDirectory, session.projectURL)
         .foregroundStyle(TerminalInk.text)
         .lineSpacing(typography.lineSpacing(size: typography.pointSize)).tracking(typography.tracking)
         .background(TerminalInk.panel)

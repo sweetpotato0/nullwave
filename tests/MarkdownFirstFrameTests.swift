@@ -54,6 +54,19 @@ enum MarkdownFirstFrameTests {
 
     static func main() async throws {
         NSApplication.shared.setActivationPolicy(.accessory)
+        let linked = TranscriptMarkdownDocument.styled("""
+            See [Full.swift:21](Full.swift:21), `mac/App.swift:3`, @src/lib.rs#L8-L10 and @"Sources/File Name.swift"#L2-L5.
+            A [web link](https://example.test/No.swift) and `cat example.txt` keep their original behavior.
+            """)
+        let local = linked.runs.compactMap { run -> TranscriptFileLink? in
+            guard let url = run.link, let file = TranscriptFileLink(url: url) else { return nil }
+            precondition(run.underlineStyle == .single, "Every file destination must have a visible underline")
+            return file
+        }
+        precondition(local.map(\.location?.line) == [21, 3, 8, 2])
+        precondition(local.last?.path == "./Sources/File Name.swift" && local.last?.location?.endLine == 5)
+        precondition(linked.runs.filter { $0.link?.scheme == "https" }.count == 1)
+
         let defaultSource = (1...13).map { i in
             "\(i). **Module \(i)** accepts 'input' and [links](https://example.test/docs/\(i))."
         }.joined(separator: "\n\n")
