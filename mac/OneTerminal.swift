@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-private enum TerminalInk {
+enum TerminalInk {
     static let text = NWInk.text
     static let subtle = NWInk.muted
     static let blue = OneStyle.ink(0x9de6c8)
@@ -13,6 +13,7 @@ private enum TerminalInk {
     static let prompt = OneStyle.ink(0x18221a)
     static let input = NWInk.panel
     static let panel = NWInk.panel
+    static let raised = NWInk.raised
 }
 
 private struct NativeTerminalType: EnvironmentKey {
@@ -592,7 +593,7 @@ struct TerminalItem: View {
         if message.role == "user" {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "chevron.right").font(.system(size: pointSize * 0.69, weight: .semibold)).foregroundStyle(TerminalInk.blue)
-                TerminalAnswer(source: message.text, blockMarkdown: true)
+                TerminalAnswer(source: message.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Spacer(minLength: 0)
             }
@@ -603,6 +604,8 @@ struct TerminalItem: View {
         } else if let activity = message.activity, let path = activity.agentPath {
             AgentActivityRow(message: message, path: path, session: session)
                 .padding(.leading, 3)
+        } else if message.role == "tool", message.activity?.command != nil {
+            CommandDetailRow(message: message).padding(.horizontal, 3)
         } else if message.role == "tool" {
             let pieces = message.text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
             let heading = pieces.first.map(String.init) ?? message.text
@@ -727,78 +730,6 @@ private struct AgentActivityRow: View {
     private struct Query: Equatable {
         let message: String
         let live, shown, requested: Bool
-    }
-}
-
-// A token burst is shown immediately as plain text, then styled when it pauses.
-// Full block Markdown can normalize list spacing, so keep the CLI's source line breaks.
-private struct TerminalAnswer: View {
-    let source: String
-    var blockMarkdown = false
-    @State private var rendered: AttributedString?
-    @State private var renderedSource = ""
-
-    var body: some View {
-        Group {
-            if let rendered, renderedSource == source { Text(rendered) }
-            else { Text(verbatim: source) }
-        }
-        .textSelection(.enabled)
-        .task(id: source) {
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            guard !Task.isCancelled, source.utf8.count <= 128 * 1024 else { return }
-            rendered = Self.style(source, blockMarkdown: blockMarkdown)
-            renderedSource = source
-        }
-    }
-
-    static func style(_ source: String, blockMarkdown: Bool = false) -> AttributedString {
-        var output = AttributedString()
-        var prose = ""
-        var fence: (marker: Character, length: Int)?
-        let syntax: AttributedString.MarkdownParsingOptions.InterpretedSyntax =
-            blockMarkdown ? .full : .inlineOnlyPreservingWhitespace
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: syntax)
-        func flushProse() {
-            guard !prose.isEmpty else { return }
-            var parsed = (try? AttributedString(markdown: prose, options: options)) ?? AttributedString(prose)
-            for run in Array(parsed.runs) {
-                let intent = run.inlinePresentationIntent
-                parsed[run.range].foregroundColor = TerminalInk.text.opacity(0.95)
-                if run.link != nil { parsed[run.range].foregroundColor = TerminalInk.blue }
-                else if intent?.contains(.stronglyEmphasized) == true { parsed[run.range].foregroundColor = TerminalInk.green }
-                else if intent?.contains(.code) == true { parsed[run.range].foregroundColor = TerminalInk.cyan }
-            }
-            output += parsed
-            prose = ""
-        }
-        let lines = source.split(separator: "\n", omittingEmptySubsequences: false)
-        for (index, line) in lines.enumerated() {
-            let suffix = index + 1 == lines.count ? "" : "\n"
-            let indent = line.prefix { $0 == " " }.count
-            let body = line.dropFirst(indent)
-            let marker = body.first
-            let marks = body.prefix { $0 == marker }
-            let boundary = (marker == "`" || marker == "~") && marks.count >= 3 && indent <= 3
-            if let open = fence {
-                let closing = boundary && marker == open.marker && marks.count >= open.length
-                    && body.dropFirst(marks.count).allSatisfy { $0.isWhitespace }
-                var codeLine = AttributedString(String(line) + suffix)
-                codeLine.foregroundColor = closing ? TerminalInk.subtle : TerminalInk.green
-                output += codeLine
-                if closing { fence = nil }
-            } else if boundary, let marker {
-                flushProse()
-                fence = (marker, marks.count)
-                var language = AttributedString(String(line) + suffix)
-                language.foregroundColor = TerminalInk.subtle
-                output += language
-            } else {
-                prose += String(line) + suffix
-            }
-        }
-        flushProse()
-        return output
     }
 }
 
