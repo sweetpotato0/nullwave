@@ -64,6 +64,29 @@ struct SessionMessage: Identifiable, Equatable {
     var activity: SessionActivity? = nil
 }
 
+/// Prepare only the newest substantial replies while their history is being restored.
+@MainActor
+final class HistoryMarkdownWarmup {
+    private var task: Task<Void, Never>?
+
+    func start<S: Sequence>(_ candidates: S) where S.Element == String {
+        cancel()
+        let sources = Array(candidates.lazy.filter { (256...131_072).contains($0.utf8.count) }.prefix(2))
+        guard !sources.isEmpty else { return }
+        task = Task.detached(priority: .userInitiated) {
+            for source in sources {
+                guard !Task.isCancelled else { return }
+                TranscriptMarkdownDocument.prewarm(source)
+            }
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+    }
+}
+
 struct CommandExecutionInfo: Equatable {
     let turn: String
     let raw: String
@@ -238,6 +261,7 @@ final class Session: ObservableObject {
     private var connected = false
     private var ownsWriter = false
     private var transcriptVisible = false
+    private let markdownWarmup = HistoryMarkdownWarmup()
     private var followTimer: Task<Void, Never>?
     private var followGeneration = 0
     private var followReady = false
@@ -452,6 +476,7 @@ final class Session: ObservableObject {
             self.model = result?["model"] as? String ?? summary.model
             self.effort = result?["reasoningEffort"] as? String
             let turns = thread["turns"] as? [Object] ?? []
+            self.prepareHistoryMarkdown(turns)
             self.hydrate(turns)
             self.phase = .ready
             let status = thread["status"] as? Object
@@ -482,6 +507,7 @@ final class Session: ObservableObject {
     func setTranscriptVisible(_ visible: Bool) {
         guard transcriptVisible != visible else { return }
         transcriptVisible = visible
+        if !visible { markdownWarmup.cancel() }
         if followReady {
             cancelFollowing()
             if visible { scheduleFollow(after: 0) }
@@ -578,6 +604,7 @@ final class Session: ObservableObject {
     }
 
     private func replaceReadTurns(_ turns: [Object], preservingPrefix: Bool) {
+        if newestReadTurn == nil { prepareHistoryMarkdown(turns) }
         let start = preservingPrefix ? rowsBeforeNewestTurn : 0
         var suffix: [SessionMessage] = []
         var latest: String?
@@ -1057,6 +1084,18 @@ final class Session: ObservableObject {
         phase = approval == nil ? (activeTurn == nil ? .ready : .running) : .waiting
     }
 
+    private func prepareHistoryMarkdown(_ turns: [Object]) {
+        guard transcriptVisible else { return }
+        let items = turns.suffix(4).reversed().lazy.flatMap { turn in
+            (turn["items"] as? [Object] ?? []).suffix(16).reversed()
+        }
+        markdownWarmup.start(items.prefix(16).lazy.compactMap { item -> String? in
+            let kind = item["type"] as? String
+            guard kind == "agentMessage" || kind == "plan" else { return nil }
+            return item["text"] as? String
+        })
+    }
+
     private func hydrate(_ turns: [Object]) {
         for turn in turns {
             guard let id = turn["id"] as? String else { continue }
@@ -1205,6 +1244,7 @@ final class Session: ObservableObject {
     }
 
     private func clearThread() {
+        markdownWarmup.cancel()
         flushText()
         endOperations()
         cancelFollowing()

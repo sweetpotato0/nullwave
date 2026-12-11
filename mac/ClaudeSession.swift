@@ -53,6 +53,8 @@ final class ClaudeSession: ObservableObject {
     private var failedResult = false
     private var pendingPrompt: String?
     private var historyTask: Task<Void, Never>?
+    private let markdownWarmup = HistoryMarkdownWarmup()
+    private var transcriptVisible = false
 
     init(projectURL: URL, resumeID: String? = nil) {
         self.projectURL = projectURL.standardizedFileURL.resolvingSymlinksInPath()
@@ -64,6 +66,7 @@ final class ClaudeSession: ObservableObject {
             let task = Task.detached(priority: .utility) { Self.history(project: directory, id: resumeID) }
             let rows = await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
             guard let self, !Task.isCancelled, !self.closed else { return }
+            self.prepareHistoryMarkdown(rows)
             for row in rows { self.restore(row) }
             self.loading = false
             if let text = self.pendingPrompt {
@@ -71,6 +74,23 @@ final class ClaudeSession: ObservableObject {
                 self.send(text)
             }
         }
+    }
+
+    func setTranscriptVisible(_ visible: Bool) {
+        transcriptVisible = visible
+        if !visible { markdownWarmup.cancel() }
+    }
+
+    private func prepareHistoryMarkdown(_ rows: [Packet]) {
+        guard transcriptVisible else { return }
+        let blocks = rows.suffix(16).reversed().lazy.filter { $0["type"] as? String == "assistant" }.flatMap { row in
+            let message = row["message"] as? Packet
+            return (message?["content"] as? [Packet] ?? []).suffix(8).reversed()
+        }
+        markdownWarmup.start(blocks.prefix(16).lazy.compactMap { block -> String? in
+            guard block["type"] as? String == "text" else { return nil }
+            return block["text"] as? String
+        })
     }
 
     private nonisolated static func history(project: URL, id: String) -> [Packet] {
@@ -235,6 +255,7 @@ final class ClaudeSession: ObservableObject {
     func close() {
         guard !closed else { return }
         closed = true
+        markdownWarmup.cancel()
         token = UUID()
         historyTask?.cancel()
         closeInput()

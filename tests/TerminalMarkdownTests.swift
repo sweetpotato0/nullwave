@@ -96,6 +96,36 @@ struct TerminalMarkdownTests {
             .code(language: "sh", source: "printf 'A | B'"), .spacing, .quote("Ready")
         ])
 
+        // Compare every incremental result with cold parsing. The last header or
+        // delimiter can turn back into prose; likewise an apparently closed fence
+        // can reopen if its closing line receives another character.
+        var snapshot = TerminalMarkdownParser.snapshot("## Intro\n\nStable paragraph\n\n")
+        let chunks = [
+            "A | B", "\n--- | ---", "x", "\r", "\n", "\nName | Value", "\r", "\n--- | ---",
+            "\r", "\nA | 1", "\n", "\n```swift", "\nlet number = 1\n```", "not finished",
+            "\n```\n", "- row 1\n- row 2", "\n", "\n**inline", " emphasis**", "\n", "😀",
+            "\n\n", "表格 | 字段\n--- | ---\na | b\n"
+        ]
+        for chunk in chunks {
+            let source = snapshot.source + chunk
+            let next = TerminalMarkdownParser.snapshot(source, reusing: snapshot)
+            guard next.reusedBlockCount > 0,
+                  next.blocks.prefix(next.reusedBlockCount).elementsEqual(snapshot.blocks.prefix(next.reusedBlockCount)),
+                  next.blocks == TerminalMarkdownParser.parse(source) else {
+                print("FAIL appended chunk: \(String(reflecting: chunk))")
+                failures += 1
+                break
+            }
+            snapshot = next
+        }
+        for replacement in ["短", "Different transcript with a much longer prefix " + snapshot.source] {
+            let replaced = TerminalMarkdownParser.snapshot(replacement, reusing: snapshot)
+            if replaced.reusedBlockCount != 0 || replaced.blocks != TerminalMarkdownParser.parse(replacement) {
+                failures += 1
+                print("FAIL replaced source")
+            }
+        }
+
         guard failures == 0 else { exit(1) }
         print("Terminal Markdown parser regression tests passed")
     }

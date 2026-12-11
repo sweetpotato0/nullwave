@@ -3,39 +3,39 @@ import SwiftUI
 struct TerminalAnswer: View {
     let source: String
     @Environment(\.nativeTerminalType) private var typography
-    @State private var document: TranscriptMarkdownDocument?
+    @State private var cursor = TranscriptMarkdownCursor()
 
     var body: some View {
+        let document = cursor.document(for: source)
         Group {
-            if let document, document.source == source {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(document.blocks.indices, id: \.self) { index in
-                        render(document.blocks[index])
-                    }
-                }
-            } else { Text(verbatim: source) }
+            // Large answers may contain hundreds of rows. Only lay out visible rows in the transcript.
+            if document.blocks.count > 64 {
+                LazyVStack(alignment: .leading, spacing: 0) { rows(document) }
+            } else {
+                VStack(alignment: .leading, spacing: 0) { rows(document) }
+            }
         }
         .textSelection(.enabled)
-        .task(id: source) {
-            // Give a burst of deltas time to settle while showing each update immediately.
-            if document != nil { try? await Task.sleep(nanoseconds: 100_000_000) }
-            guard !Task.isCancelled, let next = await TranscriptMarkdownDocument.load(source),
-                  !Task.isCancelled else { return }
-            document = next
+        .onDisappear { cursor.remember() }
+    }
+
+    private func rows(_ document: TranscriptMarkdownDocument) -> some View {
+        ForEach(document.blocks.indices, id: \.self) { index in
+            render(document.blocks[index])
         }
     }
 
     @ViewBuilder
-    private func render(_ block: MarkdownBlock<AttributedString>) -> some View {
+    private func render(_ block: TerminalMarkdownBlock) -> some View {
         switch block {
         case .text(let source):
-            Text(source)
+            Text(TranscriptMarkdownDocument.styled(source))
                 .font(typography.font(size: typography.pointSize))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 2)
         case .heading(let level, let source):
             let size = typography.pointSize * (level == 1 ? 1.55 : level == 2 ? 1.28 : 1.08)
-            Text(source).font(typography.font(size: size, weight: .semibold))
+            Text(TranscriptMarkdownDocument.styled(source)).font(typography.font(size: size, weight: .semibold))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, level == 1 ? 8 : 5).padding(.bottom, 3)
@@ -43,7 +43,7 @@ struct TerminalAnswer: View {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 Text(verbatim: marker).foregroundStyle(TerminalInk.cyan)
                     .frame(minWidth: typography.pointSize, alignment: .trailing)
-                Text(source).fixedSize(horizontal: false, vertical: true)
+                Text(TranscriptMarkdownDocument.styled(source)).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .font(typography.font(size: typography.pointSize))
@@ -52,7 +52,7 @@ struct TerminalAnswer: View {
         case .quote(let source):
             HStack(alignment: .top, spacing: 8) {
                 Capsule().fill(TerminalInk.cyan.opacity(0.75)).frame(width: 2)
-                Text(source).fixedSize(horizontal: false, vertical: true)
+                Text(TranscriptMarkdownDocument.styled(source)).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .font(typography.font(size: typography.pointSize))
@@ -82,7 +82,7 @@ struct TerminalAnswer: View {
                         GridRow {
                             ForEach(alignments.indices, id: \.self) { columnIndex in
                                 let alignment = alignments[columnIndex]
-                                Text(rows[rowIndex][columnIndex])
+                                Text(TranscriptMarkdownDocument.styled(rows[rowIndex][columnIndex]))
                                     .font(typography.font(size: typography.pointSize * 0.9, weight: rowIndex == 0 ? .semibold : .regular))
                                     .multilineTextAlignment(textAlignment(alignment))
                                     .frame(minWidth: 72, maxWidth: 260, alignment: frameAlignment(alignment))
@@ -115,56 +115,89 @@ struct TerminalAnswer: View {
 
 }
 
-private final class TranscriptMarkdownDocument {
-    let source: String
-    let blocks: [MarkdownBlock<AttributedString>]
+// Keep one live revision per mounted reply. Intermediate token bursts must not evict cached history.
+private final class TranscriptMarkdownCursor {
+    private var last: TranscriptMarkdownDocument?
 
-    private init(source: String, blocks: [MarkdownBlock<AttributedString>]) {
-        self.source = source
-        self.blocks = blocks
+    func document(for source: String) -> TranscriptMarkdownDocument {
+        if let last, last.snapshot.source == source { return last }
+        let next = TranscriptMarkdownDocument.resolve(source, previous: last)
+        last = next
+        return next
     }
 
-    private static let cache: NSCache<NSString, TranscriptMarkdownDocument> = {
+    func remember() { last?.cache() }
+}
+
+final class TranscriptMarkdownDocument {
+    fileprivate let snapshot: TerminalMarkdownParser.Snapshot
+    fileprivate var blocks: [TerminalMarkdownBlock] { snapshot.blocks }
+
+    private init(_ source: String, previous: TranscriptMarkdownDocument?) {
+        snapshot = TerminalMarkdownParser.snapshot(source, reusing: previous?.snapshot)
+    }
+
+    private static let documents: NSCache<NSString, TranscriptMarkdownDocument> = {
         let cache = NSCache<NSString, TranscriptMarkdownDocument>()
         cache.countLimit = 256
         cache.totalCostLimit = 12 * 1024 * 1024
         return cache
     }()
 
-    static func load(_ source: String) async -> TranscriptMarkdownDocument? {
-        let key = source as NSString
-        if let document = cache.object(forKey: key) { return document }
-        var blocks = [MarkdownBlock<AttributedString>]()
-        for block in TerminalMarkdownParser.parse(source) {
-            guard !Task.isCancelled else { return nil }
-            switch block {
-            case .text(let text): blocks.append(.text(styled(text)))
-            case .heading(let level, let text): blocks.append(.heading(level: level, text: styled(text)))
-            case .list(let marker, let indent, let text):
-                blocks.append(.list(marker: marker, indentation: indent, text: styled(text)))
-            case .quote(let text): blocks.append(.quote(styled(text)))
-            case .code(let language, let code): blocks.append(.code(language: language, source: code))
-            case .table(let rows, let alignments):
-                blocks.append(.table(rows: rows.map { $0.map(styled) }, alignments: alignments))
-            case .separator: blocks.append(.separator)
-            case .spacing: blocks.append(.spacing)
-            }
-        }
-        let document = TranscriptMarkdownDocument(source: source, blocks: blocks)
-        cache.setObject(document, forKey: key, cost: source.utf8.count * 4 + blocks.count * 128)
+    fileprivate func cache() {
+        Self.documents.setObject(self, forKey: snapshot.source as NSString,
+                                 cost: snapshot.source.utf8.count * 2 + blocks.count * 128)
+    }
+
+    fileprivate static func resolve(_ source: String, previous: TranscriptMarkdownDocument?) -> TranscriptMarkdownDocument {
+        if let document = documents.object(forKey: source as NSString) { return document }
+        let document = TranscriptMarkdownDocument(source, previous: previous)
+        if previous == nil { document.cache() }
         return document
     }
 
-    private static func styled(_ source: String) -> AttributedString {
+    // History opens at the end. Warm the same cache visible rows read on the first layout.
+    static func prewarm(_ source: String) {
+        let document = resolve(source, previous: nil)
+        for block in document.blocks.suffix(16).reversed() {
+            guard !Task.isCancelled else { return }
+            switch block {
+            case .text(let text), .heading(_, let text), .list(_, _, let text), .quote(let text):
+                _ = styled(text)
+            case .table(let rows, _):
+                for row in rows.suffix(8) {
+                    for cell in row.prefix(12) { _ = styled(cell) }
+                }
+            case .code, .separator, .spacing: break
+            }
+        }
+    }
+
+    private final class InlineText {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+
+    private static let inlineText: NSCache<NSString, InlineText> = {
+        let cache = NSCache<NSString, InlineText>()
+        cache.countLimit = 2048
+        cache.totalCostLimit = 8 * 1024 * 1024
+        return cache
+    }()
+
+    fileprivate static func styled(_ source: String) -> AttributedString {
+        let key = source as NSString
+        if let entry = inlineText.object(forKey: key) { return entry.value }
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         var parsed = (try? AttributedString(markdown: source, options: options)) ?? AttributedString(source)
+        parsed.foregroundColor = TerminalInk.text.opacity(0.95)
         for run in Array(parsed.runs) {
             let intent = run.inlinePresentationIntent
-            parsed[run.range].foregroundColor = TerminalInk.text.opacity(0.95)
             if run.link != nil { parsed[run.range].foregroundColor = TerminalInk.blue }
             else if intent?.contains(.stronglyEmphasized) == true { parsed[run.range].foregroundColor = TerminalInk.green }
             else if intent?.contains(.code) == true { parsed[run.range].foregroundColor = TerminalInk.cyan }
         }
+        inlineText.setObject(InlineText(parsed), forKey: key, cost: source.utf8.count * 4 + 128)
         return parsed
     }
 }

@@ -87,6 +87,8 @@ struct ClaudeSessionView: View {
         .lineSpacing(typography.lineSpacing(size: fontSize))
         .environment(\.nativeTerminalType, typography)
         .padding(.leading, 3).padding(.trailing, 10)
+        .onAppear { session.setTranscriptVisible(true) }
+        .onDisappear { session.setTranscriptVisible(false) }
         .onExitCommand { if session.isRunning { session.stop() } }
     }
     private func submit() {

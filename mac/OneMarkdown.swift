@@ -27,11 +27,46 @@ enum TerminalMarkdownParser {
         let indentation: Int
     }
 
+    struct Snapshot {
+        let source: String
+        let blocks: [TerminalMarkdownBlock]
+        let reusedBlockCount: Int
+        fileprivate let restartByte: Int
+        fileprivate let stableBlockCount: Int
+    }
+
     static func parse(_ source: String) -> [TerminalMarkdownBlock] {
-        let lines = source.split(omittingEmptySubsequences: false) {
-            $0 == "\n" || $0 == "\r\n" || $0 == "\r"
+        snapshot(source).blocks
+    }
+
+    static func snapshot(_ source: String, reusing previous: Snapshot? = nil) -> Snapshot {
+        let prefix = previous.flatMap { old -> Snapshot? in
+            guard source.utf8.count >= old.source.utf8.count,
+                  source.utf8.prefix(old.source.utf8.count).elementsEqual(old.source.utf8) else { return nil }
+            return old
         }
-        var blocks = [TerminalMarkdownBlock]()
+        let reused = prefix?.stableBlockCount ?? 0
+        var blocks = prefix.map { Array($0.blocks.prefix(reused)) } ?? []
+        let start = source.utf8.index(source.startIndex, offsetBy: prefix?.restartByte ?? 0)
+        let suffix = source[start...]
+        let lines: [Substring]
+        if suffix.utf8.contains(13) {
+            lines = suffix.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }
+        } else {
+            lines = suffix.utf8.split(separator: 10, omittingEmptySubsequences: false).map {
+                suffix[$0.startIndex..<$0.endIndex]
+            }
+        }
+
+        var restart = start
+        var stable = reused
+        // Reparse from a block boundary confirmed by a complete line. The final line
+        // (and a table's delimiter) may still change meaning when bytes arrive.
+        func checkpoint(at index: Int, confirmedThrough end: Int) {
+            guard end + 1 < lines.count, blocks.last != .spacing else { return }
+            restart = lines[index].startIndex
+            stable = blocks.count
+        }
         var prose = [Substring]()
         var code = [Substring]()
         var fence: Fence?
@@ -61,6 +96,7 @@ enum TerminalMarkdownParser {
 
             if let opening = openingFence(in: line) {
                 flushProse()
+                checkpoint(at: index, confirmedThrough: index)
                 fence = opening
                 index += 1
                 continue
@@ -68,6 +104,7 @@ enum TerminalMarkdownParser {
 
             if let block = lineBlock(line) {
                 flushProse()
+                checkpoint(at: index, confirmedThrough: index)
                 if block != .spacing || (!blocks.isEmpty && blocks.last != .spacing) {
                     blocks.append(block)
                 }
@@ -81,6 +118,7 @@ enum TerminalMarkdownParser {
                let alignments = tableAlignments(from: delimiter),
                header.count == alignments.count {
                 flushProse()
+                checkpoint(at: index, confirmedThrough: index + 1)
                 var rows = [header]
                 index += 2
                 while index < lines.count, lineBlock(lines[index]) == nil,
@@ -92,6 +130,7 @@ enum TerminalMarkdownParser {
                 continue
             }
 
+            if prose.isEmpty { checkpoint(at: index, confirmedThrough: index) }
             prose.append(line)
             index += 1
         }
@@ -101,13 +140,15 @@ enum TerminalMarkdownParser {
             blocks.append(.code(language: openFence.language, source: code.joined(separator: "\n")))
         }
         while case .spacing? = blocks.last { blocks.removeLast() }
-        return blocks
+        return Snapshot(source: source, blocks: blocks, reusedBlockCount: reused,
+                        restartByte: source.utf8.distance(from: source.startIndex, to: restart), stableBlockCount: stable)
     }
 
     private static func lineBlock(_ line: Substring) -> TerminalMarkdownBlock? {
         let indentation = line.prefix { $0 == " " }.count
         let content = line.dropFirst(indentation)
-        guard !content.trimmingCharacters(in: .whitespaces).isEmpty else {
+        guard let first = content.first else { return .spacing }
+        if first.isWhitespace && content.trimmingCharacters(in: .whitespaces).isEmpty {
             return .spacing
         }
 
@@ -148,9 +189,14 @@ enum TerminalMarkdownParser {
     }
 
     private static func isHorizontalRule(_ content: Substring) -> Bool {
-        let marks = content.filter { !$0.isWhitespace }
-        guard let marker = marks.first, ["-", "*", "_"].contains(marker) else { return false }
-        return marks.count >= 3 && marks.allSatisfy { $0 == marker }
+        let marks = content.drop(while: \.isWhitespace)
+        guard let marker = marks.first, marker == "-" || marker == "*" || marker == "_" else { return false }
+        var count = 0
+        for value in marks {
+            if value == marker { count += 1 }
+            else if !value.isWhitespace { return false }
+        }
+        return count >= 3
     }
 
     private static func openingFence(in line: Substring) -> Fence? {
@@ -175,7 +221,7 @@ enum TerminalMarkdownParser {
 
     private static func tableCells(in line: Substring) -> [String]? {
         let indent = line.prefix { $0 == " " }.count
-        guard indent <= 3, line.dropFirst(indent).first != "\t", line.contains("|") else { return nil }
+        guard indent <= 3, line.dropFirst(indent).first != "\t", line.utf8.contains(124) else { return nil }
 
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         var cells = [String]()
