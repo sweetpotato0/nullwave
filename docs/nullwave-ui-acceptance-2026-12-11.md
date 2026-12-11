@@ -401,3 +401,25 @@ swiftc mac/OneMarkdown.swift tests/TerminalMarkdownTests.swift -o /tmp/nullwave-
 swiftc mac/TranscriptFileLink.swift tests/TranscriptFileLinkTests.swift -o /tmp/nullwave-file-links
 /tmp/nullwave-file-links
 ```
+
+## 34. 从文件树预览图片
+
+| 验收项 | 操作与结果 |
+| --- | --- |
+| 单击文件 | 在文件树中单击双色 PNG，右侧文件区显示两块色带。窗口位图验证了两种颜色。 |
+| 图片尺寸与方向 | 4000 × 500 的 BMP 超过 1 MiB，内联预览按比例解码为 3072 × 384。带旋转信息的 JPEG 按 EXIF 方向显示。 |
+| 格式与工具栏 | 验证 PNG、JPEG、GIF、WebP、HEIC、BMP、ICNS 和 SVG。位图提供快速预览和整文件引用。选择可编辑的 SVG 可切换到源码。 |
+| 连续切换与刷新 | 连续点选 Markdown、位图和 SVG，最后显示所选 SVG。将当前图片替换为损坏的数据后刷新，预览清空并显示错误；重新选择 Markdown 后可正常阅读和编辑。 |
+
+内联图片预览显示首帧，输入上限为 64 MiB，解码长边上限为 3072 像素。原始文件保留原尺寸。
+
+## 35. 在选中文字旁引用文件行
+
+| 验收项 | 操作与结果 |
+| --- | --- |
+| 普通预览和编辑 | 分别在这两种模式选中含中文和 emoji 的相同两行。两次按钮距选区末字均约 2.6 pt，点击均得到 `@Source.swift#L14-L15`。 |
+| 会话输入框 | 从已签名的 Nullwave 应用打开测试项目，分别从只读和编辑模式点击选区旁的 `@`。两次都回到 Codex 会话，第二次引用追加到已有草稿。 |
+| Markdown 阅读 | 在渲染后的内容中跨空行选取文字，得到源文件范围 `@Guide.md#L12-L14`。将窗口缩窄到 580 pt，鼠标拖选两条列表项后点击按钮，得到 `@Guide.md#L5-L6`。 |
+| 滚动和取消 | 将选区滚出视口，按钮随之隐藏。清除选区后按钮消失。鼠标点击与 macOS 辅助功能的按下操作均能引用。 |
+
+在 macOS 上运行 `tests/run-macos-tests.sh file-preview`，可复验图片读取、快速切换、损坏文件处理和选区行号映射。

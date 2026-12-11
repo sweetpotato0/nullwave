@@ -118,6 +118,7 @@ enum FileSourceSyntax {
     static func icon(for path: String, directory: Bool, link: Bool, palette: FileSyntaxPalette) -> (String, Color) {
         if link { return ("link", palette.blue) }
         if directory { return ("folder", palette.blue) }
+        if FileImagePreview.supports(path) { return ("photo", palette.purple) }
         switch language(for: path) {
         case "ini", "json", "yaml", "makefile": return ("curlybraces", palette.yellow)
         case "markdown": return ("doc.richtext", palette.blue)
@@ -126,7 +127,6 @@ enum FileSourceSyntax {
         case .some: return ("chevron.left.forwardslash.chevron.right", palette.green)
         case .none:
             switch (path as NSString).pathExtension.lowercased() {
-            case "png", "jpg", "jpeg", "gif", "webp", "icns", "heic": return ("photo", palette.purple)
             case "zip", "tgz", "gz", "tar", "xz", "7z": return ("shippingbox", palette.yellow)
             default: return ("doc.text", palette.muted)
             }

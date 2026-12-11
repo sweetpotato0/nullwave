@@ -6,9 +6,10 @@ enum FileTreeAction: String, Identifiable {
     case reveal = "在 Finder 中显示", open = "用默认应用打开"
     var id: Self { self }
 
-    static func actions(directory: Bool) -> [Self] {
+    static func actions(for entry: FileEntry) -> [Self] {
+        let directory = entry.directory
         var actions: [Self] = [directory ? .browse : .quickLook]
-        if !directory { actions.append(.format) }
+        if entry.regular, !FileImagePreview.supports(entry.path) || FileImagePreview.isSVG(entry.path) { actions.append(.format) }
         actions += [.reference, .copyName, .copyRelative, .copyAbsolute, .reveal]
         if !directory { actions.append(.open) }
         return actions
@@ -29,13 +30,13 @@ enum FileTreeAction: String, Identifiable {
 
 struct OneFileMenu: View {
     let point: CGPoint
-    let directory: Bool
+    let entry: FileEntry
     let theme: String
     let choose: (FileTreeAction) -> Void
     let close: () -> Void
     @Environment(\.isEnabled) private var enabled
     @State private var selected: FileTreeAction?
-    private var items: [FileTreeAction] { FileTreeAction.actions(directory: directory) }
+    private var items: [FileTreeAction] { FileTreeAction.actions(for: entry) }
     private var palette: FileSyntaxPalette { FileSyntaxPalette(theme) }
 
     var body: some View {

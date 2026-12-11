@@ -55,6 +55,12 @@ struct FileEntry: Identifiable {
 
 private enum FileBrowserIO {
     static let maxBytes = 1024 * 1024
+    private static let maxImageBytes = 64 * 1024 * 1024
+
+    enum Preview {
+        case text(String, [FileCodeLine])
+        case image(CGImage, svgSource: String?)
+    }
 
     private static func descriptor(_ root: URL, _ relative: String, directory: Bool) throws -> Int32 {
         let parts = relative.isEmpty ? [] : relative.split(separator: "/", omittingEmptySubsequences: false)
@@ -118,20 +124,46 @@ private enum FileBrowserIO {
 
     // Walk each component through a directory descriptor. O_NOFOLLOW also protects against a
     // file or ancestor being replaced by a symlink between selection and preview.
-    static func text(_ root: URL, _ relative: String) throws -> String {
+    private static func data(_ root: URL, _ relative: String, limit: Int) throws -> Data {
         let fd = try descriptor(root, relative, directory: false)
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
             throw issue("Preview is available for regular files.")
         }
-        guard info.st_size <= maxBytes else { throw issue("This file exceeds the 1 MB preview limit.") }
-        let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: maxBytes + 1) ?? Data()
-        guard data.count <= maxBytes else { throw issue("This file exceeds the 1 MB preview limit.") }
+        let limitMessage = "文件超过 \(limit / (1024 * 1024)) MiB 预览上限。"
+        guard info.st_size <= limit else { throw issue(limitMessage) }
+        let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: limit + 1) ?? Data()
+        guard data.count <= limit else { throw issue(limitMessage) }
+        return data
+    }
+
+    static func text(_ root: URL, _ relative: String) throws -> String {
+        let data = try data(root, relative, limit: maxBytes)
         guard !data.contains(0), let text = String(data: data, encoding: .utf8) else {
             throw issue("Binary file · text preview unavailable")
         }
         return text
+    }
+
+    static func preview(_ root: URL, _ path: String) throws -> Preview {
+        try Task.checkCancellation()
+        if FileImagePreview.supports(path) {
+            let data = try data(root, path, limit: maxImageBytes)
+            try Task.checkCancellation()
+            let svgSource = FileImagePreview.isSVG(path) && data.count <= maxBytes && !data.contains(0)
+                ? String(data: data, encoding: .utf8) : nil
+            do {
+                return .image(try FileImagePreview.decode(data, path: path), svgSource: svgSource)
+            } catch {
+                // Keep malformed SVG source available for repair.
+                if let svgSource { return .text(svgSource, FileSourceSyntax.lines(for: svgSource, path: path)) }
+                throw error
+            }
+        }
+        let source = try text(root, path)
+        try Task.checkCancellation()
+        return .text(source, FileSourceSyntax.lines(for: source, path: path))
     }
 
     static func save(_ root: URL, path: String, original: String, edited: String) throws {
@@ -266,6 +298,7 @@ private enum FileFormatter {
 final class FileBrowserState: ObservableObject {
     @Published private(set) var scope = ""
     @Published private(set) var code: [FileCodeLine] = []
+    @Published private(set) var image: CGImage?
     @Published var rows: [FileEntry] = []
     @Published var expanded: Set<String> = []
     @Published var selection: String?
@@ -286,6 +319,12 @@ final class FileBrowserState: ObservableObject {
     private var loading: Set<String> = []
     private var generation = UUID()
     private var selectionRevision = UUID()
+    private var previewTask: Task<Result<FileBrowserIO.Preview, Error>, Never>?
+
+    func canEdit(_ path: String?) -> Bool {
+        guard let path, selection == path, !reading, !saving, error == nil else { return false }
+        return image == nil || (FileImagePreview.isSVG(path) && !preview.isEmpty)
+    }
 
     func requestOpen(_ link: TranscriptFileLink) {
         pendingLink = TranscriptFileRequest(link: link)
@@ -313,13 +352,14 @@ final class FileBrowserState: ObservableObject {
     }
 
     func refresh(_ root: URL, preserve: Bool) {
+        previewTask?.cancel()
         generation = UUID()
         loading = []
         previewCache.removeAll(keepingCapacity: true)
         treeError = nil
         if !preserve {
             children = [:]; rows = []; expanded = []; selection = nil
-            reading = false; error = nil; preview = ""; code = []
+            reading = false; error = nil; preview = ""; code = []; image = nil
         }
         load(scope, root: root)
         for dir in expanded { load(dir, root: root) }
@@ -373,43 +413,58 @@ final class FileBrowserState: ObservableObject {
 
     func select(_ path: String, root: URL, reload: Bool = false) {
         guard reload || !(selection == path && reading) else { return }
-        if selection == path, let cached = previewCache[path] {
+        if !reload, selection == path, image != nil { return }
+        previewTask?.cancel()
+        selectionRevision = UUID()
+        let changed = selection != path
+        selection = path
+        if !reload, let cached = previewCache[path] {
+            image = nil
             reading = false
             error = nil
             preview = cached.source
             code = cached.code
             return
         }
-        if selection != path || (preview.isEmpty && code.isEmpty) {
+        if changed || (preview.isEmpty && code.isEmpty && image == nil) {
             preview = ""
             error = nil
             reading = true
             code = []
+            image = nil
         }
-        selection = path
-        selectionRevision = UUID()
         let revision = selectionRevision
         let dataset = generation
+        let task = Task.detached(priority: .userInitiated) {
+            Result { try FileBrowserIO.preview(root, path) }
+        }
+        previewTask = task
         Task {
-            let result = await Task.detached(priority: .userInitiated) { Result {
-                let text = try FileBrowserIO.text(root, path)
-                return (text, FileSourceSyntax.lines(for: text, path: path))
-            } }.value
+            let result = await task.value
             guard revision == selectionRevision, dataset == generation else { return }
+            previewTask = nil
             reading = false
             switch result {
-            case .success(let document):
+            case .success(.text(let source, let lines)):
                 error = nil
-                preview = document.0
-                code = document.1
-                previewCache[path] = (document.0, document.1)
-            case .failure(let problem): error = problem.localizedDescription
+                image = nil
+                preview = source
+                code = lines
+                previewCache[path] = (source, lines)
+            case .success(.image(let bitmap, let svgSource)):
+                error = nil
+                preview = svgSource ?? ""
+                code = []
+                image = bitmap
+            case .failure(let problem):
+                image = nil
+                preview = ""
+                code = []
+                error = problem.localizedDescription
             }
         }
     }
 }
-
-private let fileMuted = Color(white: 0.56)
 
 struct OneFiles: View {
     let project: URL
@@ -448,7 +503,6 @@ struct OneFiles: View {
     @State private var quickLookURL: URL?
     @State private var fileActionError: String?
     @FocusState private var focusedFilePath: String?
-    @State private var editorSelection: NSRange?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var fileSize: CGFloat { typography.pointSize * CGFloat(zoom) / 100 }
@@ -502,7 +556,7 @@ struct OneFiles: View {
             }
             .overlay {
                 if let menuTarget {
-                    OneFileMenu(point: menuPoint, directory: menuTarget.directory, theme: theme,
+                    OneFileMenu(point: menuPoint, entry: menuTarget, theme: theme,
                                 choose: { perform($0, on: menuTarget) }, close: { self.menuTarget = nil })
                         .id(menuTarget.path)
                 }
@@ -525,7 +579,6 @@ struct OneFiles: View {
             if linkedPath != current { linkedPath = nil; linkFocus = nil }
             markdownSource = linkFocus?.link.location != nil
             copied = false
-            editorSelection = nil
         }
         .task(id: browser.pendingLink?.id) {
             if let request = browser.pendingLink { await openReference(request) }
@@ -533,7 +586,6 @@ struct OneFiles: View {
         .onChange(of: browser.saving) { saving in
             if !saving, let request = browser.pendingLink { browser.requestOpen(request.link) }
         }
-        .onChange(of: browser.draft != nil) { editing in if !editing { editorSelection = nil } }
         .onDisappear { copyFeedback?.cancel() }
         .task(id: project) {
             let monitor = ProjectFileEvents(project)
@@ -798,38 +850,50 @@ struct OneFiles: View {
     }
 
     @ViewBuilder private func editingControls(compact: Bool) -> some View {
+        let imagePath = path.map(FileImagePreview.supports) == true
+        let hasImage = browser.draft == nil && path == browser.selection && browser.image != nil
+        let showEdit = !imagePath || browser.canEdit(path)
         if browser.draft != nil {
             fileButton(browser.saving ? "保存中" : "保存", icon: "checkmark", compact: compact,
                        accent: palette.green, action: save)
                 .keyboardShortcut("s", modifiers: .command).disabled(browser.saving)
             fileButton("退出编辑", icon: "arrow.uturn.backward", compact: compact) { navigate {} }
                 .disabled(browser.saving)
-        } else {
+        } else if showEdit {
             fileButton("编辑文件", icon: "pencil", compact: compact) {
                 browser.original = browser.preview
                 browser.draft = browser.original
-            }.disabled(path == nil || path != browser.selection || browser.reading || browser.error != nil)
+            }.disabled(!browser.canEdit(path))
         }
-        fileButton("格式化文件", icon: "wand.and.stars", compact: compact, accent: palette.green,
-                   action: formatCurrent)
-            .disabled(path == nil || browser.reading || browser.error != nil || showChanges)
-        HStack(spacing: 0) {
-            zoomButton("minus", label: "缩小字号") { zoom = max(60, zoom - 10) }.disabled(zoom <= 60)
-            zoomButton("textformat.size", label: "恢复 100%（当前 \(zoom)%）") { zoom = 100 }
-            zoomButton("plus", label: "放大字号") { zoom = min(180, zoom + 10) }.disabled(zoom >= 180)
+        if browser.draft != nil || showEdit {
+            fileButton("格式化文件", icon: "wand.and.stars", compact: compact, accent: palette.green,
+                       action: formatCurrent)
+                .disabled(path == nil || browser.reading || browser.error != nil || showChanges)
         }
-        .padding(2).background(palette.muted.opacity(0.065), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(palette.muted.opacity(0.21)))
-        fileButton(copied ? "已复制" : "复制", icon: copied ? "checkmark" : "doc.on.doc", compact: compact) {
-            guard let copyText else { return }
-            copy(copyText)
-            copied = true
-            copyFeedback?.cancel()
-            copyFeedback = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 1_150_000_000)
-                if !Task.isCancelled { copied = false }
+        if hasImage {
+            fileButton("快速预览", icon: "eye", compact: compact) {
+                if let path { quickLookURL = project.appendingPathComponent(path) }
             }
-        }.disabled(copyText == nil)
+        }
+        if showChanges || browser.draft != nil || (!hasImage && showEdit) {
+            HStack(spacing: 0) {
+                zoomButton("minus", label: "缩小字号") { zoom = max(60, zoom - 10) }.disabled(zoom <= 60)
+                zoomButton("textformat.size", label: "恢复 100%（当前 \(zoom)%）") { zoom = 100 }
+                zoomButton("plus", label: "放大字号") { zoom = min(180, zoom + 10) }.disabled(zoom >= 180)
+            }
+            .padding(2).background(palette.muted.opacity(0.065), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(palette.muted.opacity(0.21)))
+            fileButton(copied ? "已复制" : "复制", icon: copied ? "checkmark" : "doc.on.doc", compact: compact) {
+                guard let copyText else { return }
+                copy(copyText)
+                copied = true
+                copyFeedback?.cancel()
+                copyFeedback = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_150_000_000)
+                    if !Task.isCancelled { copied = false }
+                }
+            }.disabled(copyText == nil)
+        }
         fileButton("抛给 " + referenceTarget, icon: "at", compact: compact, accent: palette.blue) {
             if let path { onReference(path) }
         }.disabled(path == nil)
@@ -868,7 +932,9 @@ struct OneFiles: View {
             if markdown {
                 Button(markdownSource ? "显示阅读视图" : "显示 Markdown 源码") { markdownSource.toggle() }
             }
-            Button(wrap ? "关闭折行" : "开启折行") { wrap.toggle() }
+            if showChanges || browser.draft != nil || browser.image == nil {
+                Button(wrap ? "关闭折行" : "开启折行") { wrap.toggle() }
+            }
             if let path { Button("复制项目相对路径") { copy(path) } }
         } label: { Image(systemName: "ellipsis.circle") }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -1043,6 +1109,7 @@ struct OneFiles: View {
         navigate {
             browser.showingDiff = false
             let root = project
+            browser.select(path, root: root)
             Task {
                 do {
                     let source = try await Task.detached(priority: .userInitiated) {
@@ -1051,8 +1118,7 @@ struct OneFiles: View {
                     let formatted = try await Task.detached(priority: .userInitiated) {
                         try FileFormatter.format(source, path: path)
                     }.value
-                    guard root == project else { return }
-                    browser.selection = path
+                    guard root == project, browser.selection == path else { return }
                     browser.preview = source
                     browser.original = source
                     browser.draft = formatted
@@ -1085,84 +1151,39 @@ struct OneFiles: View {
         }
     }
 
-    private var editorLineRange: ClosedRange<Int>? {
-        guard let selection = editorSelection, selection.length > 0, let draft = browser.draft else { return nil }
-        let start = lineNumber(in: draft, utf16Offset: selection.location)
-        let end = lineNumber(in: draft, utf16Offset: selection.location + selection.length - 1)
-        return start...max(start, end)
-    }
-
-    private func lineNumber(in text: String, utf16Offset: Int) -> Int {
-        let source = text as NSString
-        let offset = min(max(0, utf16Offset), source.length)
-        guard offset > 0 else { return 1 }
-        let prefix = source.substring(with: NSRange(location: 0, length: offset))
-        return prefix.reduce(into: 1) { count, character in
-            if character == "\n" { count += 1 }
-        }
+    private func fileText(_ text: String, path: String, mode: FileDocumentMode, lines: [FileCodeLine]? = nil) -> some View {
+        FileDocumentView(text: text, path: path, mode: mode, lines: lines, typography: typography, size: fileSize,
+                         wrap: wrap, tabSize: tabSize, theme: theme, editable: mode == .editor && !browser.saving,
+                         linkFocus: linkFocus, onEdit: { browser.draft = $0 }, onReference: { range in
+            if let onReferenceRange { onReferenceRange(path, range.lowerBound, range.upperBound) }
+            else { onReference(path) }
+        }).id(path)
     }
 
     @ViewBuilder private var preview: some View {
-        if browser.draft != nil {
-            ZStack(alignment: .topTrailing) {
-                if let saveError = browser.saveError {
-                    Text(saveError).font(.caption).foregroundColor(.orange)
-                        .padding(8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .zIndex(2)
-                        .allowsHitTesting(false)
-                }
-                FileEditor(text: Binding(get: { browser.draft ?? "" }, set: { browser.draft = $0 }), typography: typography,
-                           size: fileSize, wrap: wrap, tabSize: tabSize, textColor: NSColor(palette.text), path: browser.selection ?? "",
-                           syntaxTheme: theme, editable: !browser.saving, linkFocus: linkFocus,
-                           onSelectionChange: { selection in
-                               editorSelection = selection.length > 0 ? selection : nil
-                           })
-                    .padding(14)
-                if let path = browser.selection, let lines = editorLineRange {
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text((path as NSString).lastPathComponent)
-                                .font(NWInk.mono(10, .semibold)).lineLimit(1)
-                            Text(lines.lowerBound == lines.upperBound ? "L\(lines.lowerBound)" : "L\(lines.lowerBound)-L\(lines.upperBound)")
-                                .font(NWInk.mono(9)).foregroundStyle(fileMuted)
-                        }
-                        Button {
-                            if let onReferenceRange {
-                                onReferenceRange(path, lines.lowerBound, lines.upperBound)
-                            } else {
-                                onReference(path)
-                            }
-                            editorSelection = nil
-                        } label: {
-                            Image(systemName: "at")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(palette.blue)
-                                .frame(width: 26, height: 24)
-                                .background(palette.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        }
-                        .buttonStyle(FilePressStyle(tint: palette.blue))
-                        .help("引用选中行")
-                        .accessibilityLabel("引用选中行")
+        if let draft = browser.draft, let path = browser.selection {
+            fileText(draft, path: path, mode: .editor).padding(14)
+                .overlay(alignment: .topLeading) {
+                    if let saveError = browser.saveError {
+                        Text(saveError).font(.caption).foregroundColor(.orange).padding(8).allowsHitTesting(false)
                     }
-                    .padding(.horizontal, 8).padding(.vertical, 6)
-                    .background(OneStyle.sidebar(theme).opacity(0.96), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(palette.blue.opacity(0.35)))
-                    .shadow(color: palette.blue.opacity(0.14), radius: 8, y: 3)
-                    .padding(.top, 12).padding(.trailing, 14)
-                    .transition(.scale(scale: 0.88, anchor: .topTrailing).combined(with: .opacity))
                 }
-            }
         } else if showChanges {
             if let error = changes.error { Text(error).foregroundColor(fileMuted).padding() }
             else if changes.selected == nil { hint("没有可预览的改动") }
             else if changes.loadingDiff { ProgressView().controlSize(.small) }
             else if changes.diff.isEmpty { hint("没有文本差异") }
-            else { FileCodeView(lines: FileSourceSyntax.plainLines(changes.diff, diff: true), diff: true, wrap: wrap, size: fileSize, typography: typography, palette: palette) }
+            else if let path = changes.selected?.path { fileText(changes.diff, path: path, mode: .diff) }
         } else if browser.selection == nil { hint("选择文件以预览") }
         else if browser.reading { ProgressView().controlSize(.small) }
         else if let error = browser.error { Text(error).foregroundColor(fileMuted).padding() }
-        else if markdown && !markdownSource { MarkdownFilePreview(text: browser.preview, size: fileSize, wrap: wrap, typography: typography) }
-        else { FileCodeView(lines: browser.code, diff: false, wrap: wrap, size: fileSize, typography: typography, palette: palette, linkFocus: linkFocus) }
+        else if let image = browser.image {
+            Image(image, scale: 1, orientation: .up, label: Text(verbatim: "图片预览 " + (path ?? "")))
+                .resizable().interpolation(.high).scaledToFit().padding(12)
+        }
+        else if let path = browser.selection {
+            fileText(browser.preview, path: path, mode: markdown && !markdownSource ? .markdown : .source, lines: browser.code)
+        }
     }
     private func hint(_ label: String) -> some View {
         Text(label).font(.system(size: 12)).foregroundColor(fileMuted)
@@ -1178,272 +1199,5 @@ private struct FilePressStyle: ButtonStyle {
             .background(configuration.isPressed ? tint.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 4))
             .opacity(configuration.isPressed ? 0.80 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: configuration.isPressed)
-    }
-}
-
-private struct FileCodeView: View {
-    let lines: [FileCodeLine]
-    let diff: Bool
-    let wrap: Bool
-    let size: CGFloat
-    let typography: TerminalTypography
-    let palette: FileSyntaxPalette
-    var linkFocus: TranscriptFileRequest? = nil
-    var body: some View {
-        let gutter = max(36, CGFloat(String(lines.count).count + 2) * size * 0.62)
-        let rowHeight = typography.lineHeight(size: size)
-        let gap = typography.lineSpacing(size: size)
-        let location = linkFocus?.link.location
-        let focusRow = location.map { min($0.line, lines.count) }
-        let lastRow = location.map { min($0.endLine, lines.count) }
-        GeometryReader { box in
-            ScrollViewReader { scroll in
-                ScrollView(wrap ? [.vertical] : [.horizontal, .vertical]) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(lines.indices, id: \.self) { i in
-                            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                if !diff {
-                                    Text("\(i + 1)").font(typography.font(size: size * 0.79))
-                                        .foregroundColor(palette.muted.opacity(0.8)).frame(width: gutter, alignment: .trailing)
-                                }
-                                Text(lines[i].attributed(palette))
-                                    .font(typography.font(size: size)).lineSpacing(gap).textSelection(.enabled)
-                                    .fixedSize(horizontal: !wrap, vertical: true)
-                                Spacer(minLength: 0)
-                            }.padding(.horizontal, diff ? 12 : 0).frame(minWidth: box.size.width, minHeight: rowHeight, alignment: .leading)
-                            .background {
-                                if let focusRow, let lastRow, (focusRow...lastRow).contains(i + 1) {
-                                    palette.blue.opacity(0.12)
-                                }
-                            }
-                            .id(i)
-                        }
-                    }.padding(.vertical, 9)
-                        .background(alignment: .leading) {
-                            if !diff { Rectangle().fill(palette.muted.opacity(0.10)).frame(width: 1).padding(.leading, gutter + 5) }
-                        }
-                }
-                .task(id: linkFocus?.id) {
-                    if let focusRow, focusRow > 0 { scroll.scrollTo(focusRow - 1, anchor: .center) }
-                }
-            }
-        }
-    }
-}
-
-private struct MarkdownFilePreview: View {
-    struct Block: Identifiable {
-        var id: Int
-        var heading: Int
-        var quote: Bool
-        var code: Bool
-        var text: String
-    }
-    private let blocks: [Block]
-    let size: CGFloat
-    let wrap: Bool
-    let typography: TerminalTypography
-
-    init(text: String, size: CGFloat, wrap: Bool, typography: TerminalTypography) {
-        self.size = size
-        self.wrap = wrap
-        self.typography = typography
-        var blocks: [Block] = []
-        var fence: String?
-        var code: [String] = []
-        var paragraph: [String] = []
-        func add(_ value: String, level: Int = 0, quoted: Bool = false, pre: Bool = false) {
-            blocks.append(Block(id: blocks.count, heading: level, quote: quoted, code: pre, text: value))
-        }
-        func flush() {
-            if !paragraph.isEmpty { for line in paragraph { add(line) }; paragraph = [] }
-        }
-        for line in text.components(separatedBy: .newlines) {
-            if let marker = fence {
-                if line.hasPrefix(marker) { add(code.joined(separator: "\n"), pre: true); code = []; fence = nil }
-                else { code.append(line) }
-                continue
-            }
-            if line.hasPrefix("```") || line.hasPrefix("~~~") { flush(); fence = String(line.prefix(3)); continue }
-            let heading = line.prefix(while: { $0 == "#" }).count
-            if heading > 0 && heading <= 6 && line.dropFirst(heading).first == " " {
-                flush(); add(String(line.dropFirst(heading + 1)), level: heading)
-            } else if line.trimmingCharacters(in: .whitespaces).isEmpty { flush() }
-            else if line.hasPrefix("> ") { flush(); add(String(line.dropFirst(2)), quoted: true) }
-            else if line.hasPrefix("- ") || line.hasPrefix("* ") { flush(); add("•   " + line.dropFirst(2)) }
-            else { paragraph.append(line) }
-        }
-        if fence != nil { add(code.joined(separator: "\n"), pre: true) }
-        flush()
-        self.blocks = blocks
-    }
-
-    var body: some View {
-        ScrollView(wrap ? [.vertical] : [.vertical, .horizontal]) {
-            LazyVStack(alignment: .leading, spacing: typography.lineSpacing(size: size) + size * 0.3) {
-                ForEach(blocks) { block in
-                    if block.code {
-                        Text(verbatim: block.text).textSelection(.enabled).font(typography.font(size: size))
-                            .lineSpacing(typography.lineSpacing(size: size))
-                            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 4))
-                    } else {
-                        let textSize = size * (block.heading == 1 ? 1.86 : block.heading == 2 ? 1.40 : block.heading > 0 ? 1.13 : 1)
-                        HStack(alignment: .top, spacing: 9) {
-                            if block.quote { Rectangle().fill(fileMuted).frame(width: 2) }
-                            Text((try? AttributedString(markdown: block.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(block.text))
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: !wrap, vertical: true)
-                                .font(typography.font(size: textSize, weight: block.heading > 0 ? .semibold : .regular))
-                                .lineSpacing(typography.lineSpacing(size: textSize))
-                        }
-                        if block.heading == 1 { Divider().padding(.bottom, 8) }
-                    }
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(32)
-        }
-    }
-}
-
-struct FileEditor: NSViewRepresentable {
-    @Binding var text: String
-    let typography: TerminalTypography
-    let size: CGFloat
-    let wrap: Bool
-    let tabSize: Int
-    let textColor: NSColor
-    let path: String
-    let syntaxTheme: String
-    let editable: Bool
-    var linkFocus: TranscriptFileRequest? = nil
-    let onSelectionChange: (NSRange) -> Void
-
-    final class Coordinator: NSObject, NSTextViewDelegate {
-        var owner: FileEditor
-        var appliedTypography: TerminalTypography?
-        var appliedSize: CGFloat?
-        var appliedColor: NSColor?
-        var appliedWrap: Bool?
-        var appliedTabSize: Int?
-        var appliedHighlightedText: String?
-        var appliedPath: String?
-        var appliedSyntaxTheme: String?
-        var appliedLinkFocus: UUID?
-
-        init(_ owner: FileEditor) { self.owner = owner }
-
-        func textDidChange(_ notification: Notification) {
-            guard let view = notification.object as? NSTextView, !view.hasMarkedText() else { return }
-            owner.text = view.string
-        }
-
-        func textViewDidChangeSelection(_ notification: Notification) {
-            guard let view = notification.object as? NSTextView else { return }
-            DispatchQueue.main.async { [weak self, weak view] in
-                guard let self, let view, view.window != nil else { return }
-                self.owner.onSelectionChange(view.selectedRange())
-            }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSTextView.scrollableTextView()
-        scroll.drawsBackground = false
-        scroll.autohidesScrollers = true
-        if let view = scroll.documentView as? NSTextView {
-            view.delegate = context.coordinator
-            view.isRichText = false
-            view.allowsUndo = true
-            view.usesFindBar = true
-            view.isAutomaticQuoteSubstitutionEnabled = false
-            view.isAutomaticDashSubstitutionEnabled = false
-            view.isAutomaticTextReplacementEnabled = false
-            view.isContinuousSpellCheckingEnabled = false
-            view.isAutomaticSpellingCorrectionEnabled = false
-            view.drawsBackground = false
-            view.textContainerInset = NSSize(width: 2, height: 3)
-            view.setAccessibilityLabel("文件编辑器")
-        }
-        return scroll
-    }
-
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let view = scroll.documentView as? NSTextView else { return }
-        let state = context.coordinator
-        state.owner = self
-        view.isEditable = editable
-        if state.appliedWrap != wrap {
-            state.appliedWrap = wrap
-            scroll.hasHorizontalScroller = !wrap
-            view.isHorizontallyResizable = !wrap
-            view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-            view.autoresizingMask = wrap ? [.width] : []
-            view.textContainer?.widthTracksTextView = wrap
-            if wrap {
-                view.setFrameSize(NSSize(width: scroll.contentSize.width, height: max(view.frame.height, scroll.contentSize.height)))
-            } else {
-                view.textContainer?.containerSize = view.maxSize
-            }
-        }
-        guard !view.hasMarkedText() else { return }
-        let replaced = view.string != text
-        if replaced {
-            view.string = text
-            state.appliedHighlightedText = nil
-        }
-        let styleChanged = state.appliedTypography != typography || state.appliedSize != size || state.appliedColor != textColor || state.appliedTabSize != tabSize
-        let syntaxChanged = state.appliedHighlightedText != text || state.appliedPath != path || state.appliedSyntaxTheme != syntaxTheme
-        defer {
-            if state.appliedLinkFocus != linkFocus?.id, let focus = linkFocus, let location = focus.link.location {
-                state.appliedLinkFocus = focus.id
-                let range = location.range(in: view.string)
-                view.setSelectedRange(range)
-                view.scrollRangeToVisible(range)
-            }
-        }
-        guard replaced || styleChanged || syntaxChanged else { return }
-        let font = typography.nsFont(size: size)
-        let style = typography.paragraphStyle(size: size)
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: textColor, .paragraphStyle: style]
-        view.font = font
-        view.textColor = textColor
-        view.defaultParagraphStyle = style
-        if syntaxChanged || styleChanged {
-            applySyntax(to: view, text: text, path: path, theme: syntaxTheme, base: attributes)
-        }
-        view.typingAttributes = attributes
-        state.appliedTypography = typography
-        state.appliedSize = size
-        state.appliedColor = textColor
-        state.appliedTabSize = tabSize
-        state.appliedHighlightedText = text
-        state.appliedPath = path
-        state.appliedSyntaxTheme = syntaxTheme
-    }
-
-    private func applySyntax(to view: NSTextView, text: String, path: String, theme: String,
-                             base: [NSAttributedString.Key: Any]) {
-        let lines = FileSourceSyntax.lines(for: text, path: path)
-        let palette = FileSyntaxPalette(theme)
-        let highlighted = NSMutableAttributedString()
-        for index in lines.indices {
-            let line = lines[index]
-            for span in line.spans {
-                var attributes = base
-                attributes[.foregroundColor] = NSColor(palette.color(for: span.role))
-                highlighted.append(NSAttributedString(string: span.text, attributes: attributes))
-            }
-            if index < lines.count - 1 {
-                highlighted.append(NSAttributedString(string: "\n", attributes: base))
-            }
-        }
-        if text.isEmpty { highlighted.setAttributedString(NSAttributedString(string: "", attributes: base)) }
-        let selection = view.selectedRange()
-        view.textStorage?.setAttributedString(highlighted)
-        let location = min(selection.location, highlighted.length)
-        let length = min(selection.length, highlighted.length - location)
-        view.setSelectedRange(NSRange(location: location, length: length))
     }
 }

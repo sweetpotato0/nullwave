@@ -1,0 +1,349 @@
+import AppKit
+import SwiftUI
+
+enum FileDocumentMode { case source, editor, markdown, diff }
+
+/// TextKit selections and glyph locations use UTF-16, including both units of CRLF.
+struct FileDocumentLines {
+    let starts: [Int]
+    let length: Int
+    var sourceNumbers: [Int?]?
+
+    init(_ text: NSString, sourceNumbers: [Int?]? = nil) {
+        var offsets = [0]
+        var start = 0
+        while start < text.length {
+            var end = 0, contentsEnd = 0
+            text.getLineStart(nil, end: &end, contentsEnd: &contentsEnd, for: NSRange(location: start, length: 0))
+            if end > contentsEnd { offsets.append(end) }
+            start = end
+        }
+        starts = offsets
+        length = text.length
+        self.sourceNumbers = sourceNumbers
+    }
+
+    func index(at offset: Int) -> Int {
+        var low = 0, high = starts.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if starts[middle] <= offset { low = middle + 1 } else { high = middle }
+        }
+        return max(0, low - 1)
+    }
+
+    func sourceRange(for range: NSRange) -> ClosedRange<Int>? {
+        guard range.length > 0, range.location >= 0, range.location < length, range.length <= length - range.location else { return nil }
+        let first = index(at: range.location), last = index(at: NSMaxRange(range) - 1)
+        guard let sourceNumbers else { return (first + 1)...(last + 1) }
+        guard last < sourceNumbers.count, let from = sourceNumbers[first], let to = sourceNumbers[last],
+              from <= to, !sourceNumbers[first...last].contains(nil) else { return nil }
+        return from...to
+    }
+}
+
+/// AppKit exposes NSTextView as a single accessibility element. The button must be a
+/// sibling of the scroll view for VoiceOver and keyboard focus to reach it.
+final class FileDocumentContainer: NSView {
+    let scroll = NSScrollView()
+}
+
+struct FileDocumentView: NSViewRepresentable {
+    let text: String
+    let path: String
+    let mode: FileDocumentMode
+    let lines: [FileCodeLine]?
+    let typography: TerminalTypography
+    let size: CGFloat
+    let wrap: Bool
+    let tabSize: Int
+    let theme: String
+    let editable: Bool
+    let linkFocus: TranscriptFileRequest?
+    let onEdit: (String) -> Void
+    let onReference: (ClosedRange<Int>) -> Void
+    @Environment(\.openURL) var openURL
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var owner: FileDocumentView
+        var last: FileDocumentView?
+        var highlightedLink: NSRange?
+        init(_ owner: FileDocumentView) { self.owner = owner }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            (notification.object as? FileSelectionTextView)?.updateSelectionAction()
+        }
+
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            guard let url = link as? URL else { return false }
+            owner.openURL(url)
+            return true
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let view = notification.object as? FileSelectionTextView, !view.hasMarkedText() else { return }
+            owner.onEdit(view.string)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> FileDocumentContainer {
+        let host = FileDocumentContainer()
+        let scroll = host.scroll
+        scroll.autoresizingMask = [.width, .height]
+        scroll.frame = host.bounds
+        host.addSubview(scroll)
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        layout.allowsNonContiguousLayout = true
+        storage.addLayoutManager(layout)
+        let container = NSTextContainer(containerSize: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        layout.addTextContainer(container)
+        let view = FileSelectionTextView(frame: scroll.bounds, textContainer: container)
+        view.delegate = context.coordinator
+        view.isRichText = false
+        view.usesFindBar = true
+        view.isVerticallyResizable = true
+        view.drawsBackground = false
+        view.isAutomaticQuoteSubstitutionEnabled = false
+        view.isAutomaticDashSubstitutionEnabled = false
+        view.isAutomaticTextReplacementEnabled = false
+        view.isContinuousSpellCheckingEnabled = false
+        view.isAutomaticSpellingCorrectionEnabled = false
+        scroll.documentView = view
+        view.installSelectionAction(in: scroll, overlay: host)
+        return host
+    }
+
+    func updateNSView(_ host: FileDocumentContainer, context: Context) {
+        let scroll = host.scroll
+        guard let view = scroll.documentView as? FileSelectionTextView, !view.hasMarkedText() else { return }
+        let coordinator = context.coordinator
+        let last = coordinator.last
+        coordinator.owner = self
+        coordinator.last = self
+        view.isEditable = editable
+        view.isSelectable = true
+        view.allowsUndo = mode == .editor
+        view.onReference = onReference
+        view.referenceName = (path as NSString).lastPathComponent
+
+        if last?.wrap != wrap {
+            scroll.hasHorizontalScroller = !wrap
+            view.isHorizontallyResizable = !wrap
+            view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            view.autoresizingMask = wrap ? [.width] : []
+            view.textContainer?.widthTracksTextView = wrap
+            if wrap {
+                view.setFrameSize(NSSize(width: scroll.contentSize.width, height: max(view.frame.height, scroll.contentSize.height)))
+            } else { view.textContainer?.containerSize = view.maxSize }
+        }
+        if last?.text != text || last?.path != path || last?.mode != mode || last?.theme != theme
+            || last?.size != size || last?.typography != typography || last?.tabSize != tabSize {
+            let palette = FileSyntaxPalette(theme)
+            let font = typography.nsFont(size: size)
+            let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor(palette.text),
+                .kern: typography.tracking, .paragraphStyle: typography.paragraphStyle(size: size)]
+            let content: NSAttributedString
+            let lineIndex: FileDocumentLines
+            if mode == .markdown {
+                (content, lineIndex) = FileDocumentRendering.markdown(text, typography: typography, size: size, palette: palette)
+            } else {
+                (content, lineIndex) = FileDocumentRendering.source(text, path: path, mode: mode, cached: lines,
+                                                                     base: base, palette: palette)
+            }
+            view.lineIndex = lineIndex
+            let gutter = mode == .source ? max(36, CGFloat(String(lineIndex.starts.count).count + 2) * size * 0.62) : 0
+            let inset: CGFloat = mode == .markdown ? 27 : mode == .diff ? 7 : mode == .editor ? 2 : gutter + 5
+            view.textContainerInset = NSSize(width: inset, height: mode == .markdown ? 26 : mode == .editor ? 3 : 9)
+            view.gutterWidth = gutter
+            view.displaysMarkdown = mode == .markdown
+            view.gutterAttributes = [.foregroundColor: NSColor(palette.muted), .font: typography.nsFont(size: size * 0.79)]
+            view.setActionTint(NSColor(palette.blue), background: NSColor(OneStyle.sidebar(theme)))
+            let label: String
+            switch mode {
+            case .source: label = "文件预览"
+            case .editor: label = "文件编辑器"
+            case .markdown: label = "Markdown 预览"
+            case .diff: label = "Git 差异预览"
+            }
+            view.setAccessibilityLabel(label)
+            let selection = view.selectedRange()
+            if let storage = view.textStorage, mode == .editor, storage.string == content.string {
+                // Highlighting a keystroke is an attribute edit. Leave the text system's undo
+                // group, insertion point and composed input intact.
+                storage.beginEditing()
+                content.enumerateAttributes(in: NSRange(location: 0, length: content.length)) { attributes, range, _ in
+                    storage.setAttributes(attributes, range: range)
+                }
+                storage.endEditing()
+            } else { view.textStorage?.setAttributedString(content) }
+            view.typingAttributes = base
+            let preserve = last?.path == path && last?.mode == mode && (mode == .editor || last?.text == text)
+            let location = preserve ? min(selection.location, content.length) : 0
+            let length = preserve ? min(selection.length, content.length - location) : 0
+            let restored = NSRange(location: location, length: length)
+            if view.selectedRange() != restored { view.setSelectedRange(restored) }
+            view.needsDisplay = true
+            view.updateSelectionAction()
+        }
+        let focusChanged = last?.linkFocus?.id != linkFocus?.id || last?.mode != mode || last?.text != text
+        if focusChanged, let previous = coordinator.highlightedLink {
+            let current = NSIntersectionRange(previous, NSRange(location: 0, length: view.textStorage?.length ?? 0))
+            view.layoutManager?.removeTemporaryAttribute(.backgroundColor, forCharacterRange: current)
+            coordinator.highlightedLink = nil
+        }
+        if let location = linkFocus?.link.location, focusChanged, mode == .editor || mode == .source, !text.isEmpty {
+            let selection = location.range(in: text)
+            if mode == .source {
+                let wholeLines = (text as NSString).lineRange(for: selection)
+                view.layoutManager?.addTemporaryAttribute(.backgroundColor, value: NSColor(FileSyntaxPalette(theme).blue).withAlphaComponent(0.15), forCharacterRange: wholeLines)
+                coordinator.highlightedLink = wholeLines
+            }
+            if last?.linkFocus?.id != linkFocus?.id || last?.mode != mode || last?.text.isEmpty != false {
+                if mode == .editor { view.setSelectedRange(selection) }
+                view.scrollRangeToVisible(selection)
+            }
+        }
+    }
+}
+
+enum FileDocumentRendering {
+    static func source(_ text: String, path: String, mode: FileDocumentMode, cached: [FileCodeLine]?,
+                       base: [NSAttributedString.Key: Any], palette: FileSyntaxPalette) -> (NSAttributedString, FileDocumentLines) {
+        let source = text as NSString
+        var index = FileDocumentLines(source)
+        let highlighted = NSMutableAttributedString(string: text, attributes: base)
+        let tokens = cached ?? (mode == .diff ? FileSourceSyntax.plainLines(text, diff: true) : FileSourceSyntax.lines(for: text, path: path))
+        var tints: [FileSyntaxRole: NSColor] = [:]
+        let italic = (base[.font] as? NSFont).map { NSFontManager.shared.convert($0, toHaveTrait: .italicFontMask) }
+        highlighted.beginEditing()
+        var offset = 0
+        for line in tokens {
+            for span in line.spans {
+                let length = span.text.utf16.count
+                guard length <= source.length - offset else { break }
+                if span.role != .plain && length > 0 {
+                    let tint = tints[span.role] ?? NSColor(palette.color(for: span.role))
+                    tints[span.role] = tint
+                    let range = NSRange(location: offset, length: length)
+                    highlighted.addAttribute(.foregroundColor, value: tint, range: range)
+                    if span.role == .comment, let italic { highlighted.addAttribute(.font, value: italic, range: range) }
+                }
+                offset += length
+            }
+            if offset < source.length, source.character(at: offset) == 13 { offset += 1 }
+            if offset < source.length, source.character(at: offset) == 10 { offset += 1 }
+        }
+        highlighted.endEditing()
+        if mode == .diff { index.sourceNumbers = diffSourceNumbers(tokens) }
+        return (highlighted, index)
+    }
+
+    /// A staged patch and a working-tree patch may use different coordinates for the same file.
+    private static func diffSourceNumbers(_ lines: [FileCodeLine]) -> [Int?] {
+        let hasWorkingPatch = lines.contains { $0.spans.first?.text == "未暂存" }
+        var active = true
+        var next: Int?
+        return lines.map { entry in
+            let line = entry.spans.first?.text ?? ""
+            if line == "已暂存" { active = !hasWorkingPatch; next = nil; return nil }
+            if line == "未暂存" || line == "未跟踪" { active = true; next = nil; return nil }
+            guard active else { return nil }
+            if line.hasPrefix("@@ ") {
+                let header = line.split(separator: " ", maxSplits: 3)
+                if header.count >= 3, header[2].first == "+" {
+                    next = Int(header[2].dropFirst().prefix(while: { $0.isNumber }))
+                } else { next = nil }
+                return nil
+            }
+            guard let number = next else { return nil }
+            if line.hasPrefix("+") || line.hasPrefix(" ") {
+                next = number + 1
+                return number
+            }
+            if !line.hasPrefix("-") && !line.hasPrefix("\\") { next = nil }
+            return nil
+        }
+    }
+
+    static let blockDecoration = NSAttributedString.Key("Nullwave.FileMarkdownBlock")
+
+    static func markdown(_ text: String, typography: TerminalTypography, size: CGFloat,
+                         palette: FileSyntaxPalette) -> (NSAttributedString, FileDocumentLines) {
+        let output = NSMutableAttributedString()
+        var numbers: [Int?] = []
+        var fence: Substring?
+        var styles: [Int: [NSAttributedString.Key: Any]] = [:]
+        let inlineMarkup = CharacterSet(charactersIn: "`*_[]<>~!&\\")
+        let sourceLines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: .newlines)
+        for (index, line) in sourceLines.enumerated() {
+            var content = line[...]
+            let code = fence != nil
+            if let marker = fence {
+                if line.hasPrefix(marker) { fence = nil; continue }
+            } else {
+                if line.hasPrefix("```") || line.hasPrefix("~~~") { fence = line.prefix(3); continue }
+                if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+            }
+            let hashes = content.prefix(while: { $0 == "#" }).count
+            let heading = !code && (1...6).contains(hashes) && content.dropFirst(hashes).first == " " ? hashes : 0
+            let quoted = !code && line.hasPrefix("> ")
+            if heading > 0 { content = content.dropFirst(heading + 1) }
+            else if quoted { content = content.dropFirst(2) }
+            else if !code && (line.hasPrefix("- ") || line.hasPrefix("* ")) { content = ("•   " + content.dropFirst(2))[...] }
+
+            // These styles recur on almost every line of a README. Font and tab-stop resolution
+            // should happen once per style, especially when a long file opens on the main thread.
+            let key = code ? 7 : quoted ? 8 : heading
+            let base: [NSAttributedString.Key: Any]
+            if let cached = styles[key] { base = cached }
+            else {
+                let points = size * (heading == 1 ? 1.86 : heading == 2 ? 1.4 : heading > 0 ? 1.13 : 1)
+                let font = typography.nsFont(size: points)
+                let paragraph = typography.paragraphStyle(size: points).mutableCopy() as! NSMutableParagraphStyle
+                paragraph.paragraphSpacing = code ? 0 : size * 0.3 + (heading == 1 ? 8 : 0)
+                if quoted || code { paragraph.headIndent = 10; paragraph.firstLineHeadIndent = 10 }
+                var attributes: [NSAttributedString.Key: Any] = [
+                    .font: heading > 0 ? NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) : font,
+                    .foregroundColor: NSColor(quoted ? palette.muted : palette.text),
+                    .kern: typography.tracking, .paragraphStyle: paragraph
+                ]
+                if code { attributes[blockDecoration] = "code" }
+                else if quoted { attributes[blockDecoration] = "quote" }
+                else if heading == 1 { attributes[blockDecoration] = "title" }
+                base = attributes
+                styles[key] = base
+            }
+            if !numbers.isEmpty {
+                var separator = output.length > 0 ? output.attributes(at: output.length - 1, effectiveRange: nil) : base
+                separator.removeValue(forKey: .link)
+                output.append(NSAttributedString(string: "\n", attributes: separator))
+            }
+            numbers.append(index + 1)
+            let value = String(content)
+            guard !code, value.rangeOfCharacter(from: inlineMarkup) != nil, let parsed = try? AttributedString(markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else {
+                output.append(NSAttributedString(string: value, attributes: base))
+                continue
+            }
+            for run in parsed.runs {
+                var attributes = base
+                var traits: NSFontTraitMask = heading > 0 ? [.boldFontMask] : []
+                if let intent = run.inlinePresentationIntent {
+                    if intent.contains(.emphasized) { traits.insert(.italicFontMask) }
+                    if intent.contains(.stronglyEmphasized) { traits.insert(.boldFontMask) }
+                    if intent.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+                    if intent.contains(.code) { attributes[.backgroundColor] = NSColor.white.withAlphaComponent(0.08) }
+                }
+                if !traits.isEmpty, let font = base[.font] as? NSFont { attributes[.font] = NSFontManager.shared.convert(font, toHaveTrait: traits) }
+                if let link = run.link { attributes[.link] = link; attributes[.foregroundColor] = NSColor(palette.blue) }
+                output.append(NSAttributedString(string: String(parsed.characters[run.range]), attributes: attributes))
+            }
+        }
+        return (output, FileDocumentLines(output.string as NSString, sourceNumbers: numbers))
+    }
+}
