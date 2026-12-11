@@ -11,92 +11,185 @@ extension EnvironmentValues {
     }
 }
 
-/// Both panes share the project browser and the parent's existing Codex connection.
 struct ConversationInspector<Content: View>: View {
-    let workspace: Workspace
-    let changes: GitChanges
+    @ObservedObject var workspace: Workspace
     let files: StationInspectorState
     let onReference: (String) -> Void
     let onReferenceRange: (String, Int, Int) -> Void
     @ViewBuilder let content: () -> Content
 
-    private enum Destination: Hashable {
-        case thread(id: String, path: String)
-        case file
+    var body: some View {
+        ConversationTabSplit(session: workspace.session, tabs: files.tabs(for: workspace),
+                             referenceTarget: workspace.selectedSlot?.tool.title ?? "Codex",
+                             onReference: onReference, onReferenceRange: onReferenceRange, content: content)
     }
+}
 
-    @State private var trail: [Destination] = []
+private struct ConversationTabSplit<Content: View>: View {
+    let session: Session
+    @ObservedObject var tabs: ConversationTabs
+    let referenceTarget: String
+    let onReference: (String) -> Void
+    let onReferenceRange: (String, Int, Int) -> Void
+    @ViewBuilder let content: () -> Content
     @OneTypographyPreference private var typography
 
     var body: some View {
-        GeometryReader { bounds in
-            HSplitView {
-                content()
-                    .environment(\.openChildThread, { id, path in openChild(id, path, fromChild: false) })
-                    .environment(\.openURL, fileLinks(fromChild: false))
-                    .frame(minWidth: min(320, bounds.size.width * 0.47), maxWidth: .infinity, maxHeight: .infinity)
-                if let destination = trail.last, let project = workspace.projectURL {
+        ConversationSplit(isOpen: !tabs.items.isEmpty) {
+            content()
+                .environment(\.openChildThread, { id, path in openChild(id, path) })
+        } trailing: {
+            if let project = tabs.project {
+                inspector(project)
+                    .id(ObjectIdentifier(tabs))
+            }
+        }
+        .environment(\.openURL, fileLinks())
+    }
+
+    private func fileLinks(in browser: FileBrowserState? = nil) -> OpenURLAction {
+        OpenURLAction { url in
+            if let link = TranscriptFileLink(url: url, relativeToDocument: browser?.selection), tabs.project != nil {
+                tabs.openFile(link)
+                return .handled
+            }
+            switch url.scheme?.lowercased() {
+            case "http", "https", "mailto": return .systemAction
+            default: return .discarded
+            }
+        }
+    }
+
+    private func inspector(_ project: URL) -> some View {
+        VStack(spacing: 0) {
+            ConversationTabBar(tabs: tabs)
+            Divider().overlay(NWInk.edge)
+            ZStack {
+                ForEach(tabs.items) { tab in
+                    let active = tabs.selectedID == tab.id
                     Group {
-                        switch destination {
-                        case .thread(let id, let path):
-                            ChildTranscriptView(session: workspace.session, agentID: id, path: path, onClose: back)
-                                .id(destination)
-                                .environment(\.openChildThread, { id, path in openChild(id, path, fromChild: true) })
-                                .environment(\.openURL, fileLinks(fromChild: true))
+                        switch tab.content {
+                        case .thread(let id):
+                            ChildTranscriptView(session: session, agentID: id, path: tab.path, isActive: active,
+                                                follow: tab.followsOutput, onClose: { tabs.close(tab.id) })
+                                .environment(\.openChildThread, { id, path in openChild(id, path, from: tab.id) })
                                 .environment(\.nativeTerminalType, typography)
-                        case .file:
-                            OneFiles(project: project, changes: changes, browser: files.files(for: project),
-                                     referenceTarget: workspace.selectedSlot?.tool.title ?? "Codex", showsTree: false,
-                                     onClose: back, onReference: onReference, onReferenceRange: onReferenceRange)
+                        case .file(let browser, let changes):
+                            OneFiles(project: project, changes: changes, browser: browser, referenceTarget: referenceTarget,
+                                     showsTree: false, isTabActive: active, onOpenFile: tabs.openFile, onClose: nil,
+                                     onReference: onReference, onReferenceRange: onReferenceRange)
+                                .environment(\.openURL, fileLinks(in: browser))
                         }
                     }
-                    .frame(minWidth: min(270, bounds.size.width * 0.43), idealWidth: bounds.size.width * 0.42,
-                           maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityIdentifier("conversation-inspector")
+                    .opacity(active ? 1 : 0)
+                    .disabled(!active).allowsHitTesting(active).accessibilityHidden(!active)
+                    .zIndex(active ? 1 : 0)
                 }
             }
         }
-        .onReceive(workspace.$selectedID.removeDuplicates().dropFirst()) { _ in
-            if !trail.isEmpty { trail.removeAll() }
-        }
-        .onChange(of: workspace.projectURL) { _ in trail.removeAll() }
+        .background(TerminalInk.panel)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-inspector")
     }
 
-    private func openChild(_ id: String, _ path: String, fromChild: Bool) {
-        guard workspace.projectURL != nil else { return }
-        if !id.isEmpty, workspace.session.threadID == id {
-            trail.removeAll()
-        } else if fromChild, let index = trail.firstIndex(where: {
-            if case .thread(let threadID, let name) = $0 { return id.isEmpty ? name == path : threadID == id }
-            return false
-        }) {
-            trail = Array(trail.prefix(through: index))
+    private func openChild(_ id: String, _ path: String, from source: String? = nil) {
+        guard tabs.project != nil else { return }
+        let resolved = session.childThreadID(id, path: path) ?? id
+        if !resolved.isEmpty, session.threadID == resolved {
+            if let source { tabs.close(source) }
         } else {
-            show(.thread(id: id, path: path), fromChild: fromChild)
+            tabs.openThread(resolved, path: path)
         }
     }
+}
 
-    private func fileLinks(fromChild: Bool) -> OpenURLAction {
-        OpenURLAction { url in
-            guard let link = TranscriptFileLink(url: url) else {
-                switch url.scheme?.lowercased() {
-                case "http", "https", "mailto": return .systemAction
-                default: return .discarded
+private struct ConversationTabBar: View {
+    @ObservedObject var tabs: ConversationTabs
+    @State private var discard: ConversationTabs.Tab?
+    @State private var hovered: String?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ScrollViewReader { scroll in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    let names = Dictionary(grouping: tabs.items, by: \.title)
+                    HStack(spacing: 3) {
+                        ForEach(tabs.items) { tab in
+                            tabButton(tab, label: names[tab.title]?.count == 1 ? tab.title : tab.path)
+                                .id(tab.id)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                    .accessibilityElement(children: .contain)
+                }
+                .onAppear { if let id = tabs.selectedID { scroll.scrollTo(id) } }
+                .onChange(of: tabs.selectedID) { id in
+                    if let id { scroll.scrollTo(id) }
                 }
             }
-            guard let project = workspace.projectURL else { return .discarded }
-            files.files(for: project).requestOpen(link)
-            show(.file, fromChild: fromChild)
-            return .handled
+            if let tab = tabs.selected, case .thread = tab.content {
+                Text("只读").font(.caption2).foregroundStyle(NWInk.muted).fixedSize()
+                Button { tabs.toggleFollow(tab.id) } label: {
+                    Image(systemName: tab.followsOutput ? "arrow.down.to.line" : "pause")
+                        .frame(width: 23, height: 26)
+                }
+                .buttonStyle(.plain).foregroundStyle(NWInk.muted)
+                .help(tab.followsOutput ? "暂停跟随输出" : "跟随最新输出")
+                .accessibilityLabel(tab.followsOutput ? "暂停跟随输出" : "跟随最新输出")
+            }
         }
+        .padding(.trailing, 4).frame(height: 37)
+        .background(NWInk.panel)
+        .alert("放弃未保存的修改？", isPresented: Binding(get: { discard != nil }, set: { if !$0 { discard = nil } }),
+               presenting: discard) { tab in
+            Button("继续编辑", role: .cancel) { discard = nil }
+            Button("放弃并关闭", role: .destructive) { tabs.close(tab.id); discard = nil }
+        } message: { tab in Text(verbatim: tab.path) }
     }
 
-    private func show(_ destination: Destination, fromChild: Bool) {
-        if fromChild { trail.append(destination) }
-        else { trail = [destination] }
-    }
-
-    private func back() {
-        if !trail.isEmpty { trail.removeLast() }
+    private func tabButton(_ tab: ConversationTabs.Tab, label: String) -> some View {
+        let selected = tabs.selectedID == tab.id
+        return HStack(spacing: 1) {
+            Button { tabs.select(tab.id) } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: tab.symbol).font(.system(size: 11))
+                    Text(verbatim: label).font(.system(size: 12, weight: selected ? .semibold : .regular))
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                .frame(maxWidth: 174).padding(.leading, 8).padding(.trailing, 3).frame(height: 28)
+                .contentShape(Rectangle())
+            }
+            .help(tab.path).accessibilityLabel(label)
+            .accessibilityIdentifier("inspector-tab-" + tab.id)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            Button {
+                if case .file(let browser, _) = tab.content {
+                    guard !browser.saving else { return }
+                    if selected, let editor = NSApp.keyWindow?.firstResponder as? FileSelectionTextView,
+                       editor.hasMarkedText() { editor.unmarkText() }
+                    if browser.hasUnsavedChanges {
+                        tabs.select(tab.id)
+                        discard = tab
+                        return
+                    }
+                }
+                tabs.close(tab.id)
+            } label: {
+                Image(systemName: "xmark").font(.system(size: 8, weight: .semibold))
+                    .frame(width: 20, height: 24).contentShape(Rectangle())
+            }
+            .help("关闭 " + label).accessibilityLabel("关闭 " + label)
+            .accessibilityIdentifier("inspector-close-" + tab.id)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(selected ? NWInk.text : NWInk.muted)
+        .background(selected ? NWInk.raised : (hovered == tab.id ? NWInk.raised.opacity(0.6) : .clear),
+                    in: RoundedRectangle(cornerRadius: 6))
+        .overlay(alignment: .bottom) {
+            if selected { Capsule().fill(NWInk.cyan).frame(height: 2).padding(.horizontal, 7) }
+        }
+        .onHover { over in
+            if over { hovered = tab.id } else if hovered == tab.id { hovered = nil }
+        }
     }
 }

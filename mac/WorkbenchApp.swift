@@ -361,7 +361,7 @@ private struct Desktop: View {
                                      onReferenceRange: reference)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ConversationInspector(workspace: workspace, changes: changes, files: inspectorState,
+                    ConversationInspector(workspace: workspace, files: inspectorState,
                                           onReference: reference, onReferenceRange: reference) {
                         OneTerminal(workspace: workspace, draft: draft, onNew: startThread, onOpen: chooseProject,
                                     onLaunchTool: launchTool, onStartPrompt: { prompt in

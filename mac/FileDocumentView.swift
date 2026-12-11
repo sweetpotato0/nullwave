@@ -48,6 +48,17 @@ final class FileDocumentContainer: NSView {
     let scroll = NSScrollView()
 }
 
+final class FileDocumentPosition {
+    fileprivate struct Bookmark {
+        let path: String
+        let mode: FileDocumentMode
+        let linkID: UUID?
+        let range: NSRange
+        let origin: NSPoint
+    }
+    fileprivate var bookmark: Bookmark?
+}
+
 struct FileDocumentView: NSViewRepresentable {
     let text: String
     let path: String
@@ -59,6 +70,8 @@ struct FileDocumentView: NSViewRepresentable {
     let tabSize: Int
     let theme: String
     let editable: Bool
+    var isTabActive = true
+    var position: FileDocumentPosition?
     let linkFocus: TranscriptFileRequest?
     let onEdit: (String) -> Void
     let onReference: (ClosedRange<Int>) -> Void
@@ -119,15 +132,31 @@ struct FileDocumentView: NSViewRepresentable {
         return host
     }
 
+    static func dismantleNSView(_ host: FileDocumentContainer, coordinator: Coordinator) {
+        guard let view = host.scroll.documentView as? FileSelectionTextView, let last = coordinator.last, !last.text.isEmpty else { return }
+        last.position?.bookmark = .init(path: last.path, mode: last.mode, linkID: last.linkFocus?.id,
+                                        range: view.selectedRange(), origin: host.scroll.contentView.bounds.origin)
+    }
+
     func updateNSView(_ host: FileDocumentContainer, context: Context) {
         let scroll = host.scroll
-        guard let view = scroll.documentView as? FileSelectionTextView, !view.hasMarkedText() else { return }
+        guard let view = scroll.documentView as? FileSelectionTextView else { return }
         let coordinator = context.coordinator
         let last = coordinator.last
         coordinator.owner = self
+        if !isTabActive {
+            if let window = view.window, window.firstResponder === view {
+                window.makeFirstResponder(nil)
+            }
+            view.isEditable = false
+            view.isSelectable = false
+            view.updateSelectionAction()
+            return
+        }
+        guard !view.hasMarkedText() else { return }
         coordinator.last = self
-        view.isEditable = editable
         view.isSelectable = true
+        view.isEditable = editable
         view.allowsUndo = mode == .editor
         view.onReference = onReference
         view.referenceName = (path as NSString).lastPathComponent
@@ -207,6 +236,21 @@ struct FileDocumentView: NSViewRepresentable {
             if last?.linkFocus?.id != linkFocus?.id || last?.mode != mode || last?.text.isEmpty != false {
                 if mode == .editor { view.setSelectedRange(selection) }
                 view.scrollRangeToVisible(selection)
+            }
+        }
+        if !text.isEmpty, last?.text.isEmpty != false, let bookmark = position?.bookmark,
+           bookmark.path == path, bookmark.mode == mode, bookmark.linkID == linkFocus?.id {
+            let count = view.textStorage?.length ?? 0
+            let start = min(bookmark.range.location, count)
+            view.setSelectedRange(NSRange(location: start, length: min(bookmark.range.length, count - start)))
+            // The clip view obtains its final viewport after the representable is mounted.
+            DispatchQueue.main.async { [weak scroll, weak coordinator] in
+                guard let scroll, let coordinator, coordinator.owner.isTabActive,
+                      coordinator.last?.path == bookmark.path, coordinator.last?.linkFocus?.id == bookmark.linkID else { return }
+                var rect = scroll.contentView.bounds
+                rect.origin = bookmark.origin
+                scroll.contentView.scroll(to: scroll.contentView.constrainBoundsRect(rect).origin)
+                scroll.reflectScrolledClipView(scroll.contentView)
             }
         }
     }

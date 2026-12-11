@@ -12,7 +12,18 @@ struct TranscriptFileLink: Equatable {
     let location: Location?
     private let isLocal: Bool
 
+    // Real file entries can contain a literal colon or "#L" in their name.
+    init(fileURL: URL) {
+        path = fileURL.path
+        location = nil
+        isLocal = fileURL.isFileURL
+    }
+
     init?(url: URL) {
+        self.init(url: url, relativeToDocument: nil)
+    }
+
+    init?(url: URL, relativeToDocument document: String?) {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         let scheme = parts.scheme?.lowercased()
         var encodedPath = parts.percentEncodedPath
@@ -24,13 +35,22 @@ struct TranscriptFileLink: Equatable {
             encodedPath = name + ":" + encodedPath
         }
         if scheme == nil, parts.host != nil { return nil }
-        guard !encodedPath.isEmpty || scheme == "file" else { return nil }
+        let fragmentLocation = Self.fragmentLocation(parts.fragment)
+        guard !encodedPath.isEmpty || scheme == "file" || (document != nil && fragmentLocation != nil) else { return nil }
         isLocal = (parts.host?.isEmpty != false || parts.host?.lowercased() == "localhost")
             && parts.user == nil && parts.password == nil && parts.port == nil
         let suffix = Self.colonLocation(encodedPath)
         let filePart = suffix.map { String(encodedPath[..<$0.start]) } ?? encodedPath
-        path = filePart.removingPercentEncoding ?? filePart
-        location = Self.fragmentLocation(parts.fragment) ?? suffix?.location
+        let decoded = filePart.removingPercentEncoding ?? filePart
+        if let document, decoded.isEmpty, fragmentLocation != nil {
+            path = document
+        } else if let document, !decoded.hasPrefix("/"), !decoded.isEmpty {
+            let folder = (document as NSString).deletingLastPathComponent
+            path = folder.isEmpty ? decoded : (folder as NSString).appendingPathComponent(decoded)
+        } else {
+            path = decoded
+        }
+        location = fragmentLocation ?? suffix?.location
     }
 
     func relativePath(in root: URL) throws -> String {

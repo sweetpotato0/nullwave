@@ -2,6 +2,7 @@
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 case "${1:-}" in
+    conversation-inspector) tests=("$repo/tests/ConversationInspectorTests.swift") ;;
     child-polling) tests=("$repo/tests/ChildPollingTests.swift") ;;
     overview-scroll) tests=("$repo/tests/OverviewScrollTests.swift") ;;
     composer-images) tests=("$repo/tests/ComposerImageTests.swift") ;;
@@ -11,7 +12,7 @@ case "${1:-}" in
     file-preview) tests=("$repo/tests/FileSelectionTests.swift" "$repo/tests/FileImagePreviewTests.swift") ;;
     markdown-first-frame) tests=("$repo/tests/MarkdownFirstFrameTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
-    *) echo "Usage: $0 {child-polling|session-badge|overview-scroll|composer-images|transcript-images|file-resources|file-preview|markdown-first-frame|sidebar-launch} [arguments ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {conversation-inspector|child-polling|session-badge|overview-scroll|composer-images|transcript-images|file-resources|file-preview|markdown-first-frame|sidebar-launch} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift
@@ -41,6 +42,15 @@ if [[ "$suite" == child-polling ]]; then
     cp "$repo/mac/Info.plist" "$contents/Info.plist"
     /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.child-polling' "$contents/Info.plist"
     ln -s Nullwave "$contents/MacOS/workbench-core"
+fi
+if [[ "$suite" == conversation-inspector ]]; then
+    contents="$stage/InspectorTests.app/Contents"
+    executable="$contents/MacOS/Nullwave"
+    mkdir -p "$contents/MacOS" "$stage/codex"
+    cp "$repo/mac/Info.plist" "$contents/Info.plist"
+    /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.inspector' "$contents/Info.plist"
+    ln -s Nullwave "$contents/MacOS/workbench-core"
+    export CODEX_HOME="$stage/codex"
 fi
 if [[ "$suite" == sidebar-launch ]]; then
     contents="$stage/SidebarTests.app/Contents"

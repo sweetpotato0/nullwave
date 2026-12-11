@@ -326,6 +326,11 @@ final class FileBrowserState: ObservableObject {
     @Published var saveError: String?
     @Published var showingDiff = false
     @Published fileprivate var pendingLink: TranscriptFileRequest?
+    @Published fileprivate var linkedDirectory = false
+    @Published fileprivate var linkedPath: String?
+    @Published fileprivate var linkFocus: TranscriptFileRequest?
+    @Published fileprivate var markdownSource = false
+    fileprivate let documentPosition = FileDocumentPosition()
     var original = ""
     var selectedDiffID: ChangedFile.ID?
     private(set) var root: URL?
@@ -341,23 +346,28 @@ final class FileBrowserState: ObservableObject {
     private var selectionRevision = UUID()
     private var previewTask: Task<Result<FileBrowserIO.Preview, Error>, Never>?
 
+    var hasUnsavedChanges: Bool { draft.map { $0 != original } ?? false }
+
     func show(in view: UUID) {
         visibleViews.insert(view)
         suspended = false
     }
 
-    func hide(from view: UUID) {
-        guard visibleViews.remove(view) != nil, visibleViews.isEmpty else { return }
-        suspended = true
-        previewTask?.cancel()
-        previewTask = nil
-        generation = UUID()
-        loading.removeAll()
-        clearPreviewCache()
-        children.removeAll()
-        rows.removeAll()
-        reading = false
-        if draft == nil {
+    func hide(from view: UUID, keepOpenDocument: Bool = false) {
+        let wasVisible = visibleViews.remove(view) != nil
+        guard visibleViews.isEmpty else { return }
+        if wasVisible {
+            suspended = true
+            previewTask?.cancel()
+            previewTask = nil
+            generation = UUID()
+            loading.removeAll()
+            clearPreviewCache()
+            children.removeAll()
+            rows.removeAll()
+            reading = false
+        }
+        if !keepOpenDocument, draft == nil {
             preview = ""
             original = ""
             code = []
@@ -389,6 +399,11 @@ final class FileBrowserState: ObservableObject {
 
     func requestOpen(_ link: TranscriptFileLink) {
         pendingLink = TranscriptFileRequest(link: link)
+    }
+
+    fileprivate func openDocument(_ path: String, root: URL) {
+        self.root = root
+        select(path, root: root)
     }
 
     fileprivate func revealFile(_ path: String, root: URL) {
@@ -537,7 +552,7 @@ final class FileBrowserState: ObservableObject {
 struct OneFiles: View {
     let project: URL
     @ObservedObject var changes: GitChanges
-    let onClose: () -> Void
+    let onClose: (() -> Void)?
     let onReference: (String) -> Void
     let onReferenceRange: ((String, Int, Int) -> Void)?
     @AppStorage("oneTheme") private var theme = "Phosphor"
@@ -546,15 +561,13 @@ struct OneFiles: View {
     @State private var viewID = UUID()
     private let referenceTarget: String
     private let showsTree: Bool
-    @State private var linkedDirectory = false
-    @State private var linkedPath: String?
-    @State private var linkFocus: TranscriptFileRequest?
+    private let isTabActive: Bool
+    private let onOpenFile: ((TranscriptFileLink) -> Void)?
     @State private var linkError: String?
     @AppStorage("nullwave.indexZoomPercent") private var indexZoom = 100
     @AppStorage("nullwave.fileTreeWidth") private var desiredTreeWidth = 211.0
     @State private var copied = false
     @State private var copyFeedback: Task<Void, Never>?
-    @State private var markdownSource = false
     @State private var rootOpen = true
     @State private var filesOpen = true
     @State private var branch: String?
@@ -565,6 +578,10 @@ struct OneFiles: View {
     @State private var gitOpen = false
     @State private var pendingAction: (() -> Void)?
     @State private var askDiscard = false
+    private struct BranchRequest: Equatable {
+        let project: URL
+        let revision: Int
+    }
     @State private var refreshBranch = 0
     @State private var menuTarget: FileEntry?
     @State private var menuPoint: CGPoint = .zero
@@ -583,13 +600,16 @@ struct OneFiles: View {
     private var fileMuted: Color { palette.muted }
 
     @MainActor init(project: URL, changes: GitChanges, browser: FileBrowserState? = nil, referenceTarget: String = "Codex", showsTree: Bool = true,
-                    onClose: @escaping () -> Void, onReference: @escaping (String) -> Void,
+                    isTabActive: Bool = true, onOpenFile: ((TranscriptFileLink) -> Void)? = nil,
+                    onClose: (() -> Void)?, onReference: @escaping (String) -> Void,
                     onReferenceRange: ((String, Int, Int) -> Void)? = nil) {
         _browser = StateObject(wrappedValue: browser ?? FileBrowserState())
         self.project = project
         self.changes = changes
         self.referenceTarget = referenceTarget
         self.showsTree = showsTree
+        self.isTabActive = isTabActive
+        self.onOpenFile = onOpenFile
         self.onClose = onClose
         self.onReference = onReference
         self.onReferenceRange = onReferenceRange
@@ -608,7 +628,7 @@ struct OneFiles: View {
             let maximum = max(minimum, min(410, box.size.width * 0.49, box.size.width - 306))
             let treeWidth = min(maximum, max(minimum, CGFloat(desiredTreeWidth)))
             HStack(spacing: 0) {
-                if showsTree || linkedDirectory {
+                if showsTree || browser.linkedDirectory {
                     VStack(spacing: 0) {
                         filesHeader
                         index(height: box.size.height - 44)
@@ -618,7 +638,7 @@ struct OneFiles: View {
                     StationColumnDivider(width: $desiredTreeWidth, visibleWidth: treeWidth, limits: minimum...maximum,
                                          defaultWidth: 211, label: "文件目录宽度")
                 }
-                document(width: max(1, box.size.width - (showsTree || linkedDirectory ? treeWidth + 8 : 0)))
+                document(width: max(1, box.size.width - (showsTree || browser.linkedDirectory ? treeWidth + 8 : 0)))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(OneStyle.background(theme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -639,33 +659,42 @@ struct OneFiles: View {
         } message: { Text(fileActionError ?? "") }
         .background(OneStyle.background(theme))
         .preferredColorScheme(.dark)
-        .onAppear { browser.show(in: viewID); activate() }
-        .onChange(of: project) { _ in activate() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refresh()
+            if isTabActive { refresh() }
         }
         .onChange(of: path) { current in
-            if linkedPath != current { linkedPath = nil; linkFocus = nil }
-            markdownSource = linkFocus?.link.location != nil
+            if browser.linkedPath != current { browser.linkedPath = nil; browser.linkFocus = nil }
+            browser.markdownSource = browser.linkFocus?.link.location != nil
             copied = false
         }
-        .task(id: browser.pendingLink?.id) {
-            if let request = browser.pendingLink { await openReference(request) }
+        .task(id: isTabActive ? browser.pendingLink?.id : nil) {
+            if isTabActive, let request = browser.pendingLink {
+                browser.show(in: viewID)
+                await openReference(request)
+            }
         }
         .onChange(of: browser.saving) { saving in
-            if !saving, let request = browser.pendingLink { browser.requestOpen(request.link) }
+            if isTabActive, !saving, let request = browser.pendingLink { browser.requestOpen(request.link) }
         }
+        .onAppear { browser.show(in: viewID) }
         .onDisappear { copyFeedback?.cancel(); browser.hide(from: viewID) }
-        .task(id: project) {
+        .task(id: isTabActive ? project : nil) {
+            guard isTabActive else { browser.hide(from: viewID, keepOpenDocument: true); return }
+            browser.show(in: viewID)
+            activate()
             let monitor = ProjectFileEvents(project)
-            branch = await branchName(at: project)
             for await _ in monitor.updates {
                 guard !Task.isCancelled else { break }
                 if NSApp.isActive { refresh() }
             }
             withExtendedLifetime(monitor) {}
         }
-        .onChange(of: refreshBranch) { _ in Task { let root = project; let updated = await branchName(at: root); if root == project { branch = updated } } }
+        .task(id: isTabActive && (showsTree || browser.linkedDirectory) ? BranchRequest(project: project, revision: refreshBranch) : nil) {
+            guard isTabActive, showsTree || browser.linkedDirectory else { return }
+            let updated = await branchName(at: project)
+            if !Task.isCancelled { branch = updated }
+        }
+        .disabled(!isTabActive)
         .alert("放弃未保存的修改？", isPresented: $askDiscard) {
             Button("继续编辑", role: .cancel) { pendingAction = nil }
             Button("放弃修改", role: .destructive) {
@@ -699,13 +728,18 @@ struct OneFiles: View {
                 filesOpen = true
                 gitOpen = false
                 browser.showingDiff = false
-                linkedDirectory = directory
+                browser.linkedDirectory = directory
                 if path.split(separator: "/").contains(where: { $0.hasPrefix(".") }) { includeHidden = true }
-                linkedPath = path
-                linkFocus = request
-                markdownSource = request.link.location != nil
-                if directory { browse(path) }
-                else if browser.draft == nil { browser.revealFile(path, root: root) }
+                browser.linkedPath = path
+                browser.linkFocus = request
+                browser.markdownSource = request.link.location != nil
+                if directory {
+                    browse(path)
+                    changes.refresh(root, selectFirst: false)
+                } else if browser.draft == nil {
+                    if showsTree { browser.revealFile(path, root: root) }
+                    else { browser.openDocument(path, root: root) }
+                }
             }
             if !directory, browser.selection == path, browser.draft != nil { open() }
             else { navigate(open) }
@@ -713,10 +747,12 @@ struct OneFiles: View {
     }
 
     private func activate() {
-        if browser.root != project {
+        if showsTree || browser.linkedDirectory, browser.root != project {
             browser.browse("", root: project)
-        } else { browser.refresh(project, preserve: true) }
-        changes.refresh(project, selectFirst: false, preferredID: browser.showingDiff ? browser.selectedDiffID : nil)
+            changes.refresh(project, selectFirst: false)
+        } else if browser.pendingLink == nil {
+            refresh()
+        }
     }
 
     private var filesHeader: some View {
@@ -898,7 +934,7 @@ struct OneFiles: View {
                 }
                 if singleLine { editingControls(compact: false) }
                 previewOptions
-                tool("xmark", "关闭文件窗口", onClose)
+                if let onClose { tool("xmark", "关闭文件窗口", onClose) }
             }.padding(.horizontal, 10).frame(height: singleLine ? 47 : 35)
             if !singleLine {
                 HStack(spacing: 5) {
@@ -925,7 +961,8 @@ struct OneFiles: View {
         if browser.draft != nil {
             fileButton(browser.saving ? "保存中" : "保存", icon: "checkmark", compact: compact,
                        accent: palette.green, action: save)
-                .keyboardShortcut("s", modifiers: .command).disabled(browser.saving)
+                .keyboardShortcut(isTabActive ? KeyboardShortcut("s", modifiers: .command) : nil)
+                .disabled(browser.saving)
             fileButton("退出编辑", icon: "arrow.uturn.backward", compact: compact) { navigate {} }
                 .disabled(browser.saving)
         } else if showEdit {
@@ -999,7 +1036,7 @@ struct OneFiles: View {
     private var previewOptions: some View {
         Menu {
             if markdown {
-                Button(markdownSource ? "显示阅读视图" : "显示 Markdown 源码") { markdownSource.toggle() }
+                Button(browser.markdownSource ? "显示阅读视图" : "显示 Markdown 源码") { browser.markdownSource.toggle() }
             }
             if showChanges || browser.draft != nil || browser.image == nil {
                 Button(wrap ? "关闭折行" : "开启折行") { wrap.toggle() }
@@ -1014,7 +1051,7 @@ struct OneFiles: View {
         guard !browser.saving else { return }
         browser.pendingLink = nil
         linkError = nil
-        if let draft = browser.draft, draft != browser.original { pendingAction = action; askDiscard = true }
+        if browser.hasUnsavedChanges { pendingAction = action; askDiscard = true }
         else { browser.draft = nil; browser.saveError = nil; action() }
     }
 
@@ -1027,7 +1064,8 @@ struct OneFiles: View {
             do {
                 try await Task.detached { try FileBrowserIO.save(root, path: path, original: baseline, edited: draft) }.value
                 browser.draft = nil; browser.original = ""
-                browser.refresh(root, preserve: true)
+                if showsTree || browser.linkedDirectory { browser.refresh(root, preserve: true) }
+                else { browser.select(path, root: root, reload: true) }
                 changes.refreshIfActive(root, selectFirst: false)
             } catch { browser.saveError = error.localizedDescription }
             browser.saving = false
@@ -1039,6 +1077,12 @@ struct OneFiles: View {
         NSPasteboard.general.setString(value, forType: .string)
     }
     private func refresh() {
+        guard showsTree || browser.linkedDirectory else {
+            if let path = browser.selection, browser.draft == nil, browser.pendingLink == nil {
+                browser.select(path, root: project, reload: true)
+            }
+            return
+        }
         refreshBranch += 1
         browser.refresh(project, preserve: true)
         changes.refresh(project, selectFirst: false, preferredID: browser.showingDiff ? browser.selectedDiffID : nil)
@@ -1097,8 +1141,10 @@ struct OneFiles: View {
         let symbol = FileSourceSyntax.icon(for: row.name, directory: row.directory, link: row.link, palette: palette)
         return HStack(spacing: 0) {
             Button {
-                if browser.selection == row.path, browser.draft != nil { return }
-                if row.directory { browser.tap(row, root: project) }
+                if !row.directory, let onOpenFile {
+                    onOpenFile(TranscriptFileLink(fileURL: project.appendingPathComponent(row.path)))
+                } else if browser.selection == row.path, browser.draft != nil { return }
+                else if row.directory { browser.tap(row, root: project) }
                 else {
                     navigate {
                         browser.showingDiff = false
@@ -1223,7 +1269,7 @@ struct OneFiles: View {
     private func fileText(_ text: String, path: String, mode: FileDocumentMode, lines: [FileCodeLine]? = nil) -> some View {
         FileDocumentView(text: text, path: path, mode: mode, lines: lines, typography: typography, size: fileSize,
                          wrap: wrap, tabSize: tabSize, theme: theme, editable: mode == .editor && !browser.saving,
-                         linkFocus: linkFocus, onEdit: { browser.draft = $0 }, onReference: { range in
+                         isTabActive: isTabActive, position: browser.documentPosition, linkFocus: browser.linkFocus, onEdit: { browser.draft = $0 }, onReference: { range in
             if let onReferenceRange { onReferenceRange(path, range.lowerBound, range.upperBound) }
             else { onReference(path) }
         }).id(path)
@@ -1251,7 +1297,7 @@ struct OneFiles: View {
                 .resizable().interpolation(.high).scaledToFit().padding(12)
         }
         else if let path = browser.selection {
-            fileText(browser.preview, path: path, mode: markdown && !markdownSource ? .markdown : .source, lines: browser.code)
+            fileText(browser.preview, path: path, mode: markdown && !browser.markdownSource ? .markdown : .source, lines: browser.code)
         }
     }
     private func hint(_ label: String) -> some View {

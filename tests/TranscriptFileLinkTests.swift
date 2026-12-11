@@ -33,6 +33,12 @@ struct TranscriptFileLinkTests {
         for href in ["https://example.com/docs:21#L1", "mailto:someone@example.com", "tel:1234"] {
             precondition(TranscriptFileLink(url: URL(string: href)!) == nil, href)
         }
+        for (href, expected) in [("Child.swift#L3", "docs/Child.swift"), ("../Main.swift#L3", "Main.swift"),
+                                 ("#L3", "docs/README.md")] {
+            let link = try unwrap(TranscriptFileLink(url: URL(string: href)!, relativeToDocument: "docs/README.md"))
+            let path = try link.relativePath(in: root)
+            precondition(path == expected && link.location?.line == 3, href)
+        }
         let source = "α\r\n😀bc\nlast"
         let range = TranscriptFileLink.Location(line: 2, column: nil, endLine: 3).range(in: source)
         precondition((source as NSString).substring(with: range) == "😀bc\nlast")

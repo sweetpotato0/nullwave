@@ -5,6 +5,19 @@ import SwiftUI
 final class StationInspectorState: ObservableObject {
     private var documents: [URL: FileBrowserState] = [:]
 
+    // Keep tab state while its parent session is alive, including while the file workspace is open.
+    private let conversations = NSMapTable<Session, ConversationTabs>(
+        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory
+    )
+
+    func tabs(for workspace: Workspace) -> ConversationTabs {
+        let session = workspace.session
+        if let tabs = conversations.object(forKey: session), tabs.project == workspace.projectURL { return tabs }
+        let tabs = ConversationTabs(project: workspace.projectURL)
+        conversations.setObject(tabs, forKey: session)
+        return tabs
+    }
+
     func files(for project: URL) -> FileBrowserState {
         if let existing = documents[project] { return existing }
         let browser = FileBrowserState()

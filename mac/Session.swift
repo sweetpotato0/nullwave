@@ -1244,6 +1244,13 @@ final class Session: ObservableObject {
         upsert(Self.interruption(id))
     }
 
+    func childThreadID(_ requested: String, path: String) -> String? {
+        if !requested.isEmpty { return requested }
+        let matches = Set(messages.flatMap { $0.activity?.agentTargets ?? [] }
+            .filter { $0.path == path && !$0.id.isEmpty }.map(\.id))
+        return matches.count == 1 ? matches.first : nil
+    }
+
     /// A separate read cursor shares the parent's connection without resuming the child or taking its writer.
     func watchChild(_ requestedID: String, path: String, via parent: Session, visible: Bool = true) {
         threadRevision += 1
@@ -1251,15 +1258,9 @@ final class Session: ObservableObject {
         errorMessage = nil
         historySource = parent
         projectURL = parent.projectURL
-        var id = requestedID
-        if id.isEmpty {
-            let matching = Set(parent.messages.flatMap { $0.activity?.agentTargets ?? [] }
-                .filter { $0.path == path && !$0.id.isEmpty }.map(\.id))
-            guard matching.count == 1, let match = matching.first else {
-                fail("这条活动没有可读取的子代理会话 ID。")
-                return
-            }
-            id = match
+        guard let id = parent.childThreadID(requestedID, path: path) else {
+            fail("这条活动没有可读取的子代理会话 ID。")
+            return
         }
         guard parent.connected else { fail("Codex 连接已断开。"); return }
         threadID = id

@@ -46,6 +46,12 @@ final class FileSelectionTextView: NSTextView {
         onReference?(range)
     }
 
+    override func resignFirstResponder() -> Bool {
+        // Commit the input method's current text before switching documents or inspecting a draft.
+        if hasMarkedText() { unmarkText() }
+        return super.resignFirstResponder()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateSelectionAction()
@@ -66,7 +72,7 @@ final class FileSelectionTextView: NSTextView {
             }
         }
         previousSelection = selection
-        guard let window, selectedRanges.count == 1, !hasMarkedText(), lineIndex.length == textStorage?.length,
+        guard isSelectable, let window, selectedRanges.count == 1, !hasMarkedText(), lineIndex.length == textStorage?.length,
               let lines = lineIndex.sourceRange(for: selection) else { referenceButton.isHidden = true; return }
         let offset = anchorAtStart ? selection.location : NSMaxRange(selection) - 1
         let glyph = (string as NSString).rangeOfComposedCharacterSequence(at: offset)
