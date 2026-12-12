@@ -191,6 +191,7 @@ struct StationInteraction: ButtonStyle {
         let tint: Color
         let radius: CGFloat
         @State private var hover = false
+        @State private var pulseStart: Date?
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         var body: some View {
             let shape = RoundedRectangle(cornerRadius: radius)
@@ -198,11 +199,33 @@ struct StationInteraction: ButtonStyle {
                 .background(LinearGradient(colors: [tint.opacity(pressed ? 0.23 : hover ? 0.14 : 0), .clear],
                                            startPoint: .leading, endPoint: .trailing), in: shape)
                 .overlay { shape.strokeBorder(tint.opacity(pressed ? 0.75 : hover ? 0.47 : 0), lineWidth: 1).allowsHitTesting(false) }
+                .overlay {
+                    if let start = pulseStart, !reduceMotion {
+                        TimelineView(.animation(minimumInterval: 1 / 60)) { frame in
+                            let t = min(1, max(0, frame.date.timeIntervalSince(start) / 0.36))
+                            ZStack {
+                                shape.inset(by: -CGFloat(8 * t)).strokeBorder(tint.opacity(0.75 * (1 - t)), lineWidth: 1)
+                                shape.trim(from: 0, to: 0.35 + 0.65 * t)
+                                    .stroke(AngularGradient(colors: [.clear, tint, .white, tint], center: .center,
+                                                            angle: .degrees(240 * t)), lineWidth: 2)
+                                    .opacity(1 - t)
+                            }
+                        }.allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
                 .shadow(color: tint.opacity(hover ? 0.18 : 0), radius: pressed ? 4 : 2)
                 .scaleEffect(pressed && !reduceMotion ? 0.98 : 1)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: hover)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: pressed)
                 .onHover { hover = $0 }
+                .onChange(of: pressed) { down in
+                    if down && !reduceMotion { pulseStart = Date() }
+                }
+                .task(id: pulseStart) {
+                    guard pulseStart != nil else { return }
+                    do { try await Task.sleep(nanoseconds: 360_000_000) } catch { return }
+                    pulseStart = nil
+                }
         }
     }
 }

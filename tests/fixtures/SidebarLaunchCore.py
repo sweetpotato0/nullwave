@@ -4,11 +4,14 @@
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
 
 project = Path(sys.argv[-1]).resolve()
+output_lock = threading.Lock()
+event_lock = threading.Lock()
 
 
 def row(index, cwd=project):
@@ -29,6 +32,18 @@ def wait_for_release(name):
         if time.monotonic() >= deadline:
             raise TimeoutError(f"Test did not release {name}")
         time.sleep(0.01)
+
+
+def record_event(method, params, kind):
+    event = {"kind": kind, "method": method, "params": params,
+             "pid": os.getpid(), "time": time.monotonic()}
+    with event_lock, (project / "rpc-events").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(event) + "\n")
+
+
+def send_response(packet):
+    with output_lock:
+        print(json.dumps(packet), flush=True)
 
 
 def page(params):
@@ -60,6 +75,7 @@ for line in sys.stdin:
         continue
     method = packet["method"]
     params = packet.get("params", {})
+    record_event(method, params, "request")
     response = {"result": {}}
     if method == "thread/list":
         response = page(params)
@@ -74,5 +90,20 @@ for line in sys.stdin:
         response = {"result": {"data": [{"turnId": "turn", "item": item}], "nextCursor": None}}
     elif method in ("thread/resume", "thread/read"):
         index = int(params["threadId"].split("-")[-1])
-        response = {"result": {"thread": dict(row(index), turns=[]), "model": "fixture-model"}}
-    print(json.dumps(dict(response, id=packet["id"])), flush=True)
+        if method == "thread/resume" and (project / "fail-resume").exists():
+            (project / "fail-resume").unlink()
+            response = {"error": {"code": -32603, "message": "fixture resume unavailable"}}
+        else:
+            response = {"result": {"thread": dict(row(index), turns=[]), "model": "fixture-model"}}
+        if method == "thread/resume" and "error" not in response and (project / "hold-resume").exists():
+            (project / "request-resume").touch()
+
+            def delayed_response(packet=packet, response=response, method=method, params=params):
+                wait_for_release("resume")
+                record_event(method, params, "response")
+                send_response(dict(response, id=packet["id"]))
+
+            threading.Thread(target=delayed_response, daemon=True).start()
+            continue
+    record_event(method, params, "response")
+    send_response(dict(response, id=packet["id"]))

@@ -212,42 +212,6 @@ private struct TitleDrag: NSViewRepresentable {
     func updateNSView(_ nsView: Strip, context: Context) {}
 }
 
-// Keep a pending launch attached to its project if the user changes the selection
-// while Codex is starting. A second click during that handshake reuses the launch.
-@MainActor
-private final class ProjectStarts: ObservableObject {
-    private var pendingStarts: [URL: AnyCancellable] = [:]
-    private var completions: [URL: [(UUID) -> Void]] = [:]
-
-    func start(in owner: Workspace, opened: ((UUID) -> Void)? = nil) {
-        guard let project = owner.projectURL else { return }
-        if let opened { completions[project, default: []].append(opened) }
-        guard pendingStarts[project] == nil else { return }
-        if owner.canOpenThread {
-            owner.newThread()
-            finish(project, id: owner.selectedID)
-        } else if owner.browser.phase == .connecting {
-            // The project manager publishes ready before its stored phase changes.
-            // Defer delivery so newThread sees the completed handshake.
-            pendingStarts[project] = owner.browser.$phase
-                .first(where: { $0 == .ready || $0 == .failed })
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self, weak owner] phase in
-                    self?.pendingStarts[project] = nil
-                    if phase == .ready, let owner {
-                        owner.newThread()
-                        self?.finish(project, id: owner.selectedID)
-                    } else { self?.finish(project, id: nil) }
-                }
-        } else { finish(project, id: nil) }
-    }
-
-    private func finish(_ project: URL, id: UUID?) {
-        let queued = completions.removeValue(forKey: project) ?? []
-        if let id { queued.forEach { $0(id) } }
-    }
-}
-
 private struct Desktop: View {
     @StateObject private var shelf = Self.launchShelf()
     @StateObject private var changes = GitChanges()
@@ -272,7 +236,6 @@ private struct Desktop: View {
     @State private var renameText = ""
     @State private var renameProblem: String?
     @State private var renaming = false
-    @StateObject private var projectStarts = ProjectStarts()
     private var workspace: Workspace { shelf.current }
     private var draft: Binding<String> {
         let id = workspace.selectedID
@@ -399,7 +362,8 @@ private struct Desktop: View {
                                     onLaunchTool: launchTool, onStartPrompt: { prompt in
                                         workspace.newCodexSession { $0.send(prompt) }
                                     }, onOpenRecent: { url in openProject(url) }, onStartDraft: { text in
-                                        projectStarts.start(in: workspace) { drafts[$0] = text }
+                                        workspace.newThread()
+                                        if let id = workspace.selectedID { drafts[id] = text }
                                     })
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
@@ -441,8 +405,7 @@ private struct Desktop: View {
         HStack(spacing: 0) {
             ZStack(alignment: .topTrailing) {
                 if destination == .matrix {
-                    OneMatrix(shelf: shelf, workspace: workspace, onSelect: select, onNew: startThread,
-                              onReturn: closeDetail)
+                    OneMatrix(shelf: shelf, workspace: workspace, onSelect: openOverviewSession, onNew: startThread)
                 } else {
                     OneDashboard(shelf: shelf, workspace: workspace)
                 }
@@ -452,7 +415,7 @@ private struct Desktop: View {
             // Use a rectangular fill so the overlay fully covers the work area
             // at every corner. Keep the rounded border as a visual treatment.
             .background(NWInk.panel)
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(NWInk.edge))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(NWInk.edge).allowsHitTesting(false))
             .shadow(color: .black.opacity(0.38), radius: 24, y: 12)
         }
         .padding(.top, panelY)
@@ -627,6 +590,7 @@ private struct Desktop: View {
         layer = nil
         switch target {
         case .terminal:
+            closeDetail()
             filesOpen = false
             worktreeFileContext = nil
             focusConsole()
@@ -700,11 +664,19 @@ private struct Desktop: View {
     private func startThread() {
         guard let project = workspace.projectURL else { pickProject(starting: .codex); return }
         if workspace.browser.phase == .failed { shelf.open(project) }
-        projectStarts.start(in: workspace)
+        workspace.newThread()
         navigate(.terminal)
     }
     private func select(_ id: UUID) {
         workspace.selectSlot(id)
+        navigate(.terminal)
+    }
+    private func openOverviewSession(_ owner: Workspace, _ entry: SidebarEntry) {
+        shelf.activate(owner)
+        switch entry {
+        case .live(let slot): owner.selectSlot(slot.id)
+        case .saved(let thread): owner.resumeThread(thread.id)
+        }
         navigate(.terminal)
     }
     private func resumeThread(_ id: String) {
@@ -724,7 +696,10 @@ private struct Desktop: View {
             drafts[id] = existing + space + ComposerFileReference.text(path) + " "
         }
         if let id = workspace.selectedID, !workspace.session.isReadOnly { insert(id) }
-        else { projectStarts.start(in: workspace, opened: insert) }
+        else {
+            workspace.newThread()
+            if let id = workspace.selectedID { insert(id) }
+        }
         navigate(.terminal)
     }
 
@@ -746,7 +721,10 @@ private struct Desktop: View {
             drafts[id] = existing + space + reference + " "
         }
         if let id = workspace.selectedID, !workspace.session.isReadOnly { insert(id) }
-        else { projectStarts.start(in: workspace, opened: insert) }
+        else {
+            workspace.newThread()
+            if let id = workspace.selectedID { insert(id) }
+        }
         navigate(.terminal)
     }
 

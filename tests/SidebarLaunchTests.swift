@@ -63,9 +63,17 @@ enum SidebarLaunchTests {
                 throw Failure(description: "git \(arguments.joined(separator: " ")) failed: \(String(decoding: problem.isEmpty ? result : problem, as: UTF8.self))")
             }
         }
+        func rpcEvents() throws -> [[String: Any]] {
+            guard let data = try? Data(contentsOf: project.appendingPathComponent("rpc-events")),
+                  let text = String(data: data, encoding: .utf8) else { return [] }
+            return text.split(whereSeparator: \.isNewline).compactMap {
+                try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+            }
+        }
         func resetPages(count: Int = 112) throws {
             for marker in ["request-1", "request-2", "release-1", "release-2", "fail", "reverse-order",
-                           "hold-start", "request-start", "release-start"] where present(marker) {
+                           "hold-start", "request-start", "release-start", "hold-resume", "request-resume",
+                           "release-resume", "fail-resume", "rpc-events"] where present(marker) {
                 try fm.removeItem(at: project.appendingPathComponent(marker))
             }
             try write("count", String(count))
@@ -354,7 +362,82 @@ enum SidebarLaunchTests {
         try await wait("relaunch reads native order") { reopened.history.first?.id == "sidebar-0" }
         check(ids(reopened) == refreshed && reopened.sidebarSelectedID == "sidebar-60",
               "full reconciliation after relaunch preserves closures and row positions")
+        for marker in ["request-1", "request-2", "release-1", "release-2"] where present(marker) {
+            try fm.removeItem(at: project.appendingPathComponent(marker))
+        }
+        reopened.browser.refreshThreads()
+        try await wait("history refresh begins") { present("request-1") }
+        check(!reopened.browser.canPromoteHistoryTransport,
+              "history refresh blocks transport promotion until every page returns")
+        try write("release-1")
+        try await wait("history refresh requests its final page") { present("request-2") }
+        try write("release-2")
+        try await wait("replacement browser is ready to resume another history") {
+            reopened.browser.canPromoteHistoryTransport
+        }
+        check(reopened.browser.canPromoteHistoryTransport,
+              "completed history refresh makes the transport promotable again")
+        let historyTransport = reopened.browser
+        let historyPID = try rpcEvents().last(where: {
+            $0["kind"] as? String == "response" && $0["method"] as? String == "thread/list"
+        })?["pid"] as? Int
+        try write("hold-resume")
+        let clickStartedAt = ProcessInfo.processInfo.systemUptime
         reopened.resumeThread("sidebar-14")
+        guard let promoted = reopened.selectedSlot else { throw Failure(description: "History click did not create a slot") }
+        check(promoted.session === historyTransport && reopened.browser !== historyTransport,
+              "history click transfers the initialized transport and starts a replacement browser")
+        try await wait("delayed resume request") { present("request-resume") }
+        reopened.resumeThread("sidebar-14")
+        try await wait("preview while the complete thread is loading") {
+            promoted.session.messages.first?.text == "Preview sidebar-14"
+        }
+        check(promoted.session.threadID == nil && !promoted.session.canSend,
+              "history preview appears before resume finishes without enabling writes")
+        let resumeCalls = try rpcEvents().filter {
+            $0["kind"] as? String == "request"
+                && $0["method"] as? String == "thread/resume"
+                && ($0["params"] as? [String: Any])?["threadId"] as? String == "sidebar-14"
+        }
+        let browserInitializations = try rpcEvents().filter {
+            $0["kind"] as? String == "request" && $0["method"] as? String == "initialize"
+                && ($0["pid"] as? Int) == historyPID
+        }
+        check(resumeCalls.count == 1 && historyPID == resumeCalls.first?["pid"] as? Int
+              && browserInitializations.count == 1,
+              "duplicate clicks send one resume on the initialized app-server")
+        let clickToRequest = ((promoted.session.lastResumeRequestAtUptime ?? clickStartedAt) - clickStartedAt) * 1_000
+        try write("release-resume")
+        try await wait("full thread resumed") {
+            promoted.session.threadID == "sidebar-14" && promoted.session.phase == .ready
+        }
+        let clickToResponse = ((promoted.session.lastResumeResponseAtUptime ?? ProcessInfo.processInfo.systemUptime) - clickStartedAt) * 1_000
+        let clickToReady = (ProcessInfo.processInfo.systemUptime - clickStartedAt) * 1_000
+        print(String(format: "TIMING warmed history click → resume request %.2f ms; → response %.2f ms; → ready %.2f ms",
+                     clickToRequest, clickToResponse, clickToReady))
+        try write("fail-resume")
+        reopened.resumeThread("sidebar-15")
+        guard let retrySlotID = reopened.selectedID else { throw Failure(description: "Failed history click did not create a slot") }
+        try await wait("first history resume fails") {
+            reopened.slots.first(where: { $0.id == retrySlotID })?.session.phase == .failed
+        }
+        try await wait("retry browser becomes promotable") { reopened.browser.canPromoteHistoryTransport }
+        let retryBrowserPID = try rpcEvents().last(where: {
+            $0["kind"] as? String == "response" && $0["method"] as? String == "thread/list"
+        })?["pid"] as? Int
+        reopened.resumeThread("sidebar-15")
+        try await wait("retry resumes the existing slot") {
+            let session = reopened.slots.first(where: { $0.id == retrySlotID })?.session
+            return session?.threadID == "sidebar-15" && session?.phase == .ready
+        }
+        let retryCalls = try rpcEvents().filter {
+            $0["kind"] as? String == "request"
+                && $0["method"] as? String == "thread/resume"
+                && ($0["params"] as? [String: Any])?["threadId"] as? String == "sidebar-15"
+        }
+        check(retryCalls.count == 2 && retryCalls.last?["pid"] as? Int == retryBrowserPID
+              && reopened.slots.filter { $0.nativeID == "sidebar-15" }.count == 1,
+              "failed history retry reuses the ready browser connection and original slot")
         reopened.resumeThread("sidebar-59")
         reopened.resumeThread("sidebar-59")
         let recovered = expected.filter { $0 != shell.uuidString && $0 != claude.uuidString } + ["sidebar-112"]
@@ -402,7 +485,9 @@ enum SidebarLaunchTests {
             worktreeHistory.history.contains { $0.id == "sidebar-9000" } || worktreeHistory.sidebarLoadError != nil
         }
         let worktreeRow = worktreeHistory.history.first { $0.id == "sidebar-9000" }
-        let resolvedRowRoot = worktreeRow?.cwd.flatMap { try? WorktreeDevelopment.snapshot(sessionDirectory: URL(fileURLWithPath: $0), project: project)?.root }
+        let resolvedRowRoot = worktreeRow?.cwd.flatMap {
+            try? WorktreeDevelopment.snapshot(sessionDirectory: URL(fileURLWithPath: $0), project: project)?.root
+        }
         let resolvedWorktreeRoot = try? WorktreeDevelopment.snapshot(sessionDirectory: worktree, project: project)?.root
         check(worktreeHistory.sidebarLoadError == nil && worktreeRow?.cwd != nil && resolvedRowRoot == resolvedWorktreeRoot
               && ids(worktreeHistory)?.contains("sidebar-9000") == true,
