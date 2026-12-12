@@ -662,7 +662,18 @@ macOS 菜单栏显示整机 CPU、已用内存、上传与下载速度。内存�
 
 在 macOS 仓库根目录运行 `tests/run-macos-tests.sh conversation-inspector` 可复验本地相对链接路由；`tests/run-macos-tests.sh file-preview` 可复验文件视图行为。
 
-## 52. Codex 会话的 Worktree 文件入口
+## 52. Codex 工作台输入行对齐
+
+在 macOS 运行 `tests/run-macos-tests.sh codex-presentation`。测试窗口使用 Monaco 14 pt、1.5 倍行高，比较输入光标与左侧 `❯` 的屏幕中心，单行允许偏差 1.5 pt。
+
+| 验收项 | 操作与结果 |
+| --- | --- |
+| 输入数字 | 输入 `1111111111`，光标中心与提示符中心相差 0.58 pt。 |
+| 手动换行 | 按 Shift+回车，输入区增高，首行和下一行的光标都在可视区域内。 |
+| 自动换行和恢复 | 输入 600 个汉字后，输入区高度限制在 165 pt，内容可滚动。替换为单行中文后恢复原高度，光标中心与提示符中心重合。 |
+| 清空输入 | 全选删除后显示占位文案，空光标与提示符中心相差 0.5 pt。 |
+
+## 53. Codex 会话的 Worktree 文件入口
 
 Codex 会话的工作目录指向项目的 linked worktree 时，会话时间下方出现文件夹入口。未提交文件或尚未合入主分支的提交会保留入口。Worktree 干净且提交已通过普通合并或 squash merge 进入主分支后，入口隐藏。之后有新的未提交改动时，入口再次出现。
 
