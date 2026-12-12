@@ -230,6 +230,9 @@ private struct Desktop: View {
     @State private var layer: Layer?
     @State private var sidebar = true
     @State private var drafts: [UUID: String] = [:]
+    @State private var blockedReference: (slot: WorkspaceSlot, token: String)?
+    @State private var referenceConnection: (id: UUID, observation: AnyCancellable)?
+    @State private var restoringReference = false
     @State private var wheelProject: Workspace?
     @State private var wheelCenter: CGPoint = .zero
     @State private var menuTarget: TargetSessionMenu?
@@ -311,6 +314,29 @@ private struct Desktop: View {
         .background(WindowChrome()).ignoresSafeArea()
         .frame(minWidth: 800, minHeight: 510)
         .tint(NWInk.green).foregroundStyle(NWInk.text)
+        .alert("当前会话已被占用", isPresented: Binding(
+            get: { blockedReference != nil }, set: { if !$0 { blockedReference = nil } }
+        ), presenting: blockedReference) { request in
+            Button("重试写入连接") {
+                guard isCurrent(request.slot) else { return }
+                request.slot.session.retryWriting()
+                waitForWriter(request.slot, token: request.token)
+            }
+            Button("新建会话并引用") {
+                guard isCurrent(request.slot) else { return }
+                workspace.newThread()
+                if let id = workspace.selectedID, id != request.slot.id {
+                    insertReference(request.token, into: id)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { request in
+            Text(verbatim: "其他 Codex 客户端正在使用「\(request.slot.title)」，当前会话只读。请在另一客户端关闭该会话后重试，或将 \(request.token) 加入新会话草稿。")
+        }
+        .alert("会话正在恢复，请稍后再试", isPresented: $restoringReference) {}
+        .onChange(of: workspace.selectedID) { id in
+            if referenceConnection?.id != id { referenceConnection = nil }
+        }
         .onChange(of: shelf.snapshot) { _ in shelf.save(enabled: restore) }
         .onChange(of: shelf.current.projectURL) { current in
             if worktreeFileContext?.project != current { worktreeFileContext = nil }
@@ -684,47 +710,56 @@ private struct Desktop: View {
         navigate(.terminal)
     }
     private func reference(_ path: String) {
-        if let terminal = workspace.selectedSlot?.terminal {
-            let reference = terminal.tool == .shell ? "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'" : ComposerFileReference.text(path)
-            terminal.paste(" " + reference + " ")
-            navigate(.terminal)
-            return
-        }
-        let insert: (UUID) -> Void = { id in
-            let existing = drafts[id] ?? ""
-            let space = existing.last.map { $0.isWhitespace ? "" : " " } ?? ""
-            drafts[id] = existing + space + ComposerFileReference.text(path) + " "
-        }
-        if let id = workspace.selectedID, !workspace.session.isReadOnly { insert(id) }
-        else {
-            workspace.newThread()
-            if let id = workspace.selectedID { insert(id) }
-        }
-        navigate(.terminal)
+        reference(path, token: ComposerFileReference.text(path))
     }
 
     private func reference(_ path: String, _ startLine: Int, _ endLine: Int) {
-        let reference = ComposerFileReference.range(path, startLine: startLine, endLine: endLine)
-        if let terminal = workspace.selectedSlot?.terminal {
-            if terminal.tool == .shell {
-                let quoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-                terminal.paste(" " + quoted + " ")
+        reference(path, token: ComposerFileReference.range(path, startLine: startLine, endLine: endLine))
+    }
+
+    private func reference(_ path: String, token: String) {
+        switch workspace.fileReferenceTarget() {
+        case .restoring:
+            restoringReference = true
+        case .connecting(let slot):
+            waitForWriter(slot, token: token)
+        case .occupied(let slot):
+            blockedReference = (slot, token)
+        case .ready(let slot):
+            if let terminal = slot.terminal {
+                let value = terminal.tool == .shell ? "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'" : token
+                terminal.paste(" " + value + " ")
+                navigate(.terminal)
             } else {
-                terminal.paste(" " + reference + " ")
+                insertReference(token, into: slot.id)
             }
-            navigate(.terminal)
-            return
         }
-        let insert: (UUID) -> Void = { id in
-            let existing = drafts[id] ?? ""
-            let space = existing.last.map { $0.isWhitespace ? "" : " " } ?? ""
-            drafts[id] = existing + space + reference + " "
-        }
-        if let id = workspace.selectedID, !workspace.session.isReadOnly { insert(id) }
-        else {
-            workspace.newThread()
-            if let id = workspace.selectedID { insert(id) }
-        }
+    }
+
+    private func isCurrent(_ slot: WorkspaceSlot) -> Bool {
+        workspace.selectedID == slot.id && workspace.session === slot.session
+    }
+
+    private func waitForWriter(_ slot: WorkspaceSlot, token: String) {
+        // Initialization briefly publishes .ready before thread/resume starts.
+        let observation = slot.session.$phase.receive(on: DispatchQueue.main)
+            .first { _ in slot.session.phase != .connecting }
+            .sink { _ in
+                referenceConnection = nil
+                guard isCurrent(slot) else { return }
+                if slot.session.isReadOnly {
+                    blockedReference = (slot, token)
+                } else {
+                    insertReference(token, into: slot.id)
+                }
+            }
+        referenceConnection = (slot.id, observation)
+    }
+
+    private func insertReference(_ token: String, into id: UUID) {
+        let existing = drafts[id] ?? ""
+        let space = existing.last.map { $0.isWhitespace ? "" : " " } ?? ""
+        drafts[id] = existing + space + token + " "
         navigate(.terminal)
     }
 

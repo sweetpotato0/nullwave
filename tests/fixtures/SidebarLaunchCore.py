@@ -150,7 +150,9 @@ for line in sys.stdin:
             continue
     elif method in ("thread/resume", "thread/read"):
         index = int(params["threadId"].split("-")[-1])
-        if method == "thread/resume" and (project / "fail-resume").exists():
+        if method == "thread/resume" and (project / "writer-busy").exists():
+            response = {"error": {"code": -32603, "message": "already has an active writer"}}
+        elif method == "thread/resume" and (project / "fail-resume").exists():
             (project / "fail-resume").unlink()
             response = {"error": {"code": -32603, "message": "fixture resume unavailable"}}
         else:

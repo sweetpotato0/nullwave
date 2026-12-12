@@ -75,7 +75,7 @@ enum SidebarLaunchTests {
             for marker in ["request-1", "request-2", "release-1", "release-2", "fail", "reverse-order",
                            "hold-start", "request-start", "release-start", "hold-resume", "request-resume",
                            "release-resume", "fail-resume", "request-stale-history", "release-stale-history",
-                           "rpc-events"] where present(marker) {
+                           "writer-busy", "rpc-events"] where present(marker) {
                 try fm.removeItem(at: project.appendingPathComponent(marker))
             }
             try write("count", String(count))
@@ -163,6 +163,36 @@ enum SidebarLaunchTests {
         try await releaseHistory(opened.session, "sidebar-2")
         check(!opened.session.isRestoredTab && first.selectedID == dormant.id, "click opens the restored tab at its original identity")
         try await stop(first)
+
+        try resetPages()
+        try write("writer-busy")
+        let occupiedShelf = launch(), occupied = occupiedShelf.current
+        guard case .connecting(let original) = occupied.fileReferenceTarget() else {
+            throw Failure(description: "An early reference should wait for the selected cached session")
+        }
+        try await secondPage()
+        try write("release-2")
+        try await wait("occupied session") { original.session.phase == .readOnly }
+        guard case .occupied(let locked) = occupied.fileReferenceTarget() else {
+            throw Failure(description: "Read-only references must ask before creating another session")
+        }
+        check(locked.id == original.id && locked.nativeID == "sidebar-4", "a reference targets the occupied selection")
+        locked.session.retryWriting()
+        try await wait("still occupied after retry") { locked.session.phase == .readOnly }
+        guard case .occupied(let retried) = occupied.fileReferenceTarget(), retried.id == original.id else {
+            throw Failure(description: "Retry while occupied should prompt again for the original session")
+        }
+        try fm.removeItem(at: project.appendingPathComponent("writer-busy"))
+        retried.session.retryWriting()
+        try await wait("writer released") { retried.session.canSend }
+        guard case .ready(let writable) = occupied.fileReferenceTarget() else {
+            throw Failure(description: "A released session should accept the pending reference")
+        }
+        let requests = try rpcEvents().filter { $0["kind"] as? String == "request" }.compactMap { $0["method"] as? String }
+        check(writable.id == original.id && writable.nativeID == "sidebar-4" && requests.filter { $0 == "thread/resume" }.count == 3
+              && !requests.contains("thread/start") && !requests.contains("turn/start"),
+              "file references retry the same writer without creating a session or sending a message")
+        try await stop(occupied)
 
         try resetPages()
         try write("hold-resume")

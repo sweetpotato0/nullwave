@@ -324,6 +324,27 @@ final class Workspace: ObservableObject {
         openSlot(target: nil)
     }
 
+    enum FileReferenceTarget {
+        case restoring
+        case connecting(WorkspaceSlot)
+        case occupied(WorkspaceSlot)
+        case ready(WorkspaceSlot)
+    }
+
+    func fileReferenceTarget() -> FileReferenceTarget {
+        if selectedID == nil {
+            // A restored sidebar selection may precede its live slot.
+            if let saved = sidebarSelectedID { resumeThread(saved) }
+            else { newThread() }
+        }
+        guard let slot = selectedSlot else { return .restoring }
+        if slot.isNativeCodex, slot.nativeID != nil, slot.session.phase == .connecting {
+            return .connecting(slot)
+        }
+        if slot.session.isReadOnly { return .occupied(slot) }
+        return .ready(slot)
+    }
+
     func displayTitle(for row: SessionThread) -> String {
         slots.first { $0.nativeID == row.id }?.customTitle ?? row.title
     }

@@ -442,8 +442,11 @@ swiftc mac/TranscriptFileLink.swift tests/TranscriptFileLinkTests.swift -o /tmp/
 | 会话输入框 | 从已签名的 Nullwave 应用打开测试项目，分别从只读和编辑模式点击选区旁的 `@`。两次都回到 Codex 会话，第二次引用追加到已有草稿。 |
 | Markdown 阅读 | 在渲染后的内容中跨空行选取文字，得到源文件范围 `@Guide.md#L12-L14`。将窗口缩窄到 580 pt，鼠标拖选两条列表项后点击按钮，得到 `@Guide.md#L5-L6`。 |
 | 滚动和取消 | 将选区滚出视口，按钮随之隐藏。清除选区后按钮消失。鼠标点击与 macOS 辅助功能的按下操作均能引用。 |
+| 会话占用提示 | 在 macOS 窗口中模拟另一客户端持有 Codex 写入锁。分别点击文件右上角和选区旁的 `@`，提示显示被占用的会话名及 `@Example.swift` 或 `@Example.swift#L2-L3`。取消后仍停留在原文件，原会话和草稿均保留。 |
+| 重试写入连接 | 持续占用时再次出现提示。释放写入锁后重试，输入框在原草稿末尾追加一次引用。两种情况下会话 ID 一致，均未触发 `thread/start` 或 `turn/start`。 |
+| 新建会话并引用 | 从两个入口分别选择新建，每次仅产生一次 `thread/start`。新草稿包含对应文件或选区引用，原会话草稿保留，消息等待用户发送。 |
 
-在 macOS 上运行 `tests/run-macos-tests.sh file-preview`，可复验图片读取、快速切换、损坏文件处理和选区行号映射。
+在 macOS 上运行 `tests/run-macos-tests.sh file-preview`，可复验图片读取、快速切换、损坏文件处理和选区行号映射。`tests/run-macos-tests.sh sidebar-launch` 可复验缓存会话恢复期间的引用目标、持续占用和释放后重试。
 
 ## 36. 启动时显示完整的项目会话列表
 
