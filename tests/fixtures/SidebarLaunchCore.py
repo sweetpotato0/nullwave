@@ -16,26 +16,32 @@ def row(index, cwd=project):
         "name": f"Session {index}",
         "cwd": str(cwd),
         "model": "fixture-model",
-        "updatedAt": 1_800_000_000 - index,
+        "updatedAt": 1_800_000_000 + (index if (project / "reverse-order").exists() else -index),
         "status": {"type": "idle"},
     }
 
 
+def wait_for_release(name):
+    (project / f"request-{name}").touch()
+    deadline = time.monotonic() + 15
+    while not (project / f"release-{name}").exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Test did not release {name}")
+        time.sleep(0.01)
+
+
 def page(params):
     number = 2 if params.get("cursor") else 1
-    (project / f"request-{number}").touch()
-    deadline = time.monotonic() + 15
-    while not (project / f"release-{number}").exists():
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Test did not release page {number}")
-        time.sleep(0.01)
+    wait_for_release(number)
     if number == 2 and (project / "fail").exists():
         return {"error": {"code": -32603, "message": "fixture history unavailable"}}
     count = int((project / "count").read_text())
-    indices = range(min(100, count)) if number == 1 else range(100, count)
-    rows = [row(index) for index in indices]
+    indices = range(count)
+    if (project / "reverse-order").exists():
+        indices = indices[::-1]
+    rows = [row(index) for index in (indices[:100] if number == 1 else indices[100:])]
     if number == 2 and rows:
-        rows.extend([row(99), row(9999, project.parent)])
+        rows.extend([row(indices[99]), row(9999, project.parent)])
     return {"result": {"data": rows, "nextCursor": "second" if number == 1 and count > 100 else None}}
 
 
@@ -48,6 +54,12 @@ for line in sys.stdin:
     response = {"result": {}}
     if method == "thread/list":
         response = page(params)
+    elif method == "thread/start":
+        if (project / "hold-start").exists():
+            wait_for_release("start")
+        index = int((project / "count").read_text())
+        (project / "count").write_text(str(index + 1))
+        response = {"result": {"thread": dict(row(index), turns=[]), "model": "fixture-model"}}
     elif method == "thread/items/list":
         item = {"id": "preview", "type": "agentMessage", "text": "Preview " + params["threadId"]}
         response = {"result": {"data": [{"turnId": "turn", "item": item}], "nextCursor": None}}

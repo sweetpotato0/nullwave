@@ -585,7 +585,8 @@ private struct Desktop: View {
             case .saved(let row): copy(row.id)
             }
         case .close:
-            if case .live(let slot) = target.entry { owner.requestClose(slot.id); drafts[slot.id] = nil }
+            owner.requestClose(target.entry)
+            if case .live(let slot) = target.entry { drafts[slot.id] = nil }
         case .split:
             if case .live(let slot) = target.entry, slot.terminal != nil, let project = owner.projectURL {
                 shelf.activate(owner)
@@ -657,10 +658,13 @@ private struct Desktop: View {
     }
 
     private func stepSession(_ offset: Int) {
-        let slots = workspace.slots
-        guard !slots.isEmpty else { return }
-        let start = slots.firstIndex { $0.id == workspace.selectedID } ?? (offset > 0 ? -1 : 0)
-        select(slots[(start + offset + slots.count) % slots.count].id)
+        let ids = workspace.sidebarEntries?.compactMap { entry -> UUID? in
+            guard case .live(let slot) = entry else { return nil }
+            return slot.id
+        } ?? workspace.slots.map(\.id)
+        guard !ids.isEmpty else { return }
+        let start = ids.firstIndex { $0 == workspace.selectedID } ?? (offset > 0 ? -1 : 0)
+        select(ids[(start + offset + ids.count) % ids.count])
     }
 
     private func toggleSplit() {

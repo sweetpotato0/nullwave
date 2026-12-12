@@ -48,7 +48,8 @@ enum SidebarLaunchTests {
         }
         func present(_ name: String) -> Bool { fm.fileExists(atPath: project.appendingPathComponent(name).path) }
         func resetPages(count: Int = 112) throws {
-            for marker in ["request-1", "request-2", "release-1", "release-2", "fail"] where present(marker) {
+            for marker in ["request-1", "request-2", "release-1", "release-2", "fail", "reverse-order",
+                           "hold-start", "request-start", "release-start"] where present(marker) {
                 try fm.removeItem(at: project.appendingPathComponent(marker))
             }
             try write("count", String(count))
@@ -124,6 +125,63 @@ enum SidebarLaunchTests {
         check(ids(second) == expected + ["sidebar-112"], "a genuinely new external session appears once after complete reconciliation")
         check(second.sidebarSelectedID == "sidebar-2", "refresh preserves a selection made before the browser connected")
         try await stop(second)
+
+        defaults.set(try JSONEncoder().encode(completeSnapshot), forKey: "oneWorkspace.v1")
+        try resetPages()
+        let creatorShelf = launch(), creator = creatorShelf.current
+        try await secondPage()
+        try write("release-2")
+        try await wait("creator ready") { creator.selectedSlot?.session.threadID == "sidebar-4" }
+        creator.newThread()
+        let provisional = creator.selectedSlot!.sidebarID
+        let extraShell = UUID()
+        _ = creator.openTerminal(.shell, id: extraShell, select: false, restoring: true)
+        let appended = expected + [provisional, extraShell.uuidString]
+        check(ids(creator) == appended, "a pending new thread and shell append in creation order")
+        try await wait("new native identity") { creator.selectedSlot?.session.threadID == "sidebar-112" }
+        creator.refreshHistory()
+        try await wait("new thread indexed") { creator.history.count == 113 }
+        check(ids(creator) == appended, "thread/start and later indexing keep the same row identity and position")
+        creatorShelf.save(enabled: true, defaults: defaults)
+        if let selected = creator.selectedID { creator.requestClose(selected) }
+        check(ids(creator) == expected + [extraShell.uuidString] && creator.selectedID == extraShell,
+              "closing a newly assigned native thread removes the provisional row and selects its neighbor")
+        creator.resumeThread("sidebar-112")
+        check(ids(creator) == expected + ["sidebar-112", extraShell.uuidString],
+              "explicitly reopening a newly assigned native thread reuses its original position")
+        try await stop(creator)
+        try resetPages(count: 113)
+        let createdAgain = launch().current
+        let durable = expected + ["sidebar-112", extraShell.uuidString]
+        check(ids(createdAgain) == durable, "the durable native ID restores in the original position between older rows and the shell")
+        try await secondPage()
+        try write("release-2")
+        try await wait("restored new thread attached") { createdAgain.selectedSlot?.session.threadID == "sidebar-112" }
+        check(ids(createdAgain) == durable, "attaching the restored new thread keeps its neighbors")
+        try write("hold-start")
+        createdAgain.newThread()
+        guard let pending = createdAgain.selectedSlot, let trailingShell = createdAgain.openTerminal(.shell, select: false) else {
+            throw Failure(description: "Could not create the pending native/Shell pair")
+        }
+        try await wait("thread/start sent with its response held") { present("request-start") }
+        check(pending.nativeID == nil && ids(createdAgain) == durable + [pending.sidebarID, trailingShell.uuidString],
+              "the in-flight thread is visible before its younger shell while Codex has not yet returned an ID")
+        createdAgain.requestClose(pending.id)
+        let whileClosed = durable + [trailingShell.uuidString]
+        check(ids(createdAgain) == whileClosed && createdAgain.selectedID == trailingShell,
+              "an in-flight close removes the provisional row and selects its visible shell neighbor immediately")
+        try write("reverse-order")
+        createdAgain.refreshHistory()
+        try await wait("fresh native index while thread/start is blocked") { createdAgain.history.first?.id == "sidebar-112" }
+        check(ids(createdAgain) == whileClosed, "history refresh keeps the closed provisional row hidden")
+        try write("release-start")
+        try await wait("late native ID indexed") { createdAgain.history.contains { $0.id == "sidebar-113" } }
+        check(ids(createdAgain) == whileClosed, "the native ID arriving after close stays hidden in the sidebar")
+        createdAgain.resumeThread("sidebar-113")
+        check(ids(createdAgain) == durable + ["sidebar-113", trailingShell.uuidString]
+              && createdAgain.sidebarSelectedID == "sidebar-113",
+              "explicitly reopening a thread first identified after close restores its original position before the shell")
+        try await stop(createdAgain)
 
         try seedLegacyShelf()
         try resetPages()
@@ -208,9 +266,91 @@ enum SidebarLaunchTests {
         try await secondPage()
         try write("release-2")
         try await wait("restoration reconciled after user close") { closeDuringLoad.slots.contains { $0.nativeID == "sidebar-4" } }
-        check(!closeDuringLoad.slots.contains { $0.nativeID == "sidebar-2" } && ids(closeDuringLoad)?.contains("sidebar-2") == true,
-              "a cached tab closed during startup stays closed and appears only in history")
+        check(!closeDuringLoad.slots.contains { $0.nativeID == "sidebar-2" }
+              && ids(closeDuringLoad) == expected.filter { $0 != "sidebar-2" }
+              && closeDuringLoad.history.contains { $0.id == "sidebar-2" },
+              "a tab closed during startup stays out of the reconciled sidebar and remains in native history")
         try await stop(closeDuringLoad)
+
+        defaults.set(try JSONEncoder().encode(completeSnapshot), forKey: "oneWorkspace.v1")
+        try resetPages()
+        let cachedSelection = launch().current
+        guard let highlighted = cachedSelection.sidebarEntries?.first(where: { $0.id == cachedSelection.sidebarSelectedID }),
+              case .saved = highlighted else {
+            throw Failure(description: "Expected a highlighted history row before native restoration")
+        }
+        cachedSelection.requestClose(highlighted)
+        let survivingCache = expected.filter { $0 != highlighted.id }
+        check(ids(cachedSelection) == survivingCache && cachedSelection.sidebarSelectedID == "sidebar-0",
+              "closing the highlighted cached row before RPC immediately selects its visible neighbor")
+        try await secondPage()
+        try write("release-2")
+        try await wait("remaining dormant tab reconciled") { cachedSelection.slots.contains { $0.nativeID == "sidebar-2" } }
+        check(ids(cachedSelection) == survivingCache && cachedSelection.sidebarSelectedID == "sidebar-0",
+              "startup reconciliation preserves the neighbor selected by the cached close")
+        try await stop(cachedSelection)
+
+        defaults.set(try JSONEncoder().encode(completeSnapshot), forKey: "oneWorkspace.v1")
+        try resetPages()
+        let mixedShelf = launch(), mixed = mixedShelf.current
+        try await secondPage()
+        try write("release-2")
+        try await wait("mixed sidebar restored") { mixed.selectedSlot?.session.threadID == "sidebar-4" }
+        mixed.resumeThread("sidebar-59")
+        mixed.resumeThread("sidebar-59")
+        try await wait("history row attached") { mixed.selectedSlot?.session.threadID == "sidebar-59" }
+        check(ids(mixed) == expected && mixed.slots.filter { $0.nativeID == "sidebar-59" }.count == 1,
+              "opening and reselecting a history row preserves all sidebar positions")
+        guard let active = mixed.selectedID,
+              let savedRow = mixed.sidebarEntries?.first(where: { $0.id == "sidebar-14" }) else {
+            throw Failure(description: "Missing rows for close tests")
+        }
+        mixed.requestClose(savedRow)
+        check(ids(mixed) == expected.filter { $0 != "sidebar-14" } && mixed.selectedID == active,
+              "closing an unopened history row removes only that row and preserves focus")
+        mixed.requestClose(shell)
+        mixed.requestClose(claude)
+        let hidden = Set(["sidebar-14", "sidebar-59", shell.uuidString, claude.uuidString])
+        let visible = expected.filter { !hidden.contains($0) }
+        check(mixed.selectedID == active && !mixed.slots.contains { $0.id == shell || $0.id == claude },
+              "closing unselected Shell and Claude tabs preserves the selected Codex session")
+        mixed.requestClose(active)
+        try await wait("active session disappears") { !mixed.slots.contains { $0.id == active } }
+        check(ids(mixed) == visible && mixed.sidebarSelectedID == "sidebar-60",
+              "closing the selected row focuses the next visible row in displayed order")
+        try write("reverse-order")
+        try write("count", "113")
+        mixed.refreshHistory()
+        try await wait("RPC history reversed and grew") { mixed.history.first?.id == "sidebar-112" && mixed.history.count == 113 }
+        let refreshed = visible + ["sidebar-112"]
+        check(ids(mixed) == refreshed && mixed.history.contains { $0.id == "sidebar-59" }
+              && mixed.history.contains { $0.id == "sidebar-14" },
+              "a reversed native index preserves every existing sidebar position, appends new rows and keeps closed history")
+        mixedShelf.save(enabled: true, defaults: defaults)
+        try await stop(mixed)
+
+        try resetPages(count: 113)
+        let reopened = launch().current
+        check(ids(reopened) == refreshed && reopened.sidebarSelectedID == "sidebar-60",
+              "project-scoped closures, mixed order and selection survive relaunch before RPC")
+        try await secondPage()
+        try write("release-2")
+        try await wait("relaunch reads native order") { reopened.history.first?.id == "sidebar-0" }
+        check(ids(reopened) == refreshed && reopened.sidebarSelectedID == "sidebar-60",
+              "full reconciliation after relaunch preserves closures and row positions")
+        reopened.resumeThread("sidebar-14")
+        reopened.resumeThread("sidebar-59")
+        reopened.resumeThread("sidebar-59")
+        let recovered = expected.filter { $0 != shell.uuidString && $0 != claude.uuidString } + ["sidebar-112"]
+        check(ids(reopened) == recovered && reopened.sidebarSelectedID == "sidebar-59"
+              && reopened.slots.filter { $0.nativeID == "sidebar-59" }.count == 1,
+              "explicit history reopen restores both hidden rows to their original positions exactly once")
+        reopened.resumeThread("sidebar-112")
+        try await wait("last row attached") { reopened.selectedSlot?.session.threadID == "sidebar-112" }
+        if let last = reopened.selectedID { reopened.requestClose(last) }
+        check(ids(reopened) == Array(recovered.dropLast()) && reopened.sidebarSelectedID == "sidebar-111",
+              "closing the final row focuses its visible predecessor")
+        try await stop(reopened)
 
         defaults.set(try JSONEncoder().encode(completeSnapshot), forKey: "oneWorkspace.v1")
         let updatedIndex = initialIndex + #"{"id":"sidebar-112","thread_name":"Session 112","updated_at":"2026-01-02T00:00:00Z"}"# + "\n"

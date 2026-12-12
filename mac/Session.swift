@@ -312,6 +312,7 @@ final class Session: ObservableObject {
     @Published private(set) var historyLoadError: String?
     var historyWillLoad: (() -> Void)?
     var historyDidLoad: (([SessionThread]) -> Void)?
+    var threadDidStart: ((String) -> Void)?
 
     /// Preserve restored tab identity without starting a writer until its conversation is displayed.
     func prepareRestoredTab(_ thread: SessionThread, via browser: Session) {
@@ -579,6 +580,7 @@ final class Session: ObservableObject {
             self.clearThread()
             self.ownsWriter = true
             self.applySummary(summary)
+            if id == nil { self.threadDidStart?(summary.id) }
             self.model = result?["model"] as? String ?? summary.model
             self.effort = result?["reasoningEffort"] as? String
             let turns = thread["turns"] as? [Object] ?? []
@@ -1410,8 +1412,8 @@ final class Session: ObservableObject {
         fileProposals = [:]
     }
 
-    func close() {
-        guard canNavigate else { return }
+    func close(force: Bool = false) {
+        guard force || canNavigate else { return }
         disconnect()
         clearThread()
         projectURL = nil

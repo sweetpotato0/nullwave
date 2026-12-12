@@ -8,10 +8,12 @@ struct SavedProject: Codable, Equatable {
     var terminals: [SavedTerminal]?
     var selectedTerminal: UUID?
     var tabOrder: [String]?
+    var sidebarOrder: [String]?
     // Only complete, project-filtered thread/list results belong in this snapshot.
     var historyIndex: [SessionThread]?
     var historyHome: String?
     var historyStamp: CodexHistoryStamp?
+    var dismissedThreads: [String]?
 }
 
 struct SavedTerminal: Codable, Equatable {

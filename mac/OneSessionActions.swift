@@ -54,7 +54,6 @@ struct SessionContextMenu: View {
                         row("移至下方分屏", "rectangle.split.1x2") { select(.split) }
                     }
                     row("关闭会话", "xmark") { select(.close) }
-                        .disabled(slot == nil)
                 }
                 .padding(5).frame(width: width).background(menuSurface).offset(x: x, y: y)
                 if reviews {
