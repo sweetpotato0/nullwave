@@ -5,14 +5,23 @@ import WebKit
 @MainActor private struct PresentationWindow: View {
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var workspace: Workspace
+    @StateObject private var changes = GitChanges()
+    @StateObject private var inspector = StationInspectorState()
     @State private var draft = ""
+    @State private var worktreeRoot: URL?
     var body: some View {
         HStack(spacing: 2) {
             OneSidebar(shelf: shelf, workspace: workspace, filesOpen: false, overviewOpen: false, usageOpen: false,
-                       onOverview: { _ in }, onUsage: { _ in }, onFiles: {}, onOpen: {}, onNew: {},
+                       onOverview: { _ in }, onUsage: { _ in }, onFiles: {},
+                       onWorktreeFiles: { _, root in worktreeRoot = root }, onOpen: {}, onNew: {},
                        onSelect: { workspace.selectSlot($0) }, onResume: { workspace.resumeThread($0) }, onStep: { _ in },
                        onWheel: { _, _ in }, onSessionMenu: { _, _, _ in }).frame(width: 258)
-            OneTerminal(workspace: workspace, draft: $draft, onNew: { workspace.newThread() }, onOpen: {})
+            if let worktreeRoot {
+                StationInspector(workspace: workspace, changes: changes, state: inspector, projectOverride: worktreeRoot,
+                                 onClose: { self.worktreeRoot = nil }, onReference: { _ in }, onReferenceRange: { _, _, _ in })
+            } else {
+                OneTerminal(workspace: workspace, draft: $draft, onNew: { workspace.newThread() }, onOpen: {})
+            }
         }.background(NWInk.base).environment(\.accessibilityEnabled, true).environment(\.colorScheme, .dark)
     }
 }
@@ -27,6 +36,7 @@ import WebKit
         }
         var rect: NSRect { (attribute("accessibilityFrame") as NSValue?)?.rectValue ?? .zero }
         var role: String { attribute("accessibilityRole") ?? "" }
+        var identifier: String { attribute("accessibilityIdentifier") ?? "" }
         var label: String {
             ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"].compactMap {
                 if let str: String = attribute($0) { return str }
@@ -60,6 +70,18 @@ import WebKit
         let stage = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let project = stage.appendingPathComponent("demo-project", isDirectory: true)
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        try git(project, "init", "--initial-branch=main")
+        try git(project, "config", "user.name", "Nullwave test")
+        try git(project, "config", "user.email", "nullwave@example.test")
+        try "base\n".write(to: project.appendingPathComponent("tracked.txt"), atomically: true, encoding: .utf8)
+        try git(project, "add", "tracked.txt")
+        try git(project, "commit", "-m", "base")
+        let worktree = stage.appendingPathComponent("demo-worktree", isDirectory: true)
+        try git(project, "worktree", "add", "-b", "feature/ui", worktree.path)
+        try "uncommitted\n".write(to: worktree.appendingPathComponent("worktree-file.txt"), atomically: true, encoding: .utf8)
+        try worktree.path.write(to: project.appendingPathComponent(".fixture-worktree-path"), atomically: true, encoding: .utf8)
+        let worktreeSnapshot = try WorktreeDevelopment.snapshot(sessionDirectory: worktree, project: project)
+        precondition(worktreeSnapshot?.shouldShowFolder == true, "Worktree fixture must be dirty and unmerged")
         let shelf = ProjectShelf()
         shelf.open(project)
         let work = shelf.current
@@ -90,6 +112,45 @@ import WebKit
                     if current.role == "AXButton", current.label.contains(title), current.label.contains(expected) { return current }
                     guard let parent: NSObject = current.attribute("accessibilityParent"), parent !== current.node else { break }
                     item = Element(node: parent)
+                }
+            }
+            return nil
+        }
+        func sidebarButton(containing expected: String) -> Element? {
+            guard let area = tree().first(where: { $0.role == "AXScrollArea" && $0.rect.midX < win.frame.minX + 258 }) else { return nil }
+            for y in stride(from: area.rect.maxY - 3, through: area.rect.minY + 3, by: -6) {
+                var item = (host.accessibilityHitTest(CGPoint(x: area.rect.midX, y: y)) as? NSObject).map { Element(node: $0) }
+                while let current = item {
+                    if current.role == "AXButton", current.label.contains(expected) { return current }
+                    guard let parent: NSObject = current.attribute("accessibilityParent"), parent !== current.node else { break }
+                    item = Element(node: parent)
+                }
+            }
+            return nil
+        }
+        func worktreeFolderPoint() -> CGPoint? {
+            guard let area = tree().first(where: { $0.role == "AXScrollArea" && $0.rect.midX < win.frame.minX + 258 }),
+                  let session = sidebarButton(containing: "Fixture Worktree") else { return nil }
+            return CGPoint(x: area.rect.maxX - 25, y: session.rect.midY)
+        }
+        func click(atScreenPoint point: CGPoint) {
+            let location = win.convertPoint(fromScreen: point)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+                NSApp.postEvent(event, atStart: false)
+            }
+        }
+        func fileRowButton(_ expected: String) -> Element? {
+            let areas = tree().filter { $0.role == "AXScrollArea" && $0.rect.minX > win.frame.minX + 258 && $0.rect.width < 380 }
+            for area in areas {
+                for y in stride(from: area.rect.maxY - 3, through: area.rect.minY + 3, by: -5) {
+                    var item = (host.accessibilityHitTest(CGPoint(x: area.rect.midX, y: y)) as? NSObject).map { Element(node: $0) }
+                    while let current = item {
+                        if current.role == "AXButton", current.label.contains(expected) { return current }
+                        guard let parent: NSObject = current.attribute("accessibilityParent"), parent !== current.node else { break }
+                        item = Element(node: parent)
+                    }
                 }
             }
             return nil
@@ -246,20 +307,35 @@ import WebKit
             shellTerminal.isRunning && terminalFillsPane() && restartButton() == nil
         }
         print("PASS exited shell offers restart and restores an interactive viewport")
+        win.setContentSize(.init(width: 1080, height: 620))
+        let previousSelection = work.selectedID
+        try await wait("Worktree folder action did not appear") { worktreeFolderPoint() != nil }
+        if let point = worktreeFolderPoint() { click(atScreenPoint: point) }
+        try await wait("Worktree file view did not open") { tree().contains { $0.identifier == "worktree-files-read-only" } }
+        try await wait("Worktree file tree did not load") { fileRowButton("worktree-file.txt") != nil }
+        guard work.selectedID == previousSelection,
+              !tree().contains(where: { $0.role == "AXButton" && $0.label.contains("編輯文件") }) else {
+            throw Failure(description: "Worktree browsing switched conversations or enabled editing")
+        }
+        print("PASS worktree folder opens a read-only file tree and preserves the selected conversation")
     }
     // The test bundle invokes itself as workbench-core. No personal history or provider credentials are used.
     nonisolated private static func serveProject() throws {
         typealias Packet = [String: Any]
         let path = CommandLine.arguments.last!
+        let project = URL(fileURLWithPath: path, isDirectory: true)
+        let worktreePath = (try? String(contentsOf: project.appendingPathComponent(".fixture-worktree-path"), encoding: .utf8)) ?? path
         let thread: Packet = ["id": "01234567-89ab-4cde-8fab-0123456789ab", "name": "Fixture", "cwd": path, "model": "fixture-model",
                               "turns": [], "status": ["type": "idle"]]
-        let newThread: Packet = ["id": "11234567-89ab-4cde-8fab-0123456789ab", "name": "New fixture", "cwd": path, "model": "fixture-model",
+        let worktreeThread: Packet = ["id": "11234567-89ab-4cde-8fab-0123456789ab", "name": "Fixture Worktree", "cwd": worktreePath, "model": "fixture-model",
+                                      "turns": [], "status": ["type": "idle"]]
+        let newThread: Packet = ["id": "21234567-89ab-4cde-8fab-0123456789ab", "name": "New fixture", "cwd": path, "model": "fixture-model",
                                  "turns": [], "status": ["type": "idle"]]
         while let line = readLine(), let packet = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Packet {
             guard let id = packet["id"], let method = packet["method"] as? String else { continue }
             var result: Packet = [:]
             switch method {
-            case "thread/list": result["data"] = [thread]
+            case "thread/list": result["data"] = [thread, worktreeThread]
             case "thread/start": result = ["thread": newThread, "model": "fixture-model"]
             case "thread/read", "thread/resume": result = ["thread": thread, "model": "fixture-model"]
             default: break
@@ -279,6 +355,21 @@ import WebKit
             var answer = try JSONSerialization.data(withJSONObject: ["id": id, "result": result])
             answer.append(10)
             FileHandle.standardOutput.write(answer)
+        }
+    }
+    nonisolated private static func git(_ directory: URL, _ arguments: String...) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["--no-optional-locks", "-C", directory.path] + arguments
+        let output = Pipe(), errors = Pipe()
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+        let stdout = output.fileHandleForReading.readDataToEndOfFile()
+        let stderr = errors.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw Failure(description: String(decoding: stderr.isEmpty ? stdout : stderr, as: UTF8.self))
         }
     }
     static func main() throws {

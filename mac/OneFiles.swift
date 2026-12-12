@@ -561,6 +561,7 @@ struct OneFiles: View {
     @State private var viewID = UUID()
     private let referenceTarget: String
     private let showsTree: Bool
+    private let readOnly: Bool
     private let isTabActive: Bool
     private let onOpenFile: ((TranscriptFileLink) -> Void)?
     @State private var linkError: String?
@@ -600,7 +601,7 @@ struct OneFiles: View {
     private var fileMuted: Color { palette.muted }
 
     @MainActor init(project: URL, changes: GitChanges, browser: FileBrowserState? = nil, referenceTarget: String = "Codex", showsTree: Bool = true,
-                    isTabActive: Bool = true, onOpenFile: ((TranscriptFileLink) -> Void)? = nil,
+                    readOnly: Bool = false, isTabActive: Bool = true, onOpenFile: ((TranscriptFileLink) -> Void)? = nil,
                     onClose: (() -> Void)?, onReference: @escaping (String) -> Void,
                     onReferenceRange: ((String, Int, Int) -> Void)? = nil) {
         _browser = StateObject(wrappedValue: browser ?? FileBrowserState())
@@ -608,6 +609,7 @@ struct OneFiles: View {
         self.changes = changes
         self.referenceTarget = referenceTarget
         self.showsTree = showsTree
+        self.readOnly = readOnly
         self.isTabActive = isTabActive
         self.onOpenFile = onOpenFile
         self.onClose = onClose
@@ -645,7 +647,7 @@ struct OneFiles: View {
             }
             .overlay {
                 if let menuTarget {
-                    OneFileMenu(point: menuPoint, entry: menuTarget, theme: theme,
+                    OneFileMenu(point: menuPoint, entry: menuTarget, theme: theme, readOnly: readOnly,
                                 choose: { perform($0, on: menuTarget) }, close: { self.menuTarget = nil })
                         .id(menuTarget.path)
                 }
@@ -875,6 +877,12 @@ struct OneFiles: View {
             }
             Text(browser.scope.isEmpty ? project.lastPathComponent : browser.scope)
                 .font(NWInk.mono(9)).foregroundStyle(fileMuted).lineLimit(1).truncationMode(.middle)
+            if readOnly {
+                Text("只读 Worktree").font(NWInk.mono(8, .semibold)).foregroundStyle(palette.blue)
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(palette.blue.opacity(0.10), in: Capsule())
+                    .accessibilityIdentifier("worktree-files-read-only")
+            }
         }.padding(.horizontal, 5).frame(height: 28).contentShape(Rectangle())
     }
 
@@ -958,20 +966,20 @@ struct OneFiles: View {
         let imagePath = path.map(FileImagePreview.supports) == true
         let hasImage = browser.draft == nil && path == browser.selection && browser.image != nil
         let showEdit = !imagePath || browser.canEdit(path)
-        if browser.draft != nil {
+        if !readOnly, browser.draft != nil {
             fileButton(browser.saving ? "保存中" : "保存", icon: "checkmark", compact: compact,
                        accent: palette.green, action: save)
                 .keyboardShortcut(isTabActive ? KeyboardShortcut("s", modifiers: .command) : nil)
                 .disabled(browser.saving)
             fileButton("退出编辑", icon: "arrow.uturn.backward", compact: compact) { navigate {} }
                 .disabled(browser.saving)
-        } else if showEdit {
+        } else if !readOnly, showEdit {
             fileButton("编辑文件", icon: "pencil", compact: compact) {
                 browser.original = browser.preview
                 browser.draft = browser.original
             }.disabled(!browser.canEdit(path))
         }
-        if browser.draft != nil || showEdit {
+        if !readOnly && (browser.draft != nil || showEdit) {
             fileButton("格式化文件", icon: "wand.and.stars", compact: compact, accent: palette.green,
                        action: formatCurrent)
                 .disabled(path == nil || browser.reading || browser.error != nil || showChanges)
@@ -1170,13 +1178,15 @@ struct OneFiles: View {
             }.buttonStyle(FilePressStyle(tint: palette.blue)).help(row.path).accessibilityLabel(row.name)
                 .focused($focusedFilePath, equals: row.path)
             if !row.directory {
-                Button { onReference(row.path) } label: {
-                    Text("@").font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundColor(palette.blue).frame(width: 21, height: 20)
-                        .background(palette.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
-                }.buttonStyle(FilePressStyle(tint: palette.blue)).help("将路径插入终端").accessibilityLabel("引用 " + row.name)
-                    .opacity(showReference ? 1 : 0).allowsHitTesting(showReference).accessibilityHidden(!showReference)
-                    .padding(.leading, 3)
+                if !readOnly {
+                    Button { onReference(row.path) } label: {
+                        Text("@").font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundColor(palette.blue).frame(width: 21, height: 20)
+                            .background(palette.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                    }.buttonStyle(FilePressStyle(tint: palette.blue)).help("将路径插入终端").accessibilityLabel("引用 " + row.name)
+                        .opacity(showReference ? 1 : 0).allowsHitTesting(showReference).accessibilityHidden(!showReference)
+                        .padding(.leading, 3)
+                }
             }
         }
         .padding(.trailing, 8)
@@ -1221,6 +1231,7 @@ struct OneFiles: View {
     }
 
     private func formatFile(at path: String) {
+        guard !readOnly else { return }
         navigate {
             browser.showingDiff = false
             let root = project
@@ -1248,6 +1259,7 @@ struct OneFiles: View {
     }
 
     private func formatCurrent() {
+        guard !readOnly else { return }
         guard let path, !browser.reading, browser.error == nil else { return }
         if let draft = browser.draft {
             Task {
@@ -1268,7 +1280,7 @@ struct OneFiles: View {
 
     private func fileText(_ text: String, path: String, mode: FileDocumentMode, lines: [FileCodeLine]? = nil) -> some View {
         FileDocumentView(text: text, path: path, mode: mode, lines: lines, typography: typography, size: fileSize,
-                         wrap: wrap, tabSize: tabSize, theme: theme, editable: mode == .editor && !browser.saving,
+                         wrap: wrap, tabSize: tabSize, theme: theme, editable: !readOnly && mode == .editor && !browser.saving,
                          isTabActive: isTabActive, position: browser.documentPosition, linkFocus: browser.linkFocus, onEdit: { browser.draft = $0 }, onReference: { range in
             if let onReferenceRange { onReferenceRange(path, range.lowerBound, range.upperBound) }
             else { onReference(path) }

@@ -48,6 +48,22 @@ enum SidebarLaunchTests {
             try contents.write(to: project.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
         func present(_ name: String) -> Bool { fm.fileExists(atPath: project.appendingPathComponent(name).path) }
+        func git(_ directory: URL, _ arguments: String...) throws {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            process.arguments = ["--no-optional-locks", "-C", directory.path] + arguments
+            let output = Pipe()
+            let errors = Pipe()
+            process.standardOutput = output
+            process.standardError = errors
+            try process.run()
+            let result = output.fileHandleForReading.readDataToEndOfFile()
+            let problem = errors.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw Failure(description: "git \(arguments.joined(separator: " ")) failed: \(String(decoding: problem.isEmpty ? result : problem, as: UTF8.self))")
+            }
+        }
         func rpcEvents() throws -> [[String: Any]] {
             guard let data = try? Data(contentsOf: project.appendingPathComponent("rpc-events")),
                   let text = String(data: data, encoding: .utf8) else { return [] }
@@ -506,6 +522,36 @@ enum SidebarLaunchTests {
               && interruptedRead.messages.last?.text == "Updated during resume",
               "an older-page error keeps the readable prefix and applies the latest answer")
         try await stop(externalChange)
+
+        try git(project, "init", "--initial-branch=main")
+        try git(project, "config", "user.name", "Nullwave test")
+        try git(project, "config", "user.email", "nullwave@example.test")
+        try write("worktree-seed", "base\n")
+        try git(project, "add", "worktree-seed")
+        try git(project, "commit", "-m", "base")
+        let worktree = root.appendingPathComponent("feature-worktree", isDirectory: true)
+        try git(project, "worktree", "add", "-b", "feature/worktree-files", worktree.path)
+        try write("worktree-path", worktree.path)
+        try write("include-worktree")
+        try resetPages(count: 1)
+        let emptyHistory = SavedProject(path: project.path, threads: [], selectedThread: nil)
+        defaults.set(try JSONEncoder().encode(SavedShelf(projects: [emptyHistory], selectedProject: project.path)),
+                     forKey: "oneWorkspace.v1")
+        let worktreeHistory = launch().current
+        try await wait("multi-cwd history query") { present("request-1") }
+        try write("release-1")
+        try await wait("worktree session indexed or history error") {
+            worktreeHistory.history.contains { $0.id == "sidebar-9000" } || worktreeHistory.sidebarLoadError != nil
+        }
+        let worktreeRow = worktreeHistory.history.first { $0.id == "sidebar-9000" }
+        let resolvedRowRoot = worktreeRow?.cwd.flatMap {
+            try? WorktreeDevelopment.snapshot(sessionDirectory: URL(fileURLWithPath: $0), project: project)?.root
+        }
+        let resolvedWorktreeRoot = try? WorktreeDevelopment.snapshot(sessionDirectory: worktree, project: project)?.root
+        check(worktreeHistory.sidebarLoadError == nil && worktreeRow?.cwd != nil && resolvedRowRoot == resolvedWorktreeRoot
+              && ids(worktreeHistory)?.contains("sidebar-9000") == true,
+              "history lookup includes a linked worktree and preserves its session cwd")
+        try await stop(worktreeHistory)
         if !failures.isEmpty { exit(1) }
     }
 }
