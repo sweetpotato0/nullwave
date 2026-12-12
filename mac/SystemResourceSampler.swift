@@ -9,6 +9,8 @@ struct SystemResourceReading: Sendable {
     let memoryTotalBytes: UInt64
     let uploadBytesPerSecond: Double?
     let downloadBytesPerSecond: Double?
+    var cpuPercent: Int? { cpuFraction.map { Int(($0 * 100).rounded()) } }
+    var memoryGiB: Double? { memoryUsedBytes.map { Double($0) / 1_073_741_824 } }
 }
 
 /// One instance belongs to one sampling task. All kernel queries and hardware discovery run off the UI thread.
@@ -35,7 +37,7 @@ struct SystemResourceSampler {
         let used: UInt64?
         let total: UInt64
         // Interface index changes when the hardware is detached and reattached.
-        var traffic: [UInt32: Traffic]?
+        let traffic: [UInt32: Traffic]?
 
         func reading(since previous: Self?) -> SystemResourceReading {
             var upload: Double?, download: Double?
@@ -67,12 +69,12 @@ struct SystemResourceSampler {
         kSCNetworkInterfaceTypeWWAN as String, kSCNetworkInterfaceTypeFireWire as String
     ]
 
-    mutating func snapshot(includeNetwork: Bool) -> Snapshot {
+    mutating func snapshot() -> Snapshot {
         let host = mach_host_self()
         defer { mach_port_deallocate(mach_task_self_, host) }
         let uptime = ProcessInfo.processInfo.systemUptime
         return Snapshot(timestamp: Date(), uptime: uptime, ticks: Self.cpuTicks(host), used: Self.usedMemory(host),
-                        total: totalMemory, traffic: includeNetwork ? networkTraffic(at: uptime) : nil)
+                        total: totalMemory, traffic: networkTraffic(at: uptime))
     }
 
     private static func cpuTicks(_ host: mach_port_t) -> CPUTicks? {

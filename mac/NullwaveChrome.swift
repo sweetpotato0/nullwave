@@ -92,9 +92,9 @@ struct StationStatus: View {
         .buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 13))
         .accessibilityLabel("本机资源与进程")
         .accessibilityIdentifier("system-resource-badge")
-        .accessibilityValue("CPU " + cpuText + "，内存 " + memoryText)
+        .accessibilityValue("CPU \(cpuText)，内存 \(memoryText)，上传 \(spokenRate(upload))，下载 \(spokenRate(download))")
         .accessibilityAddTraits(showingDetails ? .isSelected : [])
-        .help("查看本机 CPU、内存、网速和进程排行")
+        .help("↑ 整机上传速度，↓ 整机下载速度。点击查看资源曲线和进程排行。")
         .usagePopover(isPresented: showingDetails && enabled, dismiss: { showingDetails = false }) {
             SystemResourceMonitor(telemetry: telemetry, windowVisible: windowVisible)
         }
@@ -104,6 +104,7 @@ struct StationStatus: View {
                 if visible { telemetry.start() } else { telemetry.stop() }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .showSystemResources)) { _ in showingDetails = true }
         .onChange(of: enabled) { if !$0 { showingDetails = false } }
         .onDisappear {
             showingDetails = false
@@ -113,13 +114,19 @@ struct StationStatus: View {
 
     private var cpuText: String { telemetry.cpu.map { "\($0)%" } ?? "—" }
     private var memoryText: String { telemetry.memoryGiB.map { String(format: "%.1fG", $0) } ?? "—" }
+    private var upload: Double? { telemetry.history.last?.uploadBytesPerSecond }
+    private var download: Double? { telemetry.history.last?.downloadBytesPerSecond }
+
+    private func spokenRate(_ rate: Double?) -> String {
+        rate == nil ? "暂无数据" : NetworkRateFormat.string(rate)
+    }
 
     private var statusLabel: some View {
         HStack(spacing: showsChart ? 7 : 5) {
             Text(verbatim: "\(shelf.projects.reduce(0) { $0 + $1.slots.count }) 会话")
-            Capsule().fill(NWInk.edge).frame(width: 1, height: 10)
-            Text(verbatim: "CPU " + cpuText)
+            separator
             if showsChart {
+                cpuLabel
                 Canvas { context, size in
                     for (index, sample) in telemetry.samples.suffix(19).enumerated() {
                         let height = max(2, sample * size.height)
@@ -127,15 +134,47 @@ struct StationStatus: View {
                         context.fill(Path(roundedRect: rect, cornerRadius: 0.6), with: .color(NWInk.green))
                     }
                 }.frame(width: 38, height: 13).accessibilityHidden(true)
+                separator
+                memoryLabel
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    cpuLabel
+                    memoryLabel
+                }
             }
-            Capsule().fill(NWInk.edge).frame(width: 1, height: 10)
-            Text(verbatim: "MEM " + memoryText)
+            separator
+            VStack(alignment: .leading, spacing: 0) {
+                networkRow("arrow.up", rate: upload)
+                networkRow("arrow.down", rate: download)
+            }.font(NWInk.mono(10, .semibold)).foregroundStyle(NWInk.text)
         }
-        .font(NWInk.mono(showsChart ? 11 : 10)).foregroundStyle(NWInk.muted)
-        .padding(.horizontal, showsChart ? 9 : 6).frame(height: 26)
+        .font(NWInk.mono(showsChart ? 11 : 10)).foregroundStyle(NWInk.muted).lineLimit(1)
+        .padding(.horizontal, showsChart ? 9 : 7).frame(height: 30)
         .background(NWInk.base.opacity(0.56), in: Capsule())
         .overlay(Capsule().strokeBorder(showingDetails ? NWInk.cyan.opacity(0.7) : .clear))
         .contentShape(Capsule())
+    }
+
+    private var separator: some View { Capsule().fill(NWInk.edge).frame(width: 1, height: 15) }
+
+    private var cpuLabel: some View {
+        Text(verbatim: "CPU 100%").hidden()
+            .overlay(alignment: .leading) { Text(verbatim: "CPU " + cpuText) }
+    }
+
+    private var memoryLabel: some View {
+        ZStack(alignment: .leading) {
+            Text(verbatim: "MEM 999.9G").hidden()
+            Text(verbatim: "MEM " + memoryText)
+        }
+    }
+
+    private func networkRow(_ symbol: String, rate: Double?) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol).font(.system(size: 9, weight: .bold))
+            Text(verbatim: "999.9 K/s").hidden()
+                .overlay(alignment: .leading) { Text(verbatim: NetworkRateFormat.string(rate, compact: true)) }
+        }
     }
 }
 

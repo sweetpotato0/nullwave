@@ -418,6 +418,7 @@ private struct SessionStatusCapsule: View {
                             onDashboard: { dismiss(); actions.onDashboard() }, onPrompts: { dismiss(); actions.onPrompts() },
                             onHandoff: { dismiss(); actions.onHandoff() }))
         }
+        .onReceive(NotificationCenter.default.publisher(for: .showSystemResources)) { _ in dismiss() }
         .onChange(of: enabled) { enabled in if !enabled { dismiss() } }
         .onDisappear { dismiss() }
     }

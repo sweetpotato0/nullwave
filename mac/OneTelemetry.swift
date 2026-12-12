@@ -2,62 +2,92 @@ import Foundation
 import Combine
 
 @MainActor
-final class OneTelemetry: ObservableObject {
-    @Published private(set) var history: [SystemResourceReading] = []
-    var cpu: Int? { history.last?.cpuFraction.map { Int(($0 * 100).rounded()) } }
-    var memoryGiB: Double? { history.last?.memoryUsedBytes.map { Double($0) / 1_073_741_824 } }
-    var samples: [Double] { Array(history.compactMap(\.cpuFraction).suffix(30)) }
+final class SystemResourceMeter: ObservableObject {
+    enum Cadence: UInt64 {
+        case summary = 2_000_000_000
+        case detail = 1_000_000_000
+    }
+    static let shared = SystemResourceMeter()
 
+    @Published private(set) var latest: SystemResourceReading?
+    private var observers: [UUID: Cadence] = [:]
     private var sampling: Task<Void, Never>?
-    private var previous: SystemResourceSampler.Snapshot?
     private var generation = 0
-    private var detailsVisible = false
 
-    func start() {
-        if sampling == nil { startSampling() }
-    }
-
-    func setDetailsVisible(_ visible: Bool) {
-        guard detailsVisible != visible else { return }
-        detailsVisible = visible
-        // Opening the panel starts a fresh bandwidth interval even after a quick close/reopen.
-        previous?.traffic = nil
-        if sampling != nil { startSampling() }
-    }
-
-    func stop() {
-        generation += 1
-        sampling?.cancel()
-        sampling = nil
-        previous = nil
-        if !history.isEmpty { history = [] }
-    }
-
-    private func startSampling() {
-        sampling?.cancel()
-        generation += 1
-        let run = generation, detailed = detailsVisible
+    func start(_ observer: UUID, cadence: Cadence = .summary) {
+        observers[observer] = cadence
+        guard sampling == nil else { return }
+        let run = generation
         sampling = Task.detached(priority: .utility) { [weak self] in
             var sampler = SystemResourceSampler()
+            var previous: SystemResourceSampler.Snapshot?
             while !Task.isCancelled {
-                let sample = sampler.snapshot(includeNetwork: detailed)
-                guard !Task.isCancelled, await self?.record(sample, for: run) == true else { return }
-                do { try await Task.sleep(nanoseconds: detailed ? 1_000_000_000 : 2_000_000_000) }
+                let snapshot = sampler.snapshot()
+                let reading = snapshot.reading(since: previous)
+                previous = snapshot
+                guard !Task.isCancelled, let cadence = await self?.publish(reading, for: run) else { return }
+                do { try await Task.sleep(nanoseconds: cadence.rawValue) }
                 catch { return }
             }
         }
     }
 
-    private func record(_ snapshot: SystemResourceSampler.Snapshot, for run: Int) -> Bool {
-        guard generation == run else { return false }
-        let reading = snapshot.reading(since: previous)
-        previous = snapshot
-        let cutoff = snapshot.timestamp.addingTimeInterval(-60)
-        history = Array(history.filter { $0.timestamp >= cutoff && $0.timestamp < snapshot.timestamp }.suffix(60)) + [reading]
-        return true
+    func stop(_ observer: UUID) {
+        guard observers.removeValue(forKey: observer) != nil, observers.isEmpty else { return }
+        generation += 1
+        sampling?.cancel()
+        sampling = nil
+        latest = nil
+    }
+
+    private func publish(_ reading: SystemResourceReading, for run: Int) -> Cadence? {
+        guard generation == run else { return nil }
+        latest = reading
+        return observers.values.contains(.detail) ? .detail : .summary
     }
 
     deinit { sampling?.cancel() }
+}
+
+@MainActor
+final class OneTelemetry: ObservableObject {
+    @Published private(set) var history: [SystemResourceReading] = []
+    var cpu: Int? { history.last?.cpuPercent }
+    var memoryGiB: Double? { history.last?.memoryGiB }
+    var samples: [Double] { Array(history.compactMap(\.cpuFraction).suffix(30)) }
+
+    private let meter = SystemResourceMeter.shared
+    private let observer = UUID()
+    private var subscription: AnyCancellable?
+    private var detailsVisible = false
+
+    func start() {
+        guard subscription == nil else { return }
+        subscription = meter.$latest.compactMap { $0 }.sink { [weak self] reading in self?.record(reading) }
+        meter.start(observer, cadence: detailsVisible ? .detail : .summary)
+    }
+
+    func setDetailsVisible(_ visible: Bool) {
+        guard visible != detailsVisible else { return }
+        detailsVisible = visible
+        if subscription != nil { meter.start(observer, cadence: visible ? .detail : .summary) }
+    }
+
+    func stop() {
+        subscription = nil
+        meter.stop(observer)
+        if !history.isEmpty { history = [] }
+    }
+
+    private func record(_ reading: SystemResourceReading) {
+        let cutoff = reading.timestamp.addingTimeInterval(-60)
+        history = Array(history.filter { $0.timestamp >= cutoff && $0.timestamp < reading.timestamp }.suffix(60)) + [reading]
+    }
+
+    deinit {
+        let meter = meter, observer = observer
+        Task { @MainActor in meter.stop(observer) }
+    }
 }
 
 func branchName(at project: URL) async -> String? {

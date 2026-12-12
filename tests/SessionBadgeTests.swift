@@ -212,9 +212,18 @@ import SwiftUI
         print("PASS switching back restores the correct usage and Escape dismisses")
     }
 
-    private static func checkResourcePanel() async throws {
+    private static func checkResourcePanel(stage: URL) async throws {
         let shelf = ProjectShelf()
-        let top = OneTopBar(shelf: shelf, workspace: shelf.current, sidebar: true, overviewOpen: false,
+        let project = stage.appendingPathComponent("network-toolbar-project", isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        shelf.open(project)
+        let workspace = shelf.current
+        defer { workspace.browser.close(); workspace.session.close() }
+        try await wait("Toolbar project fixture did not initialize") { workspace.canOpenThread }
+        workspace.newThread()
+        try await wait("Toolbar Codex fixture did not connect") { workspace.session.canSend }
+        workspace.session.send("Populate the centered usage badge")
+        let top = OneTopBar(shelf: shelf, workspace: workspace, sidebar: true, overviewOpen: false,
                             usageOpen: false, onPrompts: {}, onHandoff: {}, onDashboard: {}, run: { _ in })
         let host = NSHostingView(rootView: VStack(spacing: 0) { top; Color.black }
             .oneUsageOverlay(enabled: true).environment(\.accessibilityEnabled, true))
@@ -238,12 +247,42 @@ import SwiftUI
             guard let button = element(id) else { throw Failure(description: "Missing " + id) }
             button.click(in: window)
         }
-        try await wait("Missing system status button") { element("system-resource-badge") != nil }
+        func hasNetworkRates(_ text: String) -> Bool {
+            ["上传", "下载"].allSatisfy { direction in
+                text.range(of: direction + #"\s*[0-9]+(?:[.,][0-9]+)?\s*[KMGTP]?B/s"#, options: .regularExpression) != nil
+            }
+        }
+        try await wait("Closed resource badge must show measured upload and download rates") {
+            hasNetworkRates(element("system-resource-badge")?.text ?? "") && card() == nil
+                && element("session-status-badge")?.text.contains("765") == true
+        }
+        for width: CGFloat in [1200, 800] {
+            window.setContentSize(.init(width: width, height: 510))
+            try await wait("Network badge overlaps the selected session or clips at \(width) pt") {
+                guard let status = element("system-resource-badge"), let session = element("session-status-badge") else { return false }
+                let bounds = window.convertToScreen(host.convert(host.bounds, to: nil))
+                return abs(bounds.width - width) < 1 && !status.frame.isEmpty && !session.frame.isEmpty
+                    && bounds.contains(status.frame) && bounds.contains(session.frame)
+                    && session.frame.maxX < status.frame.minX && abs(bounds.midX - session.frame.midX) <= 1
+                    && hasNetworkRates(status.text) && session.text.contains("codex-badge-model")
+            }
+            let status = element("system-resource-badge")!
+            let session = element("session-status-badge")!
+            print("PASS \(Int(width)) pt toolbar, centered session, gap \(Int(status.frame.minX - session.frame.maxX)) pt, \(status.text)")
+        }
         try click("system-resource-badge")
         try await wait("Resource panel did not receive ten live processes and bandwidth") {
             rows().count == 10 && rows().first?.text.contains("%") == true
                 && element("resource-network-upload")?.text.contains("/s") == true
                 && element("resource-network-download")?.text.contains("/s") == true
+        }
+        try await wait("Missing startup disk usage or thermal readings") {
+            element("resource-hardware-disk")?.text.contains("GB") == true
+                && element("resource-hardware-temperature").map { !$0.text.contains("测量中") } == true
+                && element("resource-hardware-fans").map { !$0.text.contains("测量中") } == true
+        }
+        for id in ["temperature", "fans", "disk"] {
+            print("PASS hardware", element("resource-hardware-" + id)!.text)
         }
         let panel = try requiredFrame(card())
         let anchor = try requiredFrame(element("system-resource-badge"))
@@ -280,6 +319,14 @@ import SwiftUI
         }
         try click("system-resource-badge")
         try await wait("Second click did not close system resources") { card() == nil }
+        let closedAt = Date()
+        try await wait("Bandwidth sampling stopped after closing the popover") {
+            guard let reading = SystemResourceMeter.shared.latest, reading.timestamp > closedAt,
+                  let upload = reading.uploadBytesPerSecond, let download = reading.downloadBytesPerSecond,
+                  let status = element("system-resource-badge") else { return false }
+            return card() == nil && status.text.contains("上传 " + NetworkRateFormat.string(upload))
+                && status.text.contains("下载 " + NetworkRateFormat.string(download))
+        }
         try click("system-resource-badge")
         try await wait("Could not reopen system resources") { card() != nil }
         let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
@@ -288,6 +335,15 @@ import SwiftUI
         NSApp.postEvent(escape, atStart: false)
         try await wait("Escape did not close system resources") { card() == nil }
         print("PASS real resource button, constrained card with ten visible processes, live system metrics, both rankings, toggle and Escape")
+
+        window.identifier = NSUserInterfaceItemIdentifier(WorkbenchApp.stationWindowID)
+        window.miniaturize(nil)
+        try await wait("Station did not minimize") { window.isMiniaturized }
+        MenuBarNetworkStatus().showResources()
+        try await wait("Menu bar action did not restore the station and open its resource panel") {
+            !window.isMiniaturized && card() != nil
+        }
+        print("PASS menu bar action restores the minimized station and opens system resources")
     }
 
     private static func requiredFrame(_ element: Element?) throws -> CGRect {
@@ -305,8 +361,9 @@ import SwiftUI
                 try await ClaudeBadgeTests.run()
                 try await TerminalBadgeTests.run()
                 try AntigravityBadgeTests.run()
-                try await checkWindow(stage: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))
-                try await checkResourcePanel()
+                let stage = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+                try await checkWindow(stage: stage)
+                try await checkResourcePanel(stage: stage)
                 exit(0)
             } catch {
                 print("FAIL", error)

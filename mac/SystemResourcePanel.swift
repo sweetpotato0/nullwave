@@ -1,8 +1,24 @@
 import SwiftUI
 
+enum NetworkRateFormat {
+    /// Network counters measure bytes per second. Use decimal SI units throughout.
+    static func string(_ bytesPerSecond: Double?, compact: Bool = false) -> String {
+        guard var rate = bytesPerSecond, rate.isFinite, rate >= 0 else { return "—" }
+        let prefixes = ["", "K", "M", "G", "T", "P"]
+        var index = 0
+        while index < prefixes.count - 1, rate >= (index == 0 ? 999.5 : 999.95) {
+            rate /= 1_000
+            index += 1
+        }
+        let unit = prefixes[index] + (compact && index > 0 ? "/s" : "B/s")
+        return String(format: index == 0 ? "%.0f" : "%.1f", rate) + " " + unit
+    }
+}
+
 struct SystemResourcePanel: View {
     @ObservedObject var telemetry: OneTelemetry
     let rankings: ResourceProcessRankings?
+    let hardware: HardwareResourceReading?
     @State private var sort = ProcessOrder.cpu
 
     private enum ProcessOrder { case cpu, memory }
@@ -30,6 +46,9 @@ struct SystemResourcePanel: View {
                     return Double(used) / Double(reading.memoryTotalBytes)
                 }
             }.padding(.horizontal, 14).padding(.vertical, 10)
+
+            HardwareReadingsStrip(reading: hardware)
+                .padding(.horizontal, 15).padding(.bottom, 5)
 
             HStack {
                 Text("进程 Top 10").font(.system(size: 12, weight: .semibold))
@@ -78,7 +97,7 @@ struct SystemResourcePanel: View {
     private var separator: some View { Rectangle().fill(CardInk.edge.opacity(0.45)).frame(height: 1) }
 
     private func network(_ title: String, symbol: String, rate: Double?, id: String) -> some View {
-        let value = rate.map(Self.speed) ?? "—"
+        let value = NetworkRateFormat.string(rate)
         return HStack(spacing: 3) {
             Image(systemName: symbol)
             Text(verbatim: value)
@@ -160,12 +179,52 @@ struct SystemResourcePanel: View {
         let gib = amount / 1_073_741_824
         return String(format: gib == gib.rounded() ? "%.0f GiB" : "%.1f GiB", gib)
     }
+}
 
-    private static func speed(_ bytes: Double) -> String {
-        if bytes < 1000 { return String(format: "%.0f B/s", bytes) }
-        if bytes < 1_000_000 { return String(format: "%.1f KB/s", bytes / 1000) }
-        if bytes < 1_000_000_000 { return String(format: "%.1f MB/s", bytes / 1_000_000) }
-        return String(format: "%.1f GB/s", bytes / 1_000_000_000)
+private struct HardwareReadingsStrip: View {
+    let reading: HardwareResourceReading?
+
+    private var missing: String { reading == nil ? "测量中…" : "未提供" }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            let temp = reading?.thermal.cpuCelsius.map { String(format: "%.1f °C", $0) } ?? missing
+            field("CPU 温度", value: temp, help: "可读取的 CPU 核心与裸片温度传感器的平均值", id: "temperature")
+            let fans = reading?.thermal.fans
+            field("风扇转速", value: fanText(fans), help: fanDetails(fans), id: "fans")
+            let disk = reading?.disk
+            let title = disk.map { String(format: "启动盘占用 · %.0f%%", 100 * Double($0.used) / Double($0.total)) } ?? "启动盘占用"
+            let usage = disk.map { String(format: "%.1f / %.1f GB", Double($0.used) / 1e9, Double($0.total) / 1e9) }
+            field(title, value: usage ?? missing, help: (disk?.name ?? "启动盘") + " · 已用容量 / 总容量；已用容量按总容量减去当前可用空间计算", id: "disk")
+                .frame(width: 150, alignment: .leading)
+        }
+    }
+
+    private func field(_ title: String, value: String, help: String, id: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: title).font(.system(size: 10)).foregroundStyle(CardInk.muted)
+            Text(verbatim: value).font(.system(size: 11, weight: .semibold)).monospacedDigit()
+        }
+        .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+        .help(help)
+        .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityValue(value)
+        .accessibilityIdentifier("resource-hardware-" + id)
+    }
+
+    private func fanText(_ fans: [Double?]?) -> String {
+        guard let fans else { return missing }
+        if fans.isEmpty { return "无风扇" }
+        let speeds = fans.compactMap { $0.map { Int($0.rounded()) } }
+        guard let low = speeds.min(), let high = speeds.max() else { return missing }
+        return (low == high ? String(low) : "\(low)–\(high)") + " RPM"
+    }
+
+    private func fanDetails(_ fans: [Double?]?) -> String {
+        guard let fans else { return "系统未提供风扇转速" }
+        if fans.isEmpty { return "这台 Mac 没有风扇" }
+        return fans.enumerated().map { index, speed in
+            "风扇 \(index + 1) · " + (speed.map { String(format: "%.0f RPM", $0) } ?? "未提供")
+        }.joined(separator: "\n")
     }
 }
 

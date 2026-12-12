@@ -5,11 +5,30 @@ import SwiftUI
 private enum StationDestination: Equatable { case terminal, matrix, dashboard, files }
 private enum Layer { case settings, palette, newProject, prompts, wheel, sessionMenu, rename, handoff }
 
+@MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let networkStatus = MenuBarNetworkStatus()
+    private var preferencesObserver: AnyCancellable?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        UserDefaults.standard.register(defaults: [MenuBarNetworkStatus.preference: true])
+        updateMenuBar()
+        preferencesObserver = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.standard)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateMenuBar() }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    private func updateMenuBar() {
+        networkStatus.setEnabled(UserDefaults.standard.bool(forKey: MenuBarNetworkStatus.preference))
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        preferencesObserver = nil
+        networkStatus.setEnabled(false)
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
@@ -106,12 +125,13 @@ private let launchCLI = Notification.Name("local.codexworkbench.launchCLI")
 
 @main
 struct WorkbenchApp: App {
+    static let stationWindowID = "station"
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     init() { NullwavePreferences.importEditorPreferences() }
 
     var body: some Scene {
-        Window("Nullwave", id: "station") {
+        Window("Nullwave", id: Self.stationWindowID) {
             Desktop().preferredColorScheme(.dark)
         }
         .defaultSize(width: 1340, height: 824)
@@ -333,6 +353,7 @@ private struct Desktop: View {
             shelf.refreshBranches()
             if workspace.canOpenThread { workspace.refreshHistory() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .showSystemResources)) { _ in layer = nil }
         .onReceive(NotificationCenter.default.publisher(for: performAction)) { note in
             if let text = note.object as? String, let action = Action(rawValue: text) { run(action) }
         }

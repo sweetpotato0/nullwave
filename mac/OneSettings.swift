@@ -56,6 +56,7 @@ struct OneSettings: View {
     @AppStorage("oneBackdrop") private var backdrop = "纯净深色"
     @AppStorage("oneStill") private var still = false
     @AppStorage("oneRestore") private var restore = true
+    @AppStorage(MenuBarNetworkStatus.preference) private var menuBarNetwork = true
     @State private var category = SettingsCategory.appearance
     @State private var previewTheme: String?
     @State private var installedTools: [WorkbenchTool: String] = [:]
@@ -238,6 +239,11 @@ struct OneSettings: View {
                 Spacer()
                 Toggle("启动时恢复工作区", isOn: $restore).labelsHidden().toggleStyle(.switch).controlSize(.small)
             }
+            title("菜单栏").padding(.top, 8)
+            Divider()
+            Toggle("在 macOS 菜单栏显示 CPU、内存和网速", isOn: $menuBarNetwork)
+                .toggleStyle(.switch).controlSize(.small)
+                .accessibilityIdentifier("menu-bar-network-setting")
         }
     }
 
