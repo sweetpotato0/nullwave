@@ -16,12 +16,6 @@ final class ConversationTabs: ObservableObject {
         var followsOutput = true
 
         var title: String { path.split(separator: "/").last.map(String.init) ?? path }
-        var symbol: String {
-            switch content {
-            case .thread: return "point.3.connected.trianglepath.dotted"
-            case .file: return "doc.text"
-            }
-        }
     }
 
     let project: URL?

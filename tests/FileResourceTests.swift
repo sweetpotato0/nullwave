@@ -6,6 +6,35 @@ import UniformTypeIdentifiers
 
 @main
 struct FileResourceTests {
+    @MainActor static func checkFileIcons() {
+        let examples: [(String, FileIcon)] = [
+            ("Sources/App.SWIFT", .swift), ("main.rs", .rust), ("api.py", .python), ("main.go", .go),
+            ("app.js", .javascript), ("lib.d.ts", .typescript), ("App.tsx", .react), ("App.vue", .vue),
+            ("Main.java", .java), ("main.c", .c), ("main.cpp", .cpp), ("notes.md", .markdown),
+            ("docs/README.md", .info), (".gitignore", .git), (".env.local", .config), ("Dockerfile", .docker),
+            ("web/package.json", .npm), ("data.json", .json), ("style.less", .css),
+            ("IMG.PNG", .image), ("icon.svg", .svg),
+            ("file.unrecognized", .document)
+        ]
+        for (path, expected) in examples {
+            precondition(FileIcon.resolve(path) == expected, "Incorrect icon for \(path)")
+        }
+        precondition(FileIcon.resolve("bundle.swift", directory: true) == .folder)
+        precondition(FileIcon.resolve("alias.py", link: true) == .link)
+
+        let systemIcons: Set<FileIcon> = [.folder, .link, .document, .diff]
+        for icon in FileIcon.allCases where !systemIcons.contains(icon) {
+            precondition(icon.outline?.boundingRect.isEmpty == false, "Missing Seti glyph for \(icon)")
+        }
+        var outlines: [Path] = []
+        for (_, icon) in examples where !systemIcons.contains(icon) {
+            guard let outline = icon.outline else { preconditionFailure("Missing icon for \(icon)") }
+            precondition(!outlines.contains(outline), "Repeated icon shape for \(icon)")
+            outlines.append(outline)
+        }
+        print("PASS bundled file icons, distinct language shapes, special names, links and directories")
+    }
+
     static func footprintMiB() -> Double {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
@@ -72,6 +101,7 @@ struct FileResourceTests {
             try await measureImageWindows(in: root)
             return
         }
+        checkFileIcons()
         let line = "One line of representative console output with several fields: 67%, 8:30:13, completed.\n"
         let body = String(repeating: line, count: 6500)
         let names = (1...56).map { "long-\($0).txt" }

@@ -105,6 +105,7 @@ private struct ConversationTabSplit<Content: View>: View {
 
 private struct ConversationTabBar: View {
     @ObservedObject var tabs: ConversationTabs
+    @AppStorage("oneTheme") private var theme = "Phosphor"
     @State private var discard: ConversationTabs.Tab?
     @State private var hovered: String?
 
@@ -152,7 +153,12 @@ private struct ConversationTabBar: View {
         return HStack(spacing: 1) {
             Button { tabs.select(tab.id) } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: tab.symbol).font(.system(size: 11))
+                    switch tab.content {
+                    case .file:
+                        FileTypeIcon(icon: .resolve(tab.path), palette: FileSyntaxPalette(theme), size: 14)
+                    case .thread:
+                        Image(systemName: "point.3.connected.trianglepath.dotted").font(.system(size: 11))
+                    }
                     Text(verbatim: label).font(.system(size: 12, weight: selected ? .semibold : .regular))
                         .lineLimit(1).truncationMode(.middle)
                 }

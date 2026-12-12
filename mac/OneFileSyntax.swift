@@ -115,24 +115,6 @@ enum FileSourceSyntax {
         }
     }
 
-    static func icon(for path: String, directory: Bool, link: Bool, palette: FileSyntaxPalette) -> (String, Color) {
-        if link { return ("link", palette.blue) }
-        if directory { return ("folder", palette.blue) }
-        if FileImagePreview.supports(path) { return ("photo", palette.purple) }
-        switch language(for: path) {
-        case "ini", "json", "yaml", "makefile": return ("curlybraces", palette.yellow)
-        case "markdown": return ("doc.richtext", palette.blue)
-        case "bash": return ("terminal", palette.purple)
-        case "css", "less", "scss", "xml": return ("chevron.left.forwardslash.chevron.right", palette.pink)
-        case .some: return ("chevron.left.forwardslash.chevron.right", palette.green)
-        case .none:
-            switch (path as NSString).pathExtension.lowercased() {
-            case "zip", "tgz", "gz", "tar", "xz", "7z": return ("shippingbox", palette.yellow)
-            default: return ("doc.text", palette.muted)
-            }
-        }
-    }
-
     private static let grammar: String? = {
         guard let url = Bundle.main.url(forResource: "highlight.min", withExtension: "js", subdirectory: "FileSyntax") else { return nil }
         return try? String(contentsOf: url, encoding: .utf8)

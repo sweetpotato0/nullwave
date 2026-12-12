@@ -903,11 +903,12 @@ struct OneFiles: View {
                 changes.select(file, in: project)
             }
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 let status = file.status.trimmingCharacters(in: .whitespaces)
                 Text(status == "??" ? "U" : status).font(NWInk.mono(10, .bold))
                     .foregroundStyle(status.contains("D") ? palette.pink : status.contains("?") ? palette.green : palette.yellow)
                     .frame(width: 17)
+                FileTypeIcon(icon: .resolve(file.path), palette: palette, size: 15 * treeScale)
                 Text(verbatim: file.path).lineLimit(1).truncationMode(.middle)
                     .font(typography.font(size: treeSize))
                 Spacer(minLength: 0)
@@ -920,8 +921,7 @@ struct OneFiles: View {
         VStack(alignment: .leading, spacing: 0) {
             let singleLine = width >= 790
             HStack(spacing: 7) {
-                Image(systemName: showChanges ? "plus.forwardslash.minus" : FileSourceSyntax.icon(for: path ?? "", directory: false, link: false, palette: palette).0)
-                    .font(.system(size: 12)).foregroundStyle(showChanges ? palette.yellow : palette.blue)
+                FileTypeIcon(icon: path.map { .resolve($0) } ?? (showChanges ? .diff : .document), palette: palette)
                 Text(verbatim: path ?? project.lastPathComponent).font(NWInk.mono(12, .semibold))
                     .lineLimit(1).truncationMode(.middle).help(path ?? "")
                 Spacer(minLength: 0)
@@ -1138,7 +1138,7 @@ struct OneFiles: View {
         let showReference = hovered || focused
         let changed = hasChange(row)
         let depth = max(0, row.depth - browser.scope.split(separator: "/").count)
-        let symbol = FileSourceSyntax.icon(for: row.name, directory: row.directory, link: row.link, palette: palette)
+        let icon = FileIcon.resolve(row.name, directory: row.directory, link: row.link)
         return HStack(spacing: 0) {
             Button {
                 if !row.directory, let onOpenFile {
@@ -1157,7 +1157,7 @@ struct OneFiles: View {
                         if row.directory { Image(systemName: browser.expanded.contains(row.path) ? "chevron.down" : "chevron.right") }
                         else { Color.clear }
                     }.font(.system(size: 8)).foregroundColor(fileMuted).frame(width: 8, height: 10)
-                    Image(systemName: symbol.0).font(.system(size: 12 * treeScale, weight: .medium)).foregroundColor(symbol.1).frame(width: 14 * treeScale)
+                    FileTypeIcon(icon: icon, palette: palette, size: 15 * treeScale)
                     Text(row.name).lineLimit(1).truncationMode(.middle).foregroundColor(selected || row.directory ? palette.text : palette.text.opacity(0.80))
                     Spacer(minLength: 0)
                     if changed {
