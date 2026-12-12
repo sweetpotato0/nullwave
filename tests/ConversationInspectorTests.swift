@@ -23,6 +23,23 @@ enum ConversationInspectorTests {
     typealias Packet = [String: Any]
     struct Failure: Error, CustomStringConvertible { let description: String }
 
+    static func git(_ directory: URL, _ arguments: String...) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["--no-optional-locks", "-C", directory.path] + arguments
+        let output = Pipe()
+        let errors = Pipe()
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+        let result = output.fileHandleForReading.readDataToEndOfFile()
+        let problem = errors.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw Failure(description: String(decoding: problem.isEmpty ? result : problem, as: UTF8.self))
+        }
+    }
+
     /// An isolated app-server provides a distinct transcript for each real reader.
     static func serve(_ command: String) throws {
         guard command == "codex" else {
@@ -93,6 +110,18 @@ enum ConversationInspectorTests {
             try (1...12).map { "// \(name) \($0)" }.joined(separator: "\n")
                 .write(to: project.appendingPathComponent(name + ".swift"), atomically: true, encoding: .utf8)
         }
+        let worktree = project.deletingLastPathComponent().appendingPathComponent(project.lastPathComponent + "-worktree",
+                                                                                  isDirectory: true)
+        try git(project, "init", "--initial-branch=main")
+        try git(project, "config", "user.name", "Inspector Test")
+        try git(project, "config", "user.email", "inspector@example.test")
+        try git(project, "add", "First.swift", "Second.swift")
+        try git(project, "commit", "-m", "base")
+        try git(project, "worktree", "add", "-b", "feature/files", worktree.path)
+        defer { try? git(project, "worktree", "remove", "--force", worktree.path) }
+        try "worktree file\n".write(to: worktree.appendingPathComponent("outside.txt"), atomically: true,
+                                       encoding: .utf8)
+
         let identities = ConversationTabs(project: project)
         identities.openThread("", path: "/root/named")
         identities.openThread("named-id", path: "/root/named")
@@ -107,6 +136,14 @@ enum ConversationInspectorTests {
             throw Failure(description: "Identically named files shared a tab")
         }
         print("PASS late child IDs, distinct same-name children and same-name files")
+
+        let worktreeTabs = ConversationTabs(project: project)
+        worktreeTabs.openFile(TranscriptFileLink(fileURL: worktree.appendingPathComponent("outside.txt")))
+        try await wait("A file link inside a linked worktree was rejected") {
+            worktreeTabs.selected?.root == worktree.standardizedFileURL
+                && worktreeTabs.selected?.path == "outside.txt"
+        }
+        print("PASS opens linked-worktree file references from the conversation")
 
         let domain = "local.nullwave.tests.inspector." + UUID().uuidString
         let defaults = UserDefaults(suiteName: domain)!

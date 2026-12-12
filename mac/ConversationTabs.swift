@@ -13,6 +13,7 @@ final class ConversationTabs: ObservableObject {
         let id: String
         let path: String
         let content: Content
+        var root: URL? = nil
         var followsOutput = true
 
         var title: String { path.split(separator: "/").last.map(String.init) ?? path }
@@ -45,15 +46,41 @@ final class ConversationTabs: ObservableObject {
 
     func openFile(_ link: TranscriptFileLink) {
         guard let project else { return }
-        let relative = try? link.relativePath(in: project)
-        let key = relative.map { "file:" + $0 } ?? ("unavailable:" + link.path)
+        if let relative = try? link.relativePath(in: project) {
+            openFile(link, root: project, relative: relative)
+            return
+        }
+
+        Task { [weak self] in
+            let root = await Task.detached(priority: .userInitiated) {
+                let candidate = URL(fileURLWithPath: link.path, relativeTo: project)
+                    .standardizedFileURL.resolvingSymlinksInPath()
+                return (try? WorktreeDevelopment.worktreeRoots(in: project))?
+                    .first { WorktreeDevelopment.isWithin(candidate, root: $0) }
+            }.value
+            guard let self else { return }
+            guard let root, let relative = try? link.relativePath(in: root) else {
+                self.openFile(link, root: project, relative: nil)
+                return
+            }
+            self.openFile(link, root: root, relative: relative)
+        }
+    }
+
+    private func openFile(_ link: TranscriptFileLink, root: URL, relative: String?) {
+        let key: String
+        if let relative {
+            key = root == project ? "file:" + relative : "file-root:" + root.path + ":" + relative
+        } else {
+            key = "unavailable:" + link.path
+        }
         let browser: FileBrowserState
         if let tab = items.first(where: { $0.id == key }), case .file(let existing, _) = tab.content {
             browser = existing
         } else {
             browser = FileBrowserState()
-            let path = relative == "" ? project.lastPathComponent : (relative ?? link.path)
-            items.append(Tab(id: key, path: path, content: .file(browser, GitChanges())))
+            let path = relative == "" ? root.lastPathComponent : (relative ?? link.path)
+            items.append(Tab(id: key, path: path, content: .file(browser, GitChanges()), root: root))
         }
         select(key)
         browser.requestOpen(link)

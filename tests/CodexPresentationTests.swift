@@ -128,10 +128,40 @@ import WebKit
             }
             return nil
         }
+        func worktreeCard() -> Element? {
+            sidebarButton(containing: "Fixture Worktree")
+        }
+        func worktreeFolderButton() -> Element? {
+            let identifier = "sidebar-worktree-11234567-89ab-4cde-8fab-0123456789ab"
+            if let button = tree().first(where: { $0.identifier == identifier }) { return button }
+            guard let card = worktreeCard(),
+                  let area = tree().first(where: { $0.role == "AXScrollArea" && $0.rect.midX < win.frame.minX + 258 }) else { return nil }
+            for x in stride(from: card.rect.maxX + 2, through: min(area.rect.maxX - 2, card.rect.maxX + 48), by: 2) {
+                for y in stride(from: card.rect.maxY - 2, through: card.rect.minY + 2, by: -2) {
+                    var item = (host.accessibilityHitTest(CGPoint(x: x, y: y)) as? NSObject).map { Element(node: $0) }
+                    while let current = item {
+                        if current.role == "AXButton", current.identifier == identifier { return current }
+                        guard let parent: NSObject = current.attribute("accessibilityParent"), parent !== current.node else { break }
+                        item = Element(node: parent)
+                    }
+                }
+            }
+            return nil
+        }
+        func scrollSidebarToTop() {
+            func scroll(_ view: NSView) {
+                if let area = view as? NSScrollView, area.frame.width < 258,
+                   let document = area.documentView {
+                    area.contentView.scroll(to: NSPoint(x: 0, y: document.isFlipped ? document.bounds.minY : document.bounds.maxY))
+                    area.reflectScrolledClipView(area.contentView)
+                }
+                view.subviews.forEach(scroll)
+            }
+            scroll(host)
+        }
         func worktreeFolderPoint() -> CGPoint? {
-            guard let area = tree().first(where: { $0.role == "AXScrollArea" && $0.rect.midX < win.frame.minX + 258 }),
-                  let session = sidebarButton(containing: "Fixture Worktree") else { return nil }
-            return CGPoint(x: area.rect.maxX - 25, y: session.rect.midY)
+            guard let folder = worktreeFolderButton(), !folder.rect.isEmpty else { return nil }
+            return CGPoint(x: folder.rect.midX, y: folder.rect.midY)
         }
         func click(atScreenPoint point: CGPoint) {
             let location = win.convertPoint(fromScreen: point)
@@ -308,10 +338,24 @@ import WebKit
         }
         print("PASS exited shell offers restart and restores an interactive viewport")
         win.setContentSize(.init(width: 1080, height: 620))
+        scrollSidebarToTop()
         let previousSelection = work.selectedID
-        try await wait("Worktree folder action did not appear") { worktreeFolderPoint() != nil }
-        if let point = worktreeFolderPoint() { click(atScreenPoint: point) }
-        try await wait("Worktree file view did not open") { tree().contains { $0.identifier == "worktree-files-read-only" } }
+        try await wait("Worktree session did not appear") { worktreeCard() != nil }
+        try await wait("Worktree folder action did not appear") { worktreeFolderButton() != nil }
+        guard let folder = worktreeFolderButton(),
+              folder.rect.width >= 28, folder.rect.width <= 36,
+              folder.rect.height >= 17, folder.rect.height <= 23,
+              let card = worktreeCard(), folder.rect.minX >= card.rect.maxX - 2 else {
+            throw Failure(description: "Worktree folder should be a compact target beside the session content")
+        }
+        if let point = worktreeFolderPoint() {
+            click(atScreenPoint: point)
+        }
+        do {
+            try await wait("Worktree file view did not open") { tree().contains { $0.identifier == "worktree-files-read-only" } }
+        } catch {
+            throw error
+        }
         try await wait("Worktree file tree did not load") { fileRowButton("worktree-file.txt") != nil }
         guard work.selectedID == previousSelection,
               !tree().contains(where: { $0.role == "AXButton" && $0.label.contains("編輯文件") }) else {
@@ -328,7 +372,7 @@ import WebKit
         let thread: Packet = ["id": "01234567-89ab-4cde-8fab-0123456789ab", "name": "Fixture", "cwd": path, "model": "fixture-model",
                               "turns": [], "status": ["type": "idle"]]
         let worktreeThread: Packet = ["id": "11234567-89ab-4cde-8fab-0123456789ab", "name": "Fixture Worktree", "cwd": worktreePath, "model": "fixture-model",
-                                      "turns": [], "status": ["type": "idle"]]
+                                      "updatedAt": Date().timeIntervalSince1970, "turns": [], "status": ["type": "idle"]]
         let newThread: Packet = ["id": "21234567-89ab-4cde-8fab-0123456789ab", "name": "New fixture", "cwd": path, "model": "fixture-model",
                                  "turns": [], "status": ["type": "idle"]]
         while let line = readLine(), let packet = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Packet {

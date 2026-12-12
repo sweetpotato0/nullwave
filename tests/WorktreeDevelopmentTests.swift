@@ -21,11 +21,13 @@ struct WorktreeDevelopmentTests {
         return String(decoding: result, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func main() throws {
+    @MainActor
+    static func main() async throws {
         let fileManager = FileManager.default
         let temporaryRoot = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let repository = temporaryRoot.appendingPathComponent("project", isDirectory: true)
         let worktree = temporaryRoot.appendingPathComponent("project-worktree", isDirectory: true)
+        let historyWorktree = temporaryRoot.appendingPathComponent("project-worktree-history", isDirectory: true)
         let unrelated = temporaryRoot.appendingPathComponent("unrelated", isDirectory: true)
         try fileManager.createDirectory(at: temporaryRoot, withIntermediateDirectories: true)
         defer { try? fileManager.removeItem(at: temporaryRoot) }
@@ -41,6 +43,40 @@ struct WorktreeDevelopmentTests {
         let roots = try WorktreeDevelopment.worktreeRoots(in: repository)
         precondition(roots == [worktree.standardizedFileURL], "only the linked worktree should be listed")
         print("PASS discovers linked worktree roots for the project")
+
+        let liveCommand = "git worktree add -b feature/files ../project-worktree main"
+        precondition(WorktreeDevelopment.directories(fromCommand: liveCommand, workingDirectory: repository)
+                     == [worktree.standardizedFileURL],
+                     "an executed git worktree add command should resolve its relative path")
+        print("PASS resolves a worktree created by a live command")
+
+        _ = try git(repository, "worktree", "add", "-b", "feature/history", historyWorktree.path)
+        try "uncommitted\n".write(to: historyWorktree.appendingPathComponent("history.txt"), atomically: true,
+                                    encoding: .utf8)
+        let rolloutPath = temporaryRoot.appendingPathComponent("rollout.jsonl")
+        let recordedToolCall = #"text(await tools.exec_command({cmd:"git worktree add -b feature/history ../project-worktree-history main"}))"#
+        let rolloutEvent: [String: Any] = [
+            "type": "response_item",
+            "payload": ["type": "custom_tool_call", "name": "exec", "input": recordedToolCall]
+        ]
+        let rolloutData = try JSONSerialization.data(withJSONObject: rolloutEvent)
+        try (rolloutData + Data([10])).write(to: rolloutPath)
+        let historyRoots = WorktreeDevelopment.directories(fromRolloutPath: rolloutPath.path, project: repository,
+                                                            defaultWorkingDirectory: repository)
+        precondition(historyRoots == [historyWorktree.standardizedFileURL],
+                     "a historical session should recover the worktree it created while its cwd stayed at the project root")
+        print("PASS recovers a worktree association from a historical tool call")
+
+        let store = WorktreeDevelopmentStore()
+        await store.refresh([WorktreeDevelopmentStore.ScanRequest(project: repository, sessions: [
+            WorktreeDevelopmentStore.SessionDirectory(id: "history-session", directories: [repository],
+                                                      rolloutPath: rolloutPath.path, revision: 0)
+        ])])
+        precondition(store.snapshot(for: "history-session")?.root == historyWorktree.standardizedFileURL
+                     && store.snapshot(for: "history-session")?.shouldShowFolder == true,
+                     "a session at the project root should show the folder for its dirty worktree")
+        print("PASS shows a dirty worktree beside its originating session")
+
 
         let nested = worktree.appendingPathComponent("nested", isDirectory: true)
         try fileManager.createDirectory(at: nested, withIntermediateDirectories: true)

@@ -130,25 +130,34 @@ struct OneSidebar: View {
     private var worktreeScanRequests: [WorktreeDevelopmentStore.ScanRequest] {
         ordered.compactMap { owner in
             guard let project = owner.projectURL else { return nil }
-            let directories = (owner.sidebarEntries ?? []).compactMap(worktreeDirectory(for:))
-            return WorktreeDevelopmentStore.ScanRequest(project: project, directories: directories)
+            let sessions = (owner.sidebarEntries ?? []).map { entry -> WorktreeDevelopmentStore.SessionDirectory in
+                switch entry {
+                case .live(let slot):
+                    var directories = [slot.workingDirectory].compactMap { $0 }
+                    directories.append(contentsOf: slot.session.relatedWorktreeDirectories)
+                    return WorktreeDevelopmentStore.SessionDirectory(
+                        id: entry.id, directories: directories, rolloutPath: slot.threadSummary?.rolloutPath,
+                        revision: slot.session.worktreeScanRevision
+                    )
+                case .saved(let thread):
+                    return WorktreeDevelopmentStore.SessionDirectory(
+                        id: entry.id, directories: [thread.workingDirectory].compactMap { $0 },
+                        rolloutPath: thread.rolloutPath, revision: 0
+                    )
+                }
+            }
+            return WorktreeDevelopmentStore.ScanRequest(project: project, sessions: sessions)
         }
     }
 
     private var worktreeScanKey: String {
         worktreeScanRequests.map { request in
-            request.project.path + "\n" + request.directories.map(\.path).sorted().joined(separator: "\n")
+            let sessions = request.sessions.map { session in
+                [session.id, session.rolloutPath ?? "", String(session.revision)]
+                    .joined(separator: "\n") + "\n" + session.directories.map(\.path).sorted().joined(separator: "\n")
+            }
+            return request.project.path + "\n" + sessions.joined(separator: "\n---\n")
         }.joined(separator: "\n---\n")
-    }
-
-    private func worktreeDirectory(for entry: SidebarEntry) -> URL? {
-        switch entry {
-        case .live(let slot):
-            guard slot.isNativeCodex, CodexPresentation(slot: slot) == .workbench else { return nil }
-            return slot.workingDirectory
-        case .saved(let thread):
-            return thread.workingDirectory
-        }
     }
 
     private func stepButton(_ action: Action, direction: Int) -> some View {
@@ -251,55 +260,96 @@ struct OneSidebar: View {
     }
 
     private func session(_ item: SidebarSessionItem, _ owner: Workspace, rowWidth: CGFloat) -> some View {
-        let worktree = worktreeStatus.snapshot(for: worktreeDirectory(for: item.entry))
+        let worktree = worktreeStatus.snapshot(for: item.id)
         let showsFolder = worktree?.shouldShowFolder == true
-        let sessionWidth = max(0, rowWidth - (showsFolder ? 54 * scale : 0))
-        return HStack(spacing: 2) {
-            Button {
-                shelf.activate(owner)
-                switch item.entry {
-                case .live(let slot): onSelect(slot.id)
-                case .saved(let row): onResume(row.id)
-                }
-            } label: {
-                SidebarSessionLabel(item: item, scale: scale).equatable()
-            }
-            .buttonStyle(StationInteraction(tint: item.presentation?.tint ?? NWInk.green, radius: 7))
-            .help(item.title)
-            .accessibilityLabel(item.title + (item.presentation.map { "，" + $0.label } ?? ""))
-            .accessibilityIdentifier("sidebar-session-" + item.id)
-            .accessibilityValue(item.state)
-            .frame(width: sessionWidth, height: 43 * scale)
+        let accessoryWidth = showsFolder ? 42 * scale : 0
+        let arrowWidth = item.selected ? 20 * scale : 0
+        let sessionWidth = max(0, rowWidth - accessoryWidth - arrowWidth)
+        let accent = item.presentation?.tint ?? NWInk.green
+        return HStack(spacing: 0) {
+            sessionButton(item, owner: owner, showsDate: !showsFolder)
+                .frame(width: sessionWidth, height: 43 * scale)
 
             if showsFolder, let worktree {
-                Button {
-                    shelf.activate(owner)
-                    onWorktreeFiles(owner, worktree.root)
-                } label: {
-                    VStack(spacing: 2) {
-                        Spacer(minLength: 0)
-                        HStack(spacing: 3) {
-                            Image(systemName: "folder").font(.system(size: 13 * scale, weight: .medium))
-                            if let badge = worktree.badge {
-                                Text(badge).font(NWInk.mono(8 * scale, .semibold)).lineLimit(1)
-                            }
-                        }
-                        .foregroundStyle(NWInk.cyan)
-                        .padding(.bottom, 4 * scale)
-                    }
-                    .frame(width: 52 * scale, height: 43 * scale)
-                    .contentShape(RoundedRectangle(cornerRadius: 7))
-                }
-                .buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 7))
-                .accessibilityLabel("打开 Worktree 文件")
-                .accessibilityIdentifier("sidebar-worktree-" + item.id)
-                .help(worktree.help)
-                .frame(width: 52 * scale, height: 43 * scale)
+                worktreeAccessory(worktree, session: item, owner: owner)
+            }
+
+            if item.selected {
+                Image(systemName: "chevron.right")
+                    .font(NWInk.mono(10))
+                    .foregroundStyle(accent)
+                    .frame(width: arrowWidth - 5 * scale, height: 43 * scale, alignment: .trailing)
+                    .padding(.trailing, 5 * scale)
+                    .accessibilityHidden(true)
             }
         }
         .frame(width: rowWidth, height: 43 * scale, alignment: .leading)
+        .background(item.selected ? accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        .overlay {
+            if item.selected {
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(accent.opacity(0.58), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .leading) {
+            if item.selected { Capsule().fill(accent).frame(width: 2, height: 21 * scale) }
+        }
         .oneSecondaryAction("会话操作", in:"oneDesktop") { point in onSessionMenu(owner,item.entry,point) }
     }
+
+    private func sessionButton(_ item: SidebarSessionItem, owner: Workspace, showsDate: Bool) -> some View {
+        Button {
+            shelf.activate(owner)
+            switch item.entry {
+            case .live(let slot): onSelect(slot.id)
+            case .saved(let row): onResume(row.id)
+            }
+        } label: {
+            SidebarSessionLabel(item: item, scale: scale, showsDate: showsDate).equatable()
+        }
+        .buttonStyle(StationInteraction(tint: item.presentation?.tint ?? NWInk.green, radius: 7))
+        .help(item.title)
+        .accessibilityLabel(item.title + (item.presentation.map { "，" + $0.label } ?? ""))
+        .accessibilityIdentifier("sidebar-session-" + item.id)
+        .accessibilityValue(item.state)
+    }
+
+    private func worktreeAccessory(_ worktree: WorktreeDevelopmentSnapshot,
+                                   session: SidebarSessionItem,
+                                   owner: Workspace) -> some View {
+        VStack(alignment: .trailing, spacing: 2 * scale) {
+            if let date = session.date {
+                RelativeMinuteText(date: date)
+                    .font(NWInk.mono(8 * scale))
+                    .foregroundStyle(NWInk.muted)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            } else {
+                Color.clear.frame(height: 10 * scale)
+            }
+            Button {
+                shelf.activate(owner)
+                onWorktreeFiles(owner, worktree.root)
+            } label: {
+                HStack(spacing: 2) {
+                    Image(systemName: "folder").font(.system(size: 10 * scale, weight: .medium))
+                    if let badge = worktree.badge {
+                        Text(badge).font(NWInk.mono(7 * scale, .semibold)).lineLimit(1)
+                    }
+                }
+                .foregroundStyle(NWInk.cyan)
+                .frame(width: 30 * scale, height: 19 * scale)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 5))
+            .accessibilityLabel("打开 Worktree 文件")
+            .accessibilityIdentifier("sidebar-worktree-" + session.id)
+            .help(worktree.help)
+        }
+        .frame(width: 42 * scale, height: 43 * scale, alignment: .center)
+    }
+
 }
 
 private struct SidebarSessionItem: Identifiable {
@@ -319,6 +369,7 @@ private struct SidebarSessionItem: Identifiable {
 private struct SidebarSessionLabel: View, Equatable {
     let item: SidebarSessionItem
     let scale: CGFloat
+    var showsDate = true
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.item.id == rhs.item.id
@@ -332,10 +383,10 @@ private struct SidebarSessionLabel: View, Equatable {
             && lhs.item.statusColor == rhs.item.statusColor
             && lhs.item.selected == rhs.item.selected
             && lhs.scale == rhs.scale
+            && lhs.showsDate == rhs.showsDate
     }
 
     var body: some View {
-        let accent = item.presentation?.tint ?? NWInk.green
         HStack(spacing: 9) {
             SidebarToolGlyph(tool: item.tool, presentation: item.presentation, scale: scale)
             VStack(alignment: .leading, spacing: 4) {
@@ -344,7 +395,7 @@ private struct SidebarSessionLabel: View, Equatable {
                         .font(.system(size: 12 * scale, weight: item.selected ? .semibold : .regular))
                         .lineLimit(1)
                     Spacer(minLength: 2)
-                    if let date = item.date {
+                    if showsDate, let date = item.date {
                         RelativeMinuteText(date: date)
                             .font(NWInk.mono(8 * scale))
                             .foregroundStyle(NWInk.muted)
@@ -355,15 +406,10 @@ private struct SidebarSessionLabel: View, Equatable {
                                       statusColor: item.statusColor, scale: scale)
             }
             Spacer(minLength: 2)
-            if item.selected { Image(systemName: "chevron.right").font(NWInk.mono(10)).foregroundStyle(accent) }
         }
         .padding(.leading, 27 * scale)
         .padding(.trailing, 8)
         .frame(height: 43 * scale)
-        .background(item.selected ? accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(alignment: .leading) {
-            if item.selected { Capsule().fill(accent).frame(width: 2, height: 21 * scale) }
-        }
         .contentShape(RoundedRectangle(cornerRadius: 7))
     }
 }

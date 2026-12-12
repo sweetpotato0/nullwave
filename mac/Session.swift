@@ -243,6 +243,8 @@ private struct PendingApproval {
 final class Session: ObservableObject {
     @Published private(set) var projectURL: URL?
     @Published private(set) var workingDirectory: URL?
+    @Published private(set) var relatedWorktreeDirectories: [URL] = []
+    @Published private(set) var worktreeScanRevision = 0
     @Published private(set) var threads: [SessionThread] = []
     @Published private(set) var messages: [SessionMessage] = []
     private var cachedTranscriptRows: [TranscriptRow] = []
@@ -1206,6 +1208,29 @@ final class Session: ObservableObject {
         updateOperation()
     }
 
+    private func recordWorktreeDirectories(from item: Object) {
+        guard ["commandExecution", "fileChange"].contains(item["type"] as? String ?? "") else { return }
+        var directories = [URL]()
+        let commandDirectory = (item["cwd"] as? String).map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? workingDirectory ?? projectURL
+        if let command = item["command"] as? String {
+            directories.append(contentsOf: WorktreeDevelopment.directories(fromCommand: command,
+                                                                           workingDirectory: commandDirectory))
+        }
+        if let commandDirectory { directories.append(commandDirectory) }
+        for change in item["changes"] as? [Object] ?? [] {
+            guard let path = change["path"] as? String else { continue }
+            directories.append(URL(fileURLWithPath: path, relativeTo: commandDirectory).standardizedFileURL)
+        }
+
+        var known = Set(relatedWorktreeDirectories.map(\.path))
+        for directory in directories {
+            let canonical = directory.standardizedFileURL.resolvingSymlinksInPath()
+            if known.insert(canonical.path).inserted { relatedWorktreeDirectories.append(canonical) }
+        }
+        worktreeScanRevision += 1
+    }
+
     private func notify(_ method: String, _ params: Object) {
         if method == "thread/settings/updated", let settings = params["threadSettings"] as? Object {
             model = settings["model"] as? String ?? model
@@ -1312,6 +1337,7 @@ final class Session: ObservableObject {
             if let item = params["item"] as? Object {
                 reconnectStatus = nil
                 flushText()
+                recordWorktreeDirectories(from: item)
                 trackOperation(item, starting: method == "item/started")
                 if method == "item/started", item["type"] as? String == "fileChange",
                    let id = item["id"] as? String, let changes = item["changes"] as? [Object] {
@@ -1615,6 +1641,8 @@ final class Session: ObservableObject {
         ownsWriter = false
         threadID = nil
         workingDirectory = nil
+        relatedWorktreeDirectories = []
+        worktreeScanRevision += 1
         draftSkillSelections = [:]
         draftAppSelections = [:]
         outgoingMessage = nil

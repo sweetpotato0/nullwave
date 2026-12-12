@@ -75,7 +75,7 @@ private struct ConversationTabSplit<Content: View>: View {
                                 .environment(\.openChildThread, { id, path in openChild(id, path, from: tab.id) })
                                 .environment(\.nativeTerminalType, typography)
                         case .file(let browser, let changes):
-                            OneFiles(project: project, changes: changes, browser: browser, referenceTarget: referenceTarget,
+                            OneFiles(project: tab.root ?? project, changes: changes, browser: browser, referenceTarget: referenceTarget,
                                      showsTree: false, isTabActive: active, onOpenFile: tabs.openFile, onClose: nil,
                                      onReference: onReference, onReferenceRange: onReferenceRange)
                                 .environment(\.openURL, fileLinks(in: browser))
