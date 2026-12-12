@@ -34,6 +34,11 @@ struct WorkspaceSlot: Identifiable {
 
     var threadSummary: SessionThread? { session.threads.first { $0.id == session.threadID } ?? target }
     var nativeID: String? { session.threadID ?? target?.id ?? createdThreadID }
+    var workingDirectory: URL? {
+        if let claude { return claude.projectURL }
+        guard terminal == nil else { return nil }
+        return session.workingDirectory ?? threadSummary?.workingDirectory ?? session.projectURL
+    }
     // A newly created slot keeps its UUID when its first native ID arrives.
     var sidebarID: String { target?.id ?? id.uuidString }
     fileprivate var orderID: String { nativeID ?? sidebarID }

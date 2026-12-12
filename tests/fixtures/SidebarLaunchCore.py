@@ -2,6 +2,7 @@
 """Codex app-server fixture. The test explicitly releases each history page."""
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -40,6 +41,14 @@ def page(params):
     if (project / "reverse-order").exists():
         indices = indices[::-1]
     rows = [row(index) for index in (indices[:100] if number == 1 else indices[100:])]
+    worktree_path = project / "worktree-path"
+    cwd_filter = params.get("cwd", [])
+    if isinstance(cwd_filter, str):
+        cwd_filter = [cwd_filter]
+    if (project / "include-worktree").exists() and worktree_path.exists():
+        path = Path(worktree_path.read_text()).resolve()
+        if os.path.realpath(path) in {os.path.realpath(value) for value in cwd_filter}:
+            rows.append(row(9000, path))
     if number == 2 and rows:
         rows.extend([row(indices[99]), row(9999, project.parent)])
     return {"result": {"data": rows, "nextCursor": "second" if number == 1 and count > 100 else None}}

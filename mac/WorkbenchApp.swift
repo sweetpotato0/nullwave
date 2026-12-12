@@ -258,6 +258,7 @@ private struct Desktop: View {
     @State private var detail: StationDestination?
     @State private var detailOrigin: CGPoint = .zero
     @State private var filesOpen = false
+    @State private var worktreeFileContext: (project: URL, root: URL)?
     @AppStorage("nullwave.projectIndexWidth") private var projectIndexWidth = 244.0
     @State private var splitProjects = Set<URL>()
     @State private var splitFraction: CGFloat = 0.33
@@ -299,7 +300,13 @@ private struct Desktop: View {
                                        overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
                                        onOverview: { point in toggleDetail(.matrix, from: point) },
                                        onUsage: { point in toggleDetail(.dashboard, from: point) },
-                                       onFiles: { navigate(.files) }, onOpen: chooseProject, onNew: { show(.newProject) },
+                                       onFiles: { worktreeFileContext = nil; navigate(.files) },
+                                       onWorktreeFiles: { owner, root in
+                                           worktreeFileContext = (owner.projectURL ?? root, root)
+                                           shelf.activate(owner)
+                                           navigate(.files)
+                                       },
+                                       onOpen: chooseProject, onNew: { show(.newProject) },
                                        onSelect: select, onResume: resumeThread, onStep: stepSession,
                                        onWheel: { owner, point in wheelProject = owner; wheelCenter = point; layer = .wheel },
                                        onSessionMenu: { owner, entry, point in
@@ -342,6 +349,9 @@ private struct Desktop: View {
         .frame(minWidth: 800, minHeight: 510)
         .tint(NWInk.green).foregroundStyle(NWInk.text)
         .onChange(of: shelf.snapshot) { _ in shelf.save(enabled: restore) }
+        .onChange(of: shelf.current.projectURL) { current in
+            if worktreeFileContext?.project != current { worktreeFileContext = nil }
+        }
         .onChange(of: restore) { enabled in shelf.save(enabled: enabled) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             shelf.save(enabled: restore)
@@ -378,6 +388,7 @@ private struct Desktop: View {
             VStack(spacing: 0) {
                 if filesOpen {
                     StationInspector(workspace: workspace, changes: changes, state: inspectorState,
+                                     projectOverride: worktreeFileContext?.root,
                                      onClose: { navigate(.terminal) }, onReference: reference,
                                      onReferenceRange: reference)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -617,6 +628,7 @@ private struct Desktop: View {
         switch target {
         case .terminal:
             filesOpen = false
+            worktreeFileContext = nil
             focusConsole()
         case .files:
             if workspace.projectURL == nil {

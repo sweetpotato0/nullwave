@@ -23,6 +23,7 @@ struct OneSidebar: View {
     let onOverview: (CGPoint) -> Void
     let onUsage: (CGPoint) -> Void
     let onFiles: () -> Void
+    let onWorktreeFiles: (Workspace, URL) -> Void
     let onOpen: () -> Void
     let onNew: () -> Void
     let onSelect: (UUID) -> Void
@@ -36,6 +37,7 @@ struct OneSidebar: View {
     private var scale: CGFloat { CGFloat(min(130, max(85, zoomPercent))) / 100 }
     @State private var folded = Set<String>()
     @State private var search = ""
+    @StateObject private var worktreeStatus = WorktreeDevelopmentStore()
     private var pinned: [String] { (try? JSONDecoder().decode([String].self, from: pins)) ?? [] }
     private var ordered: [Workspace] {
         pinned.compactMap { path in shelf.projects.first { $0.projectURL?.path == path } } +
@@ -43,7 +45,8 @@ struct OneSidebar: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        GeometryReader { sidebarGeometry in
+            VStack(alignment: .leading, spacing: 8) {
             InsightDock(overviewOpen: overviewOpen, usageOpen: usageOpen,
                         onOverview: onOverview, onUsage: onUsage)
 
@@ -90,7 +93,10 @@ struct OneSidebar: View {
                                 let rows = entries(owner)
                                 let match = search.isEmpty || url.lastPathComponent.localizedStandardContains(search)
                                 let filtered = match ? rows : rows.filter { title($0, owner).localizedStandardContains(search) }
-                                if match || !filtered.isEmpty { project(url, owner, filtered) }
+                                if match || !filtered.isEmpty {
+                                    project(url, owner, filtered, rowWidth: max(0, sidebarGeometry.size.width - 30))
+                                        .frame(width: max(0, sidebarGeometry.size.width - 24), alignment: .leading)
+                                }
                             }
                         }
                     }.padding(.horizontal, 6).padding(.vertical, 3)
@@ -108,10 +114,41 @@ struct OneSidebar: View {
             .background(NWInk.panel, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .strokeBorder(NWInk.edge.opacity(0.82)))
+            }
+            .padding(6)
+            .foregroundStyle(NWInk.text)
+            .background(NWInk.base.opacity(0.66))
         }
-        .padding(6)
-        .foregroundStyle(NWInk.text)
-        .background(NWInk.base.opacity(0.66))
+        .task(id: worktreeScanKey) {
+            await worktreeStatus.refresh(worktreeScanRequests)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await worktreeStatus.refresh(worktreeScanRequests) }
+        }
+    }
+
+    private var worktreeScanRequests: [WorktreeDevelopmentStore.ScanRequest] {
+        ordered.compactMap { owner in
+            guard let project = owner.projectURL else { return nil }
+            let directories = (owner.sidebarEntries ?? []).compactMap(worktreeDirectory(for:))
+            return WorktreeDevelopmentStore.ScanRequest(project: project, directories: directories)
+        }
+    }
+
+    private var worktreeScanKey: String {
+        worktreeScanRequests.map { request in
+            request.project.path + "\n" + request.directories.map(\.path).sorted().joined(separator: "\n")
+        }.joined(separator: "\n---\n")
+    }
+
+    private func worktreeDirectory(for entry: SidebarEntry) -> URL? {
+        switch entry {
+        case .live(let slot):
+            guard slot.isNativeCodex, CodexPresentation(slot: slot) == .workbench else { return nil }
+            return slot.workingDirectory
+        case .saved(let thread):
+            return thread.workingDirectory
+        }
     }
 
     private func stepButton(_ action: Action, direction: Int) -> some View {
@@ -145,7 +182,7 @@ struct OneSidebar: View {
         }
     }
 
-    private func project(_ url: URL, _ owner: Workspace, _ rows: [SidebarEntry]) -> some View {
+    private func project(_ url: URL, _ owner: Workspace, _ rows: [SidebarEntry], rowWidth: CGFloat) -> some View {
         let current = shelf.current === owner
         let open = !folded.contains(url.path) || !search.isEmpty
         return VStack(alignment: .leading, spacing: 2) {
@@ -196,7 +233,7 @@ struct OneSidebar: View {
                     }.buttonStyle(.plain).font(.caption).foregroundStyle(NWInk.amber)
                         .padding(.leading, 27).padding(.vertical, 5).help(problem)
                 }
-                ForEach(rows) { entry in session(entry, owner) }
+                ForEach(rows) { entry in session(entry, owner, rowWidth: rowWidth) }
             }
         }
         .padding(3)
@@ -204,7 +241,7 @@ struct OneSidebar: View {
         .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(NWInk.edge.opacity(0.75)).allowsHitTesting(false))
     }
 
-    private func session(_ entry: SidebarEntry, _ owner: Workspace) -> some View {
+    private func session(_ entry: SidebarEntry, _ owner: Workspace, rowWidth: CGFloat) -> some View {
         let selected: Bool, selectedTool: WorkbenchTool, state: String, phase: SessionPhase, statusColor: Color
         let metadata = modelAndDate(entry)
         let presentation: CodexPresentation?
@@ -226,41 +263,80 @@ struct OneSidebar: View {
             selectedTool = .codex; state = "历史"; phase = .idle; statusColor = NWInk.muted
         }
         let accent = presentation?.tint ?? NWInk.green
-        return Button {
-            shelf.activate(owner)
-            switch entry { case .live(let slot): onSelect(slot.id); case .saved(let row): onResume(row.id) }
-        } label: {
-            HStack(spacing: 9) {
-                OneToolGlyph(tool: selectedTool, size: 15 * scale, tint: presentation?.tint).frame(width: 18 * scale)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 5) {
-                        Text(verbatim: title(entry, owner))
-                            .font(.system(size: 12 * scale, weight: selected ? .semibold : .regular))
-                            .lineLimit(1)
-                        Spacer(minLength: 2)
-                        if let date = metadata.1 {
-                            RelativeMinuteText(date: date)
-                                .font(NWInk.mono(8 * scale))
-                                .foregroundStyle(NWInk.muted)
-                                .lineLimit(1)
-                        }
+        let worktree = worktreeStatus.snapshot(for: worktreeDirectory(for: entry))
+        return ZStack(alignment: .trailing) {
+                Button {
+                    shelf.activate(owner)
+                    switch entry {
+                    case .live(let slot): onSelect(slot.id)
+                    case .saved(let row): onResume(row.id)
                     }
-                    SidebarSessionDetails(presentation: presentation, model: metadata.0, state: state, phase: phase,
-                                          statusColor: statusColor, scale: scale)
+                } label: {
+                    HStack(spacing: 9) {
+                        OneToolGlyph(tool: selectedTool, size: 15 * scale, tint: presentation?.tint)
+                            .frame(width: 18 * scale)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 5) {
+                                Text(verbatim: title(entry, owner))
+                                    .font(.system(size: 12 * scale, weight: selected ? .semibold : .regular))
+                                    .lineLimit(1)
+                                Spacer(minLength: 2)
+                                if let date = metadata.1 {
+                                    RelativeMinuteText(date: date)
+                                        .font(NWInk.mono(8 * scale))
+                                        .foregroundStyle(NWInk.muted)
+                                        .lineLimit(1)
+                                }
+                            }
+                            SidebarSessionDetails(presentation: presentation, model: metadata.0, state: state, phase: phase,
+                                                  statusColor: statusColor, scale: scale)
+                        }
+                        Spacer(minLength: 2)
+                        if selected { Image(systemName: "chevron.right").font(NWInk.mono(10)).foregroundStyle(accent) }
+                    }
+                    .padding(.leading, 27 * scale)
+                    .padding(.trailing, worktree == nil ? 8 : 60 * scale)
+                    .frame(maxWidth: .infinity, minHeight: 43 * scale, maxHeight: 43 * scale, alignment: .leading)
+                    .background(selected ? accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(alignment: .leading) {
+                        if selected { Capsule().fill(accent).frame(width: 2, height: 21 * scale) }
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 7))
                 }
-                Spacer(minLength: 2)
-                if selected { Image(systemName: "chevron.right").font(NWInk.mono(10)).foregroundStyle(accent) }
+                .buttonStyle(StationInteraction(tint: accent, radius: 7))
+                .help(title(entry, owner))
+                .accessibilityIdentifier("sidebar-session-" + entry.id)
+                .accessibilityValue(state)
+                .frame(width: rowWidth, height: 43 * scale)
+
+                if let worktree, worktree.shouldShowFolder {
+                    Button {
+                        shelf.activate(owner)
+                        onWorktreeFiles(owner, worktree.root)
+                    } label: {
+                        VStack(spacing: 2) {
+                            Spacer(minLength: 0)
+                            HStack(spacing: 3) {
+                                Image(systemName: "folder").font(.system(size: 13 * scale, weight: .medium))
+                                if let badge = worktree.badge {
+                                    Text(badge).font(NWInk.mono(8 * scale, .semibold)).lineLimit(1)
+                                }
+                            }
+                            .foregroundStyle(NWInk.cyan)
+                            .padding(.bottom, 4 * scale)
+                        }
+                        .frame(width: 52 * scale, height: 43 * scale)
+                        .contentShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 7))
+                    .accessibilityLabel("打开 Worktree 文件")
+                    .accessibilityIdentifier("sidebar-worktree-" + entry.id)
+                    .help(worktree.help)
+                    .frame(width: 52 * scale, height: 43 * scale)
+                }
             }
-            .padding(.leading, 27 * scale)
-            .padding(.trailing, 8)
-            .frame(height: 43 * scale)
-                .background(selected ? accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
-                .overlay(alignment: .leading) { if selected { Capsule().fill(accent).frame(width: 2, height: 21 * scale) } }
-                .contentShape(RoundedRectangle(cornerRadius: 7))
-        }.buttonStyle(StationInteraction(tint: accent, radius: 7)).help(title(entry,owner))
-            .accessibilityIdentifier("sidebar-session-" + entry.id)
-            .accessibilityValue(state)
-            .oneSecondaryAction("会话操作", in:"oneDesktop") { point in onSessionMenu(owner,entry,point) }
+        .frame(width: rowWidth, height: 43 * scale, alignment: .leading)
+        .oneSecondaryAction("会话操作", in:"oneDesktop") { point in onSessionMenu(owner,entry,point) }
     }
 }
 

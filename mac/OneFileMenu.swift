@@ -6,12 +6,15 @@ enum FileTreeAction: String, Identifiable {
     case reveal = "在 Finder 中显示", open = "用默认应用打开"
     var id: Self { self }
 
-    static func actions(for entry: FileEntry) -> [Self] {
+    static func actions(for entry: FileEntry, readOnly: Bool = false) -> [Self] {
         let directory = entry.directory
         var actions: [Self] = [directory ? .browse : .quickLook]
-        if entry.regular, !FileImagePreview.supports(entry.path) || FileImagePreview.isSVG(entry.path) { actions.append(.format) }
-        actions += [.reference, .copyName, .copyRelative, .copyAbsolute, .reveal]
-        if !directory { actions.append(.open) }
+        if !readOnly && ((entry.regular && !FileImagePreview.supports(entry.path)) || FileImagePreview.isSVG(entry.path)) {
+            actions.append(.format)
+        }
+        if !readOnly { actions.append(.reference) }
+        actions += [.copyName, .copyRelative, .copyAbsolute, .reveal]
+        if !directory, !readOnly { actions.append(.open) }
         return actions
     }
 
@@ -32,11 +35,12 @@ struct OneFileMenu: View {
     let point: CGPoint
     let entry: FileEntry
     let theme: String
+    var readOnly = false
     let choose: (FileTreeAction) -> Void
     let close: () -> Void
     @Environment(\.isEnabled) private var enabled
     @State private var selected: FileTreeAction?
-    private var items: [FileTreeAction] { FileTreeAction.actions(for: entry) }
+    private var items: [FileTreeAction] { FileTreeAction.actions(for: entry, readOnly: readOnly) }
     private var palette: FileSyntaxPalette { FileSyntaxPalette(theme) }
 
     var body: some View {

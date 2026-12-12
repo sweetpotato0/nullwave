@@ -18,6 +18,12 @@ struct SessionThread: Identifiable, Codable, Equatable {
     var forkedFromID: String? = nil
     var model: String? = nil
     var cliVersion: String? = nil
+    var cwd: String? = nil
+
+    var workingDirectory: URL? {
+        guard let cwd, !cwd.isEmpty else { return nil }
+        return URL(fileURLWithPath: cwd, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+    }
 }
 
 struct SessionUsage: Equatable {
@@ -236,6 +242,7 @@ private struct PendingApproval {
 @MainActor
 final class Session: ObservableObject {
     @Published private(set) var projectURL: URL?
+    @Published private(set) var workingDirectory: URL?
     @Published private(set) var threads: [SessionThread] = []
     @Published private(set) var messages: [SessionMessage] = []
     @Published private(set) var threadID: String?
@@ -328,6 +335,7 @@ final class Session: ObservableObject {
         restoredPreviewID = thread.id
         overviewSource = browser
         projectURL = browser.projectURL
+        workingDirectory = thread.workingDirectory ?? browser.projectURL
         model = thread.model
     }
 
@@ -466,11 +474,21 @@ final class Session: ObservableObject {
         historyWillLoad?()
         if let historyLoadError, errorMessage == historyLoadError { errorMessage = nil }
         historyLoadError = nil
+        Task { [weak self] in
+            let worktrees = await Task.detached(priority: .utility) {
+                (try? WorktreeDevelopment.worktreeRoots(in: URL(fileURLWithPath: path, isDirectory: true))) ?? []
+            }.value
+            guard let self, self.listRevision == revision, self.projectURL?.path == path else { return }
+            self.readThreads(in: [path] + worktrees.map(\.path), revision: revision)
+        }
+    }
+
+    private func readThreads(in directories: [String], revision: Int) {
         var rows: [SessionThread] = []
         var seen = Set<String>()
         var cursors = Set<String>()
         func readPage(_ cursor: String?) {
-            var params: Object = ["cwd": path, "sortKey": "updated_at", "limit": 100, "modelProviders": [String](),
+            var params: Object = ["cwd": directories, "sortKey": "updated_at", "limit": 100, "modelProviders": [String](),
                                   "sourceKinds": ["appServer", "cli", "vscode", "exec"]]
             if let cursor { params["cursor"] = cursor }
             request("thread/list", params) { [weak self] result, problem in
@@ -481,7 +499,10 @@ final class Session: ObservableObject {
                 }
                 for item in page {
                     guard let cwd = item["cwd"] as? String,
-                          URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath().path == path,
+                          directories.contains(where: { directory in
+                              URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath().path ==
+                                  URL(fileURLWithPath: directory).standardizedFileURL.resolvingSymlinksInPath().path
+                          }),
                           let summary = Self.summary(item), seen.insert(summary.id).inserted else { continue }
                     rows.append(summary)
                 }
@@ -566,7 +587,8 @@ final class Session: ObservableObject {
         followReady = false
         phase = .connecting
         errorMessage = nil
-        var params: Object = ["cwd": projectURL.path, "approvalPolicy": "on-request",
+        let threadDirectory = workingDirectory ?? projectURL
+        var params: Object = ["cwd": threadDirectory.path, "approvalPolicy": "on-request",
                               "approvalsReviewer": "user", "sandbox": "workspace-write"]
         if let id { params["threadId"] = id }
         request(id == nil ? "thread/start" : "thread/resume", params) { [weak self] result, problem in
@@ -615,6 +637,7 @@ final class Session: ObservableObject {
 
     private func applySummary(_ summary: SessionThread) {
         threadID = summary.id
+        workingDirectory = summary.workingDirectory ?? projectURL
         // An approval is a live server request. ThreadItem history only keeps its outcome.
         approvalItems = Set(UserDefaults.standard.stringArray(forKey: "commandApprovalItems." + summary.id) ?? [])
         model = summary.model
@@ -1052,6 +1075,9 @@ final class Session: ObservableObject {
         if method == "thread/settings/updated", let settings = params["threadSettings"] as? Object {
             model = settings["model"] as? String ?? model
             effort = settings["effort"] as? String
+            if let cwd = settings["cwd"] as? String, !cwd.isEmpty {
+                workingDirectory = URL(fileURLWithPath: cwd, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+            }
             return
         }
         if method == "thread/status/changed" { applyStatus(params["status"] as? Object); return }
@@ -1453,6 +1479,7 @@ final class Session: ObservableObject {
         approvalItems.removeAll()
         ownsWriter = false
         threadID = nil
+        workingDirectory = nil
         draftSkillSelections = [:]
         draftAppSelections = [:]
         outgoingMessage = nil
@@ -1529,7 +1556,7 @@ final class Session: ObservableObject {
         return SessionThread(id: id, title: String(title.prefix(160)), updatedAt: date, createdAt: created,
                              rolloutPath: value["path"] as? String, forkedFromID: value["forkedFromId"] as? String,
                              model: value["model"] as? String,
-                             cliVersion: value["cliVersion"] as? String)
+                             cliVersion: value["cliVersion"] as? String, cwd: value["cwd"] as? String)
     }
 
     private static func rpcKey(_ id: Any) -> String {
