@@ -313,6 +313,7 @@ final class Session: ObservableObject {
         connected && !ownsWriter && threadID == nil && !historyRequestInFlight
     }
     private var legacyHistory = false
+    private var firstReadTurn: String?
     // The recent page can change until the external writer finishes the turn.
     private var newestReadTurn: String?
     private var rowsBeforeNewestTurn = 0
@@ -322,6 +323,7 @@ final class Session: ObservableObject {
     private var callbacks: [Int: (Object?, String?) -> Void] = [:]
     private var activeTurn: String?
     private var pendingResumeID: String?
+    private var pendingHistoryEvents: [Object]?
     private(set) var lastResumeRequestAtUptime: TimeInterval?
     private(set) var lastResumeResponseAtUptime: TimeInterval?
     private var outgoingMessage: SessionMessage?
@@ -561,29 +563,7 @@ final class Session: ObservableObject {
         guard threads.contains(where: { $0.id == id }) || summary?.id == id else { return }
         guard id != threadID, pendingResumeID != id else { return }
         if !threads.contains(where: { $0.id == id }), let summary { threads.append(summary) }
-        pendingResumeID = id
-        loadResumePreview(for: id)
         selectThread(id)
-    }
-
-    /// Show a small, already cached portion of the selected history while the
-    /// server loads the complete thread. The preview never grants write access.
-    private func loadResumePreview(for id: String) {
-        guard connected, let directory = projectURL else { return }
-        request("thread/items/list", ["threadId": id, "sortDirection": "desc", "limit": 8]) { [weak self] result, _ in
-            guard let self, self.pendingResumeID == id, self.threadID != id,
-                  self.projectURL == directory, self.phase == .connecting,
-                  let entries = result?["data"] as? [Object] else { return }
-            let rows = entries.reversed().compactMap { row -> SessionMessage? in
-                guard let item = row["item"] as? Object, let turn = row["turnId"] as? String else { return nil }
-                return Self.project(item, turn: turn, directory: directory)
-            }
-            let preview = Array(rows.suffix(5))
-            if self.messages != preview {
-                self.messages = preview
-                self.markTranscriptChanged(from: 0)
-            }
-        }
     }
 
     func retryWriting() {
@@ -642,8 +622,13 @@ final class Session: ObservableObject {
         errorMessage = nil
         var params: Object = ["cwd": projectURL.path, "approvalPolicy": "on-request",
                               "approvalsReviewer": "user", "sandbox": "workspace-write"]
-        if let id { params["threadId"] = id }
-        if id != nil {
+        if let id {
+            params["threadId"] = id
+            if threadID == nil {
+                // Read complete turns while the writer connects. Only overview cards use an item excerpt.
+                loadApprovalBoundaries(for: id)
+                readTurnChanges(id, revision: revision, stamp: followGeneration)
+            }
             lastResumeRequestAtUptime = ProcessInfo.processInfo.systemUptime
             lastResumeResponseAtUptime = nil
         }
@@ -651,8 +636,8 @@ final class Session: ObservableObject {
             guard let self else { return }
             if id != nil { self.lastResumeResponseAtUptime = ProcessInfo.processInfo.systemUptime }
             guard self.threadRevision == revision else { return }
-            self.pendingResumeID = nil
             if let problem {
+                self.pendingResumeID = nil
                 if let id, problem.localizedCaseInsensitiveContains("already has an active writer") {
                     self.threadID = id
                     self.phase = .readOnly
@@ -665,43 +650,88 @@ final class Session: ObservableObject {
                 }
                 return
             }
-            guard let thread = result?["thread"] as? Object, let summary = Self.summary(thread),
-                  id == nil || id == summary.id else { self.fail("Codex 未返回所选会话。"); return }
-            self.clearThread()
-            self.ownsWriter = true
-            self.applySummary(summary)
-            if id == nil { self.threadDidStart?(summary.id) }
-            self.model = result?["model"] as? String ?? summary.model
-            self.effort = result?["reasoningEffort"] as? String
-            let turns = thread["turns"] as? [Object] ?? []
-            self.prepareHistoryMarkdown(turns)
-            self.hydrate(turns)
-            self.readyStatusText = Self.readyLabel(after: turns.last)
-            self.phase = .ready
-            let status = thread["status"] as? Object
-            // Restored transcripts may retain an interrupted turn marked inProgress.
-            // Only a live, active thread can supply a turn that is still executing.
-            if status?["type"] as? String == "active", let running = turns.last,
-               running["status"] as? String == "inProgress", let id = running["id"] as? String {
-                self.activeTurn = id
-                self.confirmedTurn = id
-                self.runningSince = Self.startTime(running)
+            guard let result, let thread = result["thread"] as? Object, let summary = Self.summary(thread),
+                  id == nil || id == summary.id else {
+                self.pendingResumeID = nil
+                self.fail("Codex 未返回所选会话。")
+                return
             }
-            self.applyStatus(status)
-            if let cursor = result?["turnsBackwardsCursor"] as? String {
-                self.loadEarlierTurns(thread: summary.id, cursor: cursor, seen: [], revision: revision)
+            let turns = thread["turns"] as? [Object] ?? []
+            // A backwards cursor can point at the newest turn even when resume
+            // returned the entire history. Check the oldest known turn first.
+            let startsAtBeginning = self.firstReadTurn.map { $0 == turns.first?["id"] as? String } ?? false
+            let fullDetail = turns.allSatisfy { ($0["itemsView"] as? String ?? "full") == "full" }
+            let cursor = result["turnsBackwardsCursor"] as? String
+            guard let id, !fullDetail || (cursor != nil && !startsAtBeginning) else {
+                self.installWriter(summary, result: result, turns: turns)
+                return
+            }
+            // The writer is already subscribed. Keep its live updates in order until
+            // we can install the complete history without replacing it page by page.
+            self.cancelFollowing()
+            self.pendingHistoryEvents = []
+            self.readTurnPages(id, cursor: fullDetail ? cursor : nil, current: { [weak self] in
+                self?.pendingResumeID == id && self?.threadRevision == revision
+            }) { [weak self] earlier, error in
+                guard let self else { return }
+                if !fullDetail, let earlier {
+                    self.installWriter(summary, result: result, turns: earlier)
+                    return
+                }
+                let latestIDs = Set(turns.compactMap { $0["id"] as? String })
+                let prefix = (earlier ?? []).filter { !latestIDs.contains($0["id"] as? String ?? "") }
+                self.installWriter(summary, result: result, turns: prefix + turns, historyError: error)
             }
         }
     }
 
+    private func installWriter(_ summary: SessionThread, result: Object, turns: [Object], historyError: String? = nil) {
+        let resuming = pendingResumeID != nil
+        let events = pendingHistoryEvents ?? []
+        pendingHistoryEvents = nil
+        pendingResumeID = nil
+        clearThread(keepingTranscript: resuming)
+        ownsWriter = true
+        applySummary(summary)
+        if !resuming { threadDidStart?(summary.id) }
+        model = result["model"] as? String ?? summary.model
+        effort = result["reasoningEffort"] as? String
+        if historyError == nil || messages.isEmpty {
+            replaceHistory(turns, startingAt: 0)
+        } else if turns.allSatisfy({ ($0["itemsView"] as? String ?? "full") == "full" }),
+                  let first = turns.first?["id"] as? String,
+                  let start = messages.firstIndex(where: { $0.id.hasPrefix(first + ":") }) {
+            // A failed older-page read must not discard the already visible prefix
+            // or hide an updated reply in the writer's most recent page.
+            replaceHistory(turns, startingAt: start)
+        }
+        if let historyError { errorMessage = "部分历史未加载：" + historyError }
+        readyStatusText = Self.readyLabel(after: turns.last)
+        phase = .ready
+        let status = (result["thread"] as? Object)?["status"] as? Object
+        // Historical inProgress turns are only running if the live thread is active.
+        if status?["type"] as? String == "active", let running = turns.last,
+           running["status"] as? String == "inProgress", let id = running["id"] as? String {
+            activeTurn = id
+            confirmedTurn = id
+            runningSince = Self.startTime(running)
+        }
+        applyStatus(status)
+        events.forEach(receive)
+    }
+
     private func applySummary(_ summary: SessionThread) {
         threadID = summary.id
-        // An approval is a live server request. ThreadItem history only keeps its outcome.
-        approvalItems = Set(UserDefaults.standard.stringArray(forKey: "commandApprovalItems." + summary.id) ?? [])
+        loadApprovalBoundaries(for: summary.id)
         model = summary.model
         cliVersion = summary.cliVersion
         threads.removeAll { $0.id == summary.id }
         threads.insert(summary, at: 0)
+    }
+
+    private func loadApprovalBoundaries(for thread: String) {
+        // An approval is a live server request. ThreadItem history only keeps its outcome.
+        approvalItems = Set(UserDefaults.standard.stringArray(forKey: "commandApprovalItems." + thread) ?? [])
     }
 
     func setTranscriptVisible(_ visible: Bool) {
@@ -743,14 +773,17 @@ final class Session: ObservableObject {
         }
     }
 
-    /// Poll only the visible, occupied conversation. Read backwards to our last turn,
-    /// including its current items: the external client may still be updating them.
+    /// Publish one snapshot after all pages arrive. A pending resume reads once;
+    /// a read-only follower also polls back to its last, possibly changing turn.
     private func readTurnChanges(_ id: String, revision: Int, stamp: Int) {
+        let resuming = pendingResumeID == id
         func current() -> Bool {
-            historyTransport.connected && isReadOnly && threadID == id && threadRevision == revision && followGeneration == stamp
+            guard historyTransport.connected, threadRevision == revision, followGeneration == stamp else { return false }
+            if resuming { return pendingResumeID == id && phase == .connecting }
+            return isReadOnly && threadID == id
         }
         func finish(_ problem: String? = nil) {
-            guard current() else { return }
+            guard !resuming, current() else { return }
             if let problem {
                 let message = "无法同步会话记录：" + problem
                 if errorMessage != message { errorMessage = message }
@@ -764,63 +797,101 @@ final class Session: ObservableObject {
             historyTransport.request("thread/read", ["threadId": id, "includeTurns": true]) { [weak self] result, error in
                 guard let self, current() else { return }
                 if let thread = result?["thread"] as? Object, thread["id"] as? String == id, let turns = thread["turns"] as? [Object] {
-                    self.replaceReadTurns(turns, preservingPrefix: false)
+                    self.replaceHistory(turns, startingAt: 0)
                 }
                 finish(error)
             }
         }
         if legacyHistory { readLegacy(); return }
+        let anchor = newestReadTurn
+        readTurnPages(id, oldestFirst: resuming, anchor: anchor, current: current) { [weak self] turns, error in
+            guard let self else { return }
+            if let turns {
+                let keepPrefix = anchor != nil && turns.first?["id"] as? String == anchor
+                self.replaceHistory(turns, startingAt: keepPrefix ? self.rowsBeforeNewestTurn : 0)
+            } else if let error, error.localizedCaseInsensitiveContains("method not found")
+                        || error.localizedCaseInsensitiveContains("unknown method") {
+                self.legacyHistory = true
+                readLegacy()
+                return
+            }
+            finish(error)
+        }
+    }
+
+    /// Preload oldest first to learn the history boundary on the first page.
+    /// Backwards cursors and incremental polling both require newest first.
+    private func readTurnPages(_ id: String, oldestFirst: Bool = false, cursor: String? = nil, anchor: String? = nil,
+                               current: @escaping () -> Bool,
+                               completion: @escaping ([Object]?, String?) -> Void) {
         var received: [Object] = []
         var seen = Set<String>()
         func page(_ cursor: String?) {
-            var params: Object = ["threadId": id, "itemsView": "full", "sortDirection": "desc", "limit": newestReadTurn == nil ? 20 : 4]
-            if let cursor { params["cursor"] = cursor }
-            historyTransport.request("thread/turns/list", params) { [weak self] result, error in
-                guard let self, current() else { return }
-                guard let turns = result?["data"] as? [Object] else {
-                    if cursor == nil, let error, error.localizedCaseInsensitiveContains("method not found")
-                        || error.localizedCaseInsensitiveContains("unknown method") {
-                        self.legacyHistory = true
-                        readLegacy()
-                    } else { finish(error ?? "Codex 未返回回合列表。") }
+            var params: Object = ["threadId": id, "itemsView": "full", "sortDirection": oldestFirst ? "asc" : "desc",
+                                  "limit": anchor == nil ? 20 : 4]
+            if let cursor {
+                guard !cursor.isEmpty, seen.insert(cursor).inserted else {
+                    completion(nil, "Codex 返回的历史游标无效或重复。")
                     return
                 }
-                if let anchor = self.newestReadTurn, let end = turns.firstIndex(where: { $0["id"] as? String == anchor }) {
+                params["cursor"] = cursor
+            }
+            historyTransport.request("thread/turns/list", params) { [weak self] result, error in
+                guard current() else { return }
+                guard let turns = result?["data"] as? [Object] else {
+                    completion(nil, error ?? "Codex 未返回回合列表。")
+                    return
+                }
+                if oldestFirst && received.isEmpty { self?.firstReadTurn = turns.first?["id"] as? String }
+                if let anchor, let end = turns.firstIndex(where: { $0["id"] as? String == anchor }) {
                     received.append(contentsOf: turns[...end])
-                    self.replaceReadTurns(received.reversed(), preservingPrefix: true)
                 } else {
                     received.append(contentsOf: turns)
-                    if let next = result?["nextCursor"] as? String {
-                        guard seen.insert(next).inserted else { finish("Codex 返回了重复的历史游标。"); return }
+                    if let value = result?["nextCursor"], !(value is NSNull) {
+                        guard let next = value as? String else {
+                            completion(nil, "Codex 返回的历史游标无效。")
+                            return
+                        }
                         page(next)
                         return
                     }
-                    self.replaceReadTurns(received.reversed(), preservingPrefix: false)
                 }
-                finish()
+                completion(oldestFirst ? received : received.reversed(), nil)
             }
         }
-        page(nil)
+        page(cursor)
     }
 
-    private func replaceReadTurns(_ turns: [Object], preservingPrefix: Bool) {
-        if newestReadTurn == nil { prepareHistoryMarkdown(turns) }
-        let start = preservingPrefix ? rowsBeforeNewestTurn : 0
+    private func replaceHistory(_ turns: [Object], startingAt start: Int) {
+        if messages.isEmpty { prepareHistoryMarkdown(turns) }
         var suffix: [SessionMessage] = []
         var latest: String?
         var beforeLatest = start
         for turn in turns {
             guard let id = turn["id"] as? String else { continue }
+            if ownsWriter, turn["status"] as? String != "inProgress" { finishedTurns.insert(id) }
             beforeLatest = start + suffix.count
             latest = id
-            let items = turn["items"] as? [Object] ?? []
-            var rows = items.compactMap { Self.project($0, turn: id, directory: projectURL) }
-            for index in rows.indices where approvalItems.contains(rows[index].id) {
-                rows[index].activity?.approvalBoundary = true
+            // Match live upserts. A later item can complete an earlier command
+            // without repeating its text. Item IDs are scoped to a single turn.
+            var offsets = [String: Int]()
+            var rows = [SessionMessage]()
+            for item in turn["items"] as? [Object] ?? [] {
+                guard let itemID = item["id"] as? String else { continue }
+                let index = offsets[itemID]
+                let previous = index.flatMap { rows[$0].activity }
+                guard var row = Self.project(item, turn: id, directory: projectURL, previous: previous) else { continue }
+                if approvalItems.contains(row.id) { row.activity?.approvalBoundary = true }
+                if let index {
+                    rows[index] = row
+                } else {
+                    offsets[itemID] = rows.count
+                    rows.append(row)
+                }
             }
             // Codex 0.174 reports "interrupted" without completedAt for another client's
             // currently running turn. Only a recorded completion can confirm an interruption.
-            if turn["status"] as? String == "interrupted", turn["completedAt"] is NSNumber {
+            if turn["status"] as? String == "interrupted", ownsWriter || turn["completedAt"] is NSNumber {
                 for index in rows.indices { Self.markInterrupted(&rows[index]) }
                 rows.append(Self.interruption(id))
             }
@@ -833,32 +904,6 @@ final class Session: ObservableObject {
         messages.replaceSubrange(start..., with: suffix)
         for index in start..<messages.count { messageIndex[messages[index].id] = index }
         markTranscriptChanged(from: start)
-    }
-
-    private func loadEarlierTurns(thread: String, cursor: String?, seen: Set<String>, revision: Int) {
-        var params: Object = ["threadId": thread, "limit": 20, "sortDirection": "desc", "itemsView": "full"]
-        var visited = seen
-        if let cursor {
-            guard visited.insert(cursor).inserted else { return }
-            params["cursor"] = cursor
-        }
-        request("thread/turns/list", params) { [weak self] result, problem in
-            guard let self, self.threadID == thread, self.threadRevision == revision else { return }
-            if let problem {
-                self.errorMessage = "部分历史未加载：" + problem
-                return
-            }
-            let previous = self.messages
-            self.messages = []
-            self.messageIndex = [:]
-            self.markTranscriptChanged(from: 0)
-            let earlier = Array((result?["data"] as? [Object] ?? []).reversed())
-            self.hydrate(earlier)
-            for message in previous { self.upsert(message) }
-            if let next = result?["nextCursor"] as? String {
-                self.loadEarlierTurns(thread: thread, cursor: next, seen: visited, revision: revision)
-            }
-        }
     }
 
     func backToList() {
@@ -1049,6 +1094,10 @@ final class Session: ObservableObject {
     private func receive(_ packet: Object) {
         if let method = packet["method"] as? String {
             let params = packet["params"] as? Object ?? [:]
+            if pendingHistoryEvents != nil, let target = params["threadId"] as? String, target == pendingResumeID {
+                pendingHistoryEvents?.append(packet)
+                return
+            }
             if let id = packet["id"] { serverRequest(id, method, params); return }
             guard ownsWriter, let thread = params["threadId"] as? String, thread == threadID else { return }
             notify(method, params)
@@ -1361,15 +1410,6 @@ final class Session: ObservableObject {
         })
     }
 
-    private func hydrate(_ turns: [Object]) {
-        for turn in turns {
-            guard let id = turn["id"] as? String else { continue }
-            if turn["status"] as? String != "inProgress" { finishedTurns.insert(id) }
-            for item in turn["items"] as? [Object] ?? [] { render(item, turn: id) }
-            if turn["status"] as? String == "interrupted" { showInterruption(id) }
-        }
-    }
-
     private func recordProposal(_ id: String, _ changes: [Object]) {
         fileProposals[id] = changes.map { change in
             let kind = change["kind"] as? Object
@@ -1530,17 +1570,18 @@ final class Session: ObservableObject {
         clearThread()
     }
 
-    private func clearThread() {
+    private func clearThread(keepingTranscript: Bool = false) {
         reconnectStatus = nil
         readyStatusText = "就绪"
         restoredPreviewID = nil
         overviewSource = nil
         loadingPreview = false
-        markdownWarmup.cancel()
+        if !keepingTranscript { markdownWarmup.cancel() }
         flushText()
         endOperations()
         cancelFollowing()
         followReady = false
+        firstReadTurn = nil
         newestReadTurn = nil
         rowsBeforeNewestTurn = 0
         legacyHistory = false
@@ -1550,9 +1591,11 @@ final class Session: ObservableObject {
         draftSkillSelections = [:]
         draftAppSelections = [:]
         outgoingMessage = nil
-        messages = []
-        markTranscriptChanged(from: 0)
-        messageIndex = [:]
+        if !keepingTranscript {
+            messages = []
+            markTranscriptChanged(from: 0)
+            messageIndex = [:]
+        }
         tokens = nil
         usage = nil
         lastUsage = nil
@@ -1596,6 +1639,7 @@ final class Session: ObservableObject {
         historyRequestInFlight = false
         activeTurn = nil
         pendingResumeID = nil
+        pendingHistoryEvents = nil
         openingHistoryID = nil
         startingTurn = false
         stopRequested = false

@@ -61,6 +61,54 @@ def page(params):
     return {"result": {"data": rows, "nextCursor": "second" if number == 1 and count > 100 else None}}
 
 
+def history(thread_id):
+    if thread_id not in ("sidebar-2", "sidebar-14", "sidebar-15", "sidebar-16"):
+        return []
+    # The last five items start in the middle of a command group.
+    return [
+        {"id": "first", "status": "completed", "items": [
+            {"id": "question", "type": "userMessage", "content": [{"type": "text", "text": thread_id}]},
+            {"id": "intro", "type": "agentMessage", "text": "Checking the files"},
+            {"id": "start", "type": "subAgentActivity", "kind": "started", "agentPath": "/root/examples"},
+            {"id": "one", "type": "commandExecution", "command": "ls", "status": "completed"},
+            {"id": "two", "type": "commandExecution", "command": "pwd", "status": "completed"},
+            {"id": "three", "type": "commandExecution", "command": "cat README", "status": "completed"},
+            {"id": "done", "type": "subAgentActivity", "kind": "completed", "agentPath": "/root/examples"},
+            {"id": "answer", "type": "agentMessage", "text": "Checked"},
+        ]},
+        {"id": "second", "status": "completed", "items": [
+            {"id": "question", "type": "userMessage", "content": [{"type": "text", "text": "And next?"}]},
+            {"id": "answer", "type": "agentMessage", "text": "All done"},
+        ]},
+    ]
+
+
+def history_page(method, params):
+    data = history(params["threadId"])
+    if method == "thread/items/list":
+        data = [{"turnId": turn["id"], "item": item} for turn in data for item in turn["items"]]
+    if params["sortDirection"] == "desc":
+        data.reverse()
+    cursor = params.get("cursor", "0")
+    if cursor == "fail-older":
+        return {"error": {"code": -32603, "message": "older page unavailable"}}
+    if params["threadId"] == "sidebar-16" and method == "thread/turns/list":
+        # A completion for the same command can omit the original command text.
+        items = next(turn for turn in data if turn["id"] == "first")["items"]
+        items.insert(3, {"id": "one", "type": "commandExecution", "command": "ls", "status": "inProgress"})
+        items[4] = {"id": "one", "type": "commandExecution", "aggregatedOutput": "README", "status": "completed"}
+    if cursor == "redundant-0":
+        cursor = "0"
+    if cursor == "resume-1":
+        send_response({"method": "thread/settings/updated", "params": {
+            "threadId": params["threadId"], "threadSettings": {"model": "model-during-pagination"}}})
+        cursor = "1"
+    start = int(cursor)
+    # Force the two turns onto separate pages even when the client asks for both.
+    end = start + (1 if method == "thread/turns/list" else params["limit"])
+    return {"result": {"data": data[start:end], "nextCursor": str(end) if end < len(data) else None}}
+
+
 for line in sys.stdin:
     packet = json.loads(line)
     if "method" not in packet or "id" not in packet:
@@ -77,16 +125,38 @@ for line in sys.stdin:
         index = int((project / "count").read_text())
         (project / "count").write_text(str(index + 1))
         response = {"result": {"thread": dict(row(index), turns=[]), "model": "fixture-model"}}
-    elif method == "thread/items/list":
-        item = {"id": "preview", "type": "agentMessage", "text": "Preview " + params["threadId"]}
-        response = {"result": {"data": [{"turnId": "turn", "item": item}], "nextCursor": None}}
+    elif method in ("thread/items/list", "thread/turns/list"):
+        response = history_page(method, params)
+        if (params["threadId"] == "sidebar-15" and method == "thread/turns/list"
+                and "cursor" not in params and not (project / "fail-resume").exists()):
+            def delayed_history(packet=packet, params=params):
+                wait_for_release("stale-history")
+                turns = history(params["threadId"])
+                if params["sortDirection"] == "desc":
+                    turns.reverse()
+                send_response({"id": packet["id"], "result": {"data": turns, "nextCursor": None}})
+                send_response({"method": "thread/settings/updated", "params": {
+                    "threadId": params["threadId"], "threadSettings": {"model": "after-stale-history"}}})
+
+            threading.Thread(target=delayed_history, daemon=True).start()
+            continue
     elif method in ("thread/resume", "thread/read"):
         index = int(params["threadId"].split("-")[-1])
         if method == "thread/resume" and (project / "fail-resume").exists():
             (project / "fail-resume").unlink()
             response = {"error": {"code": -32603, "message": "fixture resume unavailable"}}
         else:
-            response = {"result": {"thread": dict(row(index), turns=[]), "model": "fixture-model"}}
+            turns = history(params["threadId"]) if method == "thread/resume" or params.get("includeTurns") else []
+            result = {"thread": dict(row(index), turns=turns), "model": "fixture-model"}
+            if method == "thread/resume" and index == 2:
+                # Codex can return every turn and still provide a backwards cursor.
+                result["turnsBackwardsCursor"] = "redundant-0"
+            if method == "thread/resume" and index in (14, 15, 16):
+                # The writer returns just the newest turn with a revised answer.
+                turns[-1]["items"][-1]["text"] = "Updated during resume"
+                result["thread"]["turns"] = turns[-1:]
+                result["turnsBackwardsCursor"] = "fail-older" if index == 16 else "resume-1"
+            response = {"result": result}
         if method == "thread/resume" and "error" not in response and (project / "hold-resume").exists():
             (project / "request-resume").touch()
 

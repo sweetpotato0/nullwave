@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// Run with tests/run-macos-tests.sh sidebar-launch.
@@ -57,7 +58,8 @@ enum SidebarLaunchTests {
         func resetPages(count: Int = 112) throws {
             for marker in ["request-1", "request-2", "release-1", "release-2", "fail", "reverse-order",
                            "hold-start", "request-start", "release-start", "hold-resume", "request-resume",
-                           "release-resume", "fail-resume", "rpc-events"] where present(marker) {
+                           "release-resume", "fail-resume", "request-stale-history", "release-stale-history",
+                           "rpc-events"] where present(marker) {
                 try fm.removeItem(at: project.appendingPathComponent(marker))
             }
             try write("count", String(count))
@@ -83,6 +85,38 @@ enum SidebarLaunchTests {
             try write("release-1")
             try await wait("second page request") { present("request-2") }
         }
+        let historyIDs = ["first:question", "first:intro", "first:start", "first:one", "first:two",
+                          "first:three", "first:done", "first:answer", "second:question", "second:answer"]
+        func checkPendingHistory(_ session: Session, _ thread: String) async throws {
+            var firstIDs: [String] = []
+            let observation = session.$messages.first(where: { !$0.isEmpty }).sink { firstIDs = $0.map(\.id) }
+            defer { observation.cancel() }
+            try await wait("readable history before resume for \(thread)") {
+                present("request-resume") && !firstIDs.isEmpty
+            }
+            check(firstIDs == historyIDs && session.messages.first?.text == thread,
+                  "\(thread) first nonempty transcript contains both turns in order (\(firstIDs.count)/\(historyIDs.count) items)")
+            check(session.transcriptRows.map(\.messageCount) == [1, 1, 1, 3, 1, 1, 1, 1],
+                  "\(thread) shows the three adjacent commands as a single group before resume")
+            check(session.threadID == nil && !session.canSend, "\(thread) stays non-writable while resume is pending")
+        }
+        func releaseHistory(_ session: Session, _ thread: String) async throws {
+            var publishedIDs: [[String]] = []
+            let observation = session.$messages.dropFirst().sink { publishedIDs.append($0.map(\.id)) }
+            defer { observation.cancel() }
+            try write("release-resume")
+            try await wait("writer ready for \(thread)") { session.threadID == thread && session.canSend }
+            check(session.messages.map(\.id) == historyIDs && session.messages.first?.text == thread,
+                  "\(thread) keeps both turns in order without duplicates after resume")
+            check(publishedIDs == (thread == "sidebar-2" ? [] : [historyIDs]),
+                  "\(thread) publishes only changed content without clearing or replaying partial history")
+            if thread == "sidebar-2" {
+                let redundantRead = try rpcEvents().contains {
+                    ($0["params"] as? [String: Any])?["cursor"] as? String == "redundant-0"
+                }
+                check(!redundantRead, "a complete resume with a backwards cursor skips a redundant history scan")
+            }
+        }
         let expected = order + (0..<112).filter { $0 != 2 && $0 != 4 }.map { "sidebar-\($0)" }
 
         try seedLegacyShelf()
@@ -101,16 +135,21 @@ enum SidebarLaunchTests {
         }
         check(dormant.session.isRestoredTab && dormant.session.threadID == nil, "offscreen restored tab has no writer")
         dormant.session.loadRestoredPreview()
-        try await wait("read-only overview preview") { dormant.session.messages.first?.text == "Preview sidebar-2" }
-        check(dormant.session.threadID == nil, "overview preview uses the shared project connection")
+        try await wait("read-only overview preview") { !dormant.session.messages.isEmpty }
+        check(dormant.session.threadID == nil && dormant.session.messages.map(\.id) == Array(historyIDs.suffix(5)),
+              "overview keeps only the five most recent items on the shared project connection")
         let completeSnapshot = cold.snapshot
+        try write("hold-resume")
         first.selectSlot(dormant.id)
         first.selectSlot(dormant.id)
-        try await wait("selected dormant writer") { dormant.session.threadID == "sidebar-2" }
-        check(!dormant.session.isRestoredTab && first.selectedID == dormant.id, "click opens the restored tab at its original identity")
+        guard let opened = first.selectedSlot else { throw Failure(description: "Missing selected overview session") }
+        try await checkPendingHistory(opened.session, "sidebar-2")
+        try await releaseHistory(opened.session, "sidebar-2")
+        check(!opened.session.isRestoredTab && first.selectedID == dormant.id, "click opens the restored tab at its original identity")
         try await stop(first)
 
         try resetPages()
+        try write("hold-resume")
         let warm = launch(), second = warm.current
         check(ids(second) == expected, "all 114 rows appear in the first synchronous observation after relaunch (rows \(ids(second)?.count.description ?? "loading"))")
         check(second.sidebarSelectedID == "sidebar-4", "selected Codex session survives relaunch before RPC")
@@ -118,6 +157,9 @@ enum SidebarLaunchTests {
         second.resumeThread("sidebar-2")
         check(second.sidebarSelectedID == "sidebar-2" && second.slots.filter { $0.nativeID == "sidebar-2" }.count == 1,
               "two clicks on a cached session before initialization open and select one live slot")
+        guard let early = second.selectedSlot else { throw Failure(description: "Missing selected cached session") }
+        try await checkPendingHistory(early.session, "sidebar-2")
+        try await releaseHistory(early.session, "sidebar-2")
         try await secondPage()
         check(ids(second) == expected, "cached list and order remain stable during pagination")
         try write("fail")
@@ -373,11 +415,8 @@ enum SidebarLaunchTests {
               "history click transfers the initialized transport and starts a replacement browser")
         try await wait("delayed resume request") { present("request-resume") }
         reopened.resumeThread("sidebar-14")
-        try await wait("preview while the complete thread is loading") {
-            promoted.session.messages.first?.text == "Preview sidebar-14"
-        }
-        check(promoted.session.threadID == nil && !promoted.session.canSend,
-              "history preview appears before resume finishes without enabling writes")
+        try await checkPendingHistory(promoted.session, "sidebar-14")
+        check(promoted.session.messages.last?.text == "All done", "the last answer is readable while resume is held")
         let resumeCalls = try rpcEvents().filter {
             $0["kind"] as? String == "request"
                 && $0["method"] as? String == "thread/resume"
@@ -391,10 +430,11 @@ enum SidebarLaunchTests {
               && browserInitializations.count == 1,
               "duplicate clicks send one resume on the initialized app-server")
         let clickToRequest = ((promoted.session.lastResumeRequestAtUptime ?? clickStartedAt) - clickStartedAt) * 1_000
-        try write("release-resume")
-        try await wait("full thread resumed") {
-            promoted.session.threadID == "sidebar-14" && promoted.session.phase == .ready
-        }
+        try await releaseHistory(promoted.session, "sidebar-14")
+        check(promoted.session.messages.last?.text == "Updated during resume",
+              "the authoritative response updates an answer with the same message ID")
+        check(promoted.session.model == "model-during-pagination",
+              "a live settings change arriving before the earlier page survives resume")
         let clickToResponse = ((promoted.session.lastResumeResponseAtUptime ?? ProcessInfo.processInfo.systemUptime) - clickStartedAt) * 1_000
         let clickToReady = (ProcessInfo.processInfo.systemUptime - clickStartedAt) * 1_000
         print(String(format: "TIMING warmed history click → resume request %.2f ms; → response %.2f ms; → ready %.2f ms",
@@ -410,10 +450,18 @@ enum SidebarLaunchTests {
             $0["kind"] as? String == "response" && $0["method"] as? String == "thread/list"
         })?["pid"] as? Int
         reopened.resumeThread("sidebar-15")
+        let retrySession = reopened.session
+        var retryPublications = [[String]]()
+        let retryObservation = retrySession.$messages.filter { !$0.isEmpty }.sink { retryPublications.append($0.map(\.id)) }
         try await wait("retry resumes the existing slot") {
             let session = reopened.slots.first(where: { $0.id == retrySlotID })?.session
-            return session?.threadID == "sidebar-15" && session?.phase == .ready
+            return present("request-stale-history") && session?.threadID == "sidebar-15" && session?.phase == .ready
         }
+        try write("release-stale-history")
+        try await wait("late history reply processed") { retrySession.model == "after-stale-history" }
+        retryObservation.cancel()
+        check(retryPublications == [historyIDs] && retrySession.messages.last?.text == "Updated during resume",
+              "a paginated writer arriving first publishes both turns once and ignores a stale prefetch")
         let retryCalls = try rpcEvents().filter {
             $0["kind"] as? String == "request"
                 && $0["method"] as? String == "thread/resume"
@@ -446,6 +494,17 @@ enum SidebarLaunchTests {
         try write("release-2")
         try await wait("external change included") { externalChange.history.count == 113 }
         check(ids(externalChange) == expected + ["sidebar-112"], "the first complete list includes the externally created tab")
+        try write("hold-resume")
+        externalChange.resumeThread("sidebar-16")
+        let interruptedRead = externalChange.session
+        try await checkPendingHistory(interruptedRead, "sidebar-16")
+        let command = interruptedRead.messages.first { $0.id == "first:one" }
+        check(command?.activity?.command?.raw == "ls" && command?.activity?.output == "README",
+              "a command completion with the same ID preserves the command and adds its output")
+        try await releaseHistory(interruptedRead, "sidebar-16")
+        check(interruptedRead.errorMessage?.contains("older page unavailable") == true
+              && interruptedRead.messages.last?.text == "Updated during resume",
+              "an older-page error keeps the readable prefix and applies the latest answer")
         try await stop(externalChange)
         if !failures.isEmpty { exit(1) }
     }
