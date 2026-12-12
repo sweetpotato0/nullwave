@@ -35,6 +35,82 @@ struct FileResourceTests {
         print("PASS bundled file icons, distinct language shapes, special names, links and directories")
     }
 
+    @MainActor static func checkMarkdownHighlighting(in root: URL) async throws {
+        let path = "README.md"
+        let source = [
+            "# 说明 🦀", "行内 `sample` 和 [链接](notes.md)", "",
+            "  ~~~Py title=example", "def greet(name):", "    # 注释", "    return \"你好🙂\" + name + 42", "  ~~~",
+            "````ts", "/* continued", "comment */", "const value = 17", "```", "````",
+            "```unknown-grammar", "<literal> **text**", "```", "后续正文",
+            "```sh", "./script/build_and_run.sh --build", "open dist/Nullwave.app", "```",
+            "```", "def scale(x):", "    return x + 123", "```",
+            "前页\u{0C}后页", "```python3", "def square(x):", "    return x * x", "```",
+            "```swift", "let answer = 99"
+        ].joined(separator: "\r\n")
+        try source.write(to: root.appendingPathComponent(path), atomically: true, encoding: .utf8)
+        let browser = FileBrowserState()
+        browser.select(path, root: root)
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while browser.reading {
+            precondition(ProcessInfo.processInfo.systemUptime < deadline, "Timed out loading Markdown")
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        precondition(browser.preview == source)
+        precondition(browser.code.count == source.components(separatedBy: "\r\n").count)
+        let host = NSHostingView(rootView: AnyView(Color.clear))
+        let window = NSWindow(contentRect: NSRect(x: -8000, y: 0, width: 620, height: 540),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        func document(in view: NSView) -> FileSelectionTextView? {
+            if let text = view as? FileSelectionTextView { return text }
+            return view.subviews.lazy.compactMap { document(in: $0) }.first
+        }
+        for mode in [FileDocumentMode.markdown, .source, .editor] {
+            for theme in ["Phosphor", "Dracula"] {
+                let palette = FileSyntaxPalette(theme)
+                let view = FileDocumentView(text: source, path: path, mode: mode,
+                                            lines: mode == .editor ? nil : browser.code,
+                                            typography: TerminalTypography(), size: 14, wrap: true, tabSize: 4,
+                                            theme: theme, editable: mode == .editor, linkFocus: nil,
+                                            onEdit: { _ in }, onReference: { _ in })
+                host.rootView = AnyView(view)
+                host.layoutSubtreeIfNeeded()
+                host.displayIfNeeded()
+                guard let text = document(in: host), let storage = text.textStorage else {
+                    preconditionFailure("Missing Markdown file view")
+                }
+                let visible = storage.string as NSString
+                func color(_ token: String) -> NSColor? {
+                    let range = visible.range(of: token)
+                    precondition(range.location != NSNotFound, "Missing \(token) in \(mode)")
+                    return storage.attribute(.foregroundColor, at: range.location, effectiveRange: nil) as? NSColor
+                }
+                let expected: [(String, Color)] = [
+                    ("def", palette.blue), ("# 注释", palette.muted), ("你好🙂", palette.green), ("42", palette.pink),
+                    ("comment */", palette.muted), ("const", palette.blue), ("99", palette.pink),
+                    ("sample", palette.green), ("<literal>", palette.green), ("./script/", palette.green),
+                    ("def scale", palette.blue), ("123", palette.pink), ("def square", palette.blue)
+                ]
+                for (token, tint) in expected where color(token) != NSColor(tint) {
+                    throw NSError(domain: "Unexpected Markdown color for \(token) in \(mode) / \(theme)", code: 1)
+                }
+                precondition(text.lineIndex.sourceRange(for: visible.range(of: "def square")) == 29...29)
+                if mode == .markdown {
+                    precondition(visible.contains("<literal> **text**\n后续正文"))
+                    precondition(visible.contains("const value = 17\n```\n<literal>"))
+                    precondition(text.lineIndex.sourceRange(for: visible.range(of: "你好🙂")) == 7...7)
+                    precondition(text.lineIndex.sourceRange(for: visible.range(of: "comment */\nconst")) == 11...12)
+                    precondition(color("后续正文") == NSColor(palette.text))
+                } else {
+                    precondition(storage.string == source)
+                }
+                print("PASS Markdown syntax colors in \(mode) / \(theme), preserved text and line references")
+            }
+        }
+    }
+
     static func footprintMiB() -> Double {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
@@ -102,6 +178,7 @@ struct FileResourceTests {
             return
         }
         checkFileIcons()
+        try await checkMarkdownHighlighting(in: root)
         let line = "One line of representative console output with several fields: 67%, 8:30:13, completed.\n"
         let body = String(repeating: line, count: 6500)
         let names = (1...56).map { "long-\($0).txt" }

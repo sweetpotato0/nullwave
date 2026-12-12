@@ -54,7 +54,7 @@ enum FileSyntaxRole: String {
         case "keyword", "selector-tag", "name", "operator": self = .keyword
         case "type", "built_in", "class", "attribute", "attr", "property", "selector-class": self = .type
         case "title", "section", "link", "selector-id": self = .function
-        case "string", "regexp", "bullet", "symbol", "template-tag": self = .string
+        case "string", "regexp", "bullet", "symbol", "template-tag", "code": self = .string
         case "number", "literal", "variable", "template-variable": self = .number
         case "meta", "tag", "subst": self = .meta
         case "addition": self = .addition
@@ -71,7 +71,10 @@ struct FileCodeSpan {
 }
 
 struct FileCodeLine {
+    enum MarkdownKind { case prose, fence, code }
     var spans: [FileCodeSpan] = []
+    var markdownKind: MarkdownKind = .prose
+
     func attributed(_ palette: FileSyntaxPalette) -> AttributedString {
         var result = AttributedString()
         for span in spans {
@@ -124,11 +127,22 @@ enum FileSourceSyntax {
     // as a JavaScript argument, and tokens are displayed as native selectable text.
     private static let collect = #"""
     (source, language) => {
-        const root = hljs.highlight(source, {language, ignoreIllegals: true})._emitter.rootNode;
+        let result;
+        if (!language) {
+            const sample = source.slice(0, 1024);
+            const detected = hljs.highlightAuto(sample, [
+                'typescript', 'python', 'bash', 'swift', 'rust', 'json', 'sql', 'go', 'cpp', 'xml', 'yaml'
+            ]);
+            language = detected.language;
+            if (sample.length === source.length) result = detected;
+        }
+        if (!language || !hljs.getLanguage(language)) return null;
+        if (!result) result = hljs.highlight(source, {language, ignoreIllegals: true});
+        const root = result._emitter.rootNode;
         const lines = [[]];
         function walk(node, inherited) {
             if (typeof node === 'string') {
-                const parts = node.split(/\r\n|\n|\r/);
+                const parts = node.split(/\r\n|[\n\r\u0085\u2028\u2029]/);
                 for (let i = 0; i < parts.length; i++) {
                     if (i) lines.push([]);
                     if (parts[i].length) lines[lines.length - 1].push([inherited, parts[i]]);
@@ -156,6 +170,78 @@ enum FileSourceSyntax {
 
     static func lines(for source: String, path: String) -> [FileCodeLine] {
         guard let language = language(for: path) else { return plainLines(source) }
+        if language == "markdown" { return markdownLines(source) }
+        return tokenize(source, language: language)
+    }
+
+    private static func fenceLanguage(_ info: String) -> String {
+        let label = info.prefix { !$0.isWhitespace }.lowercased()
+        switch label {
+        case "python3", "py3": return "python"
+        case "shell": return "bash"
+        default: return byExtension[label] ?? label
+        }
+    }
+
+    // Match NSString.getLineStart and keep a form feed or vertical tab within its line.
+    private static func physicalLines(_ source: String) -> [Substring] {
+        source.split(omittingEmptySubsequences: false) {
+            $0.isNewline && $0 != "\u{0B}" && $0 != "\u{0C}"
+        }
+    }
+
+    /// Tokenize whole blocks so multiline strings and comments retain their syntax
+    /// across lines. The reader and editor use the same physical line numbers.
+    static func markdownLines(_ source: String) -> [FileCodeLine] {
+        let rows = physicalLines(source)
+        var result: [FileCodeLine] = []
+        result.reserveCapacity(rows.count)
+        var proseStart = 0
+        var index = 0
+        while index < rows.count {
+            if Task.isCancelled { return [] }
+            guard let fence = TerminalMarkdownParser.openingFence(in: rows[index]) else {
+                index += 1
+                continue
+            }
+            if proseStart < index {
+                result += tokenize(rows[proseStart..<index].joined(separator: "\n"), language: "markdown")
+            }
+            result.append(FileCodeLine(spans: [.init(text: String(rows[index]), role: .meta)], markdownKind: .fence))
+            index += 1
+            let start = index
+            while index < rows.count, !TerminalMarkdownParser.closesFence(rows[index], with: fence) {
+                index += 1
+            }
+            if start < index {
+                let language = fenceLanguage(fence.language)
+                let block = rows[start..<index]
+                var code = tokenize(block.joined(separator: "\n"), language: language)
+                if Task.isCancelled { return [] }
+                // Commands and unfamiliar languages can have no recognised syntax at all.
+                // Give those blocks the same accent as inline code.
+                if code.count == block.count, code.contains(where: { $0.spans.contains { $0.role != .plain } }) {
+                    for i in code.indices { code[i].markdownKind = .code }
+                    result += code
+                } else {
+                    for line in block {
+                        result.append(FileCodeLine(spans: [.init(text: String(line), role: .string)], markdownKind: .code))
+                    }
+                }
+            }
+            if index < rows.count {
+                result.append(FileCodeLine(spans: [.init(text: String(rows[index]), role: .meta)], markdownKind: .fence))
+                index += 1
+            }
+            proseStart = index
+        }
+        if proseStart < rows.count {
+            result += tokenize(rows[proseStart...].joined(separator: "\n"), language: "markdown")
+        }
+        return result
+    }
+
+    private static func tokenize(_ source: String, language: String) -> [FileCodeLine] {
         let json: String?
         if Thread.isMainThread {
             json = editorTokenizer?.call(withArguments: [source, language])?.toString()
@@ -178,15 +264,14 @@ enum FileSourceSyntax {
     }
 
     static func plainLines(_ source: String, diff: Bool = false) -> [FileCodeLine] {
-        source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-            .components(separatedBy: "\n").map { line in
-                var role = FileSyntaxRole.plain
-                if diff {
-                    if line.hasPrefix("@@") || line.hasPrefix("+++ ") || line.hasPrefix("--- ") { role = .meta }
-                    else if line.hasPrefix("+") { role = .addition }
-                    else if line.hasPrefix("-") { role = .deletion }
-                }
-                return FileCodeLine(spans: [.init(text: line, role: role)])
+        physicalLines(source).map { line in
+            var role = FileSyntaxRole.plain
+            if diff {
+                if line.hasPrefix("@@") || line.hasPrefix("+++ ") || line.hasPrefix("--- ") { role = .meta }
+                else if line.hasPrefix("+") { role = .addition }
+                else if line.hasPrefix("-") { role = .deletion }
             }
+            return FileCodeLine(spans: [.init(text: String(line), role: role)])
+        }
     }
 }

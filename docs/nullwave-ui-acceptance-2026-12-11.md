@@ -693,3 +693,16 @@ Codex 会话的工作目录指向项目的 linked worktree 时，会话时间下
 | 状态刷新 | 后台 Git 扫描不阻塞界面。文件系统事件和应用重新激活会刷新工作区状态。 |
 
 运行 `tests/run-worktree-development.sh` 可复验 Git 状态和合并判定。运行 `tests/run-macos-tests.sh sidebar-launch` 可复验多目录历史查询；运行 `tests/run-macos-tests.sh codex-presentation` 可复验窗口中的文件夹点击和只读浏览。
+
+## 54. 文件浏览器的 Markdown 代码高亮
+
+在 macOS 窗口里打开同一份 README，分别检查阅读、源码和编辑模式下文本控件的实际颜色。Phosphor 和 Dracula 两个主题共六组检查均通过。
+
+| 验收项 | 操作与结果 |
+| --- | --- |
+| 代码配色 | Python、TypeScript 和 Swift 的关键字、字符串、数字、跨行注释按主题着色。行内代码使用主题强调色。 |
+| 语言识别 | `Py`、`python3`、`ts` 和带附加说明的语言标签均可识别。无标签的 Python 示例自动识别成功。未知语言与没有可高亮语法的 Shell 命令使用行内代码色。 |
+| 内容完整性 | 阅读模式隐藏成对的围栏，保留四个反引号内的三个反引号、代码空行和字面量。尚未闭合的 Swift 块也有高亮。源码和编辑模式保留原文。 |
+| 选区与链接 | 混用 CRLF、中文、表情和分页符时，选中代码仍对应原文件行号。相对链接可在项目文件区打开，跨标签切换可保留编辑草稿。 |
+
+复验命令为 `tests/run-macos-tests.sh file-resources`、`tests/run-macos-tests.sh file-preview` 和 `tests/run-macos-tests.sh conversation-inspector`。

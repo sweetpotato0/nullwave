@@ -20,7 +20,7 @@ enum MarkdownBlock<Inline: Equatable>: Equatable {
 }
 
 enum TerminalMarkdownParser {
-    private struct Fence {
+    struct Fence {
         let marker: Character
         let length: Int
         let language: String
@@ -212,7 +212,7 @@ enum TerminalMarkdownParser {
         return count >= 3
     }
 
-    private static func openingFence(in line: Substring) -> Fence? {
+    static func openingFence(in line: Substring) -> Fence? {
         let indentation = line.prefix { $0 == " " }.count
         guard indentation <= 3 else { return nil }
         let contents = line.dropFirst(indentation)
@@ -224,7 +224,7 @@ enum TerminalMarkdownParser {
         return Fence(marker: marker, length: length, language: language, indentation: indentation)
     }
 
-    private static func closesFence(_ line: Substring, with fence: Fence) -> Bool {
+    static func closesFence(_ line: Substring, with fence: Fence) -> Bool {
         let indentation = line.prefix { $0 == " " }.count
         guard indentation <= 3 else { return false }
         let contents = line.dropFirst(indentation)

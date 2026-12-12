@@ -180,7 +180,8 @@ struct FileDocumentView: NSViewRepresentable {
             let content: NSAttributedString
             let lineIndex: FileDocumentLines
             if mode == .markdown {
-                (content, lineIndex) = FileDocumentRendering.markdown(text, typography: typography, size: size, palette: palette)
+                (content, lineIndex) = FileDocumentRendering.markdown(text, typography: typography, size: size,
+                                                                      palette: palette, cached: lines)
             } else {
                 (content, lineIndex) = FileDocumentRendering.source(text, path: path, mode: mode, cached: lines,
                                                                      base: base, palette: palette)
@@ -257,20 +258,21 @@ struct FileDocumentView: NSViewRepresentable {
 }
 
 enum FileDocumentRendering {
-    static func source(_ text: String, path: String, mode: FileDocumentMode, cached: [FileCodeLine]?,
-                       base: [NSAttributedString.Key: Any], palette: FileSyntaxPalette) -> (NSAttributedString, FileDocumentLines) {
-        let source = text as NSString
-        var index = FileDocumentLines(source)
-        let highlighted = NSMutableAttributedString(string: text, attributes: base)
-        let tokens = cached ?? (mode == .diff ? FileSourceSyntax.plainLines(text, diff: true) : FileSourceSyntax.lines(for: text, path: path))
+    private struct SyntaxStyle {
+        let palette: FileSyntaxPalette
+        let italic: NSFont?
         var tints: [FileSyntaxRole: NSColor] = [:]
-        let italic = (base[.font] as? NSFont).map { NSFontManager.shared.convert($0, toHaveTrait: .italicFontMask) }
-        highlighted.beginEditing()
-        var offset = 0
-        for line in tokens {
+
+        init(palette: FileSyntaxPalette, font: NSFont?) {
+            self.palette = palette
+            italic = font.map { NSFontManager.shared.convert($0, toHaveTrait: .italicFontMask) }
+        }
+
+        mutating func apply(_ line: FileCodeLine, to highlighted: NSMutableAttributedString, at start: Int) {
+            var offset = start
             for span in line.spans {
                 let length = span.text.utf16.count
-                guard length <= source.length - offset else { break }
+                guard length <= highlighted.length - offset else { break }
                 if span.role != .plain && length > 0 {
                     let tint = tints[span.role] ?? NSColor(palette.color(for: span.role))
                     tints[span.role] = tint
@@ -280,8 +282,18 @@ enum FileDocumentRendering {
                 }
                 offset += length
             }
-            if offset < source.length, source.character(at: offset) == 13 { offset += 1 }
-            if offset < source.length, source.character(at: offset) == 10 { offset += 1 }
+        }
+    }
+
+    static func source(_ text: String, path: String, mode: FileDocumentMode, cached: [FileCodeLine]?,
+                       base: [NSAttributedString.Key: Any], palette: FileSyntaxPalette) -> (NSAttributedString, FileDocumentLines) {
+        var index = FileDocumentLines(text as NSString)
+        let highlighted = NSMutableAttributedString(string: text, attributes: base)
+        let tokens = cached ?? (mode == .diff ? FileSourceSyntax.plainLines(text, diff: true) : FileSourceSyntax.lines(for: text, path: path))
+        var syntax = SyntaxStyle(palette: palette, font: base[.font] as? NSFont)
+        highlighted.beginEditing()
+        for (line, start) in zip(tokens, index.starts) {
+            syntax.apply(line, to: highlighted, at: start)
         }
         highlighted.endEditing()
         if mode == .diff { index.sourceNumbers = diffSourceNumbers(tokens) }
@@ -318,22 +330,19 @@ enum FileDocumentRendering {
     static let blockDecoration = NSAttributedString.Key("Nullwave.FileMarkdownBlock")
 
     static func markdown(_ text: String, typography: TerminalTypography, size: CGFloat,
-                         palette: FileSyntaxPalette) -> (NSAttributedString, FileDocumentLines) {
+                         palette: FileSyntaxPalette, cached: [FileCodeLine]? = nil) -> (NSAttributedString, FileDocumentLines) {
         let output = NSMutableAttributedString()
         var numbers: [Int?] = []
-        var fence: Substring?
+        let tokens = cached ?? FileSourceSyntax.markdownLines(text)
+        var syntax = SyntaxStyle(palette: palette, font: typography.nsFont(size: size))
         var styles: [Int: [NSAttributedString.Key: Any]] = [:]
         let inlineMarkup = CharacterSet(charactersIn: "`*_[]<>~!&\\")
-        let sourceLines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: .newlines)
-        for (index, line) in sourceLines.enumerated() {
+        for (index, entry) in tokens.enumerated() {
+            if entry.markdownKind == .fence { continue }
+            let code = entry.markdownKind == .code
+            let line = entry.spans.map(\.text).joined()
+            if !code && line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
             var content = line[...]
-            let code = fence != nil
-            if let marker = fence {
-                if line.hasPrefix(marker) { fence = nil; continue }
-            } else {
-                if line.hasPrefix("```") || line.hasPrefix("~~~") { fence = line.prefix(3); continue }
-                if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
-            }
             let hashes = content.prefix(while: { $0 == "#" }).count
             let heading = !code && (1...6).contains(hashes) && content.dropFirst(hashes).first == " " ? hashes : 0
             let quoted = !code && line.hasPrefix("> ")
@@ -369,8 +378,14 @@ enum FileDocumentRendering {
                 output.append(NSAttributedString(string: "\n", attributes: separator))
             }
             numbers.append(index + 1)
+            if code {
+                let start = output.length
+                output.append(NSAttributedString(string: line, attributes: base))
+                syntax.apply(entry, to: output, at: start)
+                continue
+            }
             let value = String(content)
-            guard !code, value.rangeOfCharacter(from: inlineMarkup) != nil, let parsed = try? AttributedString(markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else {
+            guard value.rangeOfCharacter(from: inlineMarkup) != nil, let parsed = try? AttributedString(markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else {
                 output.append(NSAttributedString(string: value, attributes: base))
                 continue
             }
@@ -381,7 +396,10 @@ enum FileDocumentRendering {
                     if intent.contains(.emphasized) { traits.insert(.italicFontMask) }
                     if intent.contains(.stronglyEmphasized) { traits.insert(.boldFontMask) }
                     if intent.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-                    if intent.contains(.code) { attributes[.backgroundColor] = NSColor.white.withAlphaComponent(0.08) }
+                    if intent.contains(.code) {
+                        attributes[.foregroundColor] = NSColor(palette.green)
+                        attributes[.backgroundColor] = NSColor.white.withAlphaComponent(0.08)
+                    }
                 }
                 if !traits.isEmpty, let font = base[.font] as? NSFont { attributes[.font] = NSFontManager.shared.convert(font, toHaveTrait: traits) }
                 if let link = run.link { attributes[.link] = link; attributes[.foregroundColor] = NSColor(palette.blue) }
