@@ -788,6 +788,20 @@ private struct AgentActivityRow: View {
 /// Measures visual lines at the proposed width, including soft wraps and the blank line after Return.
 /// AppKit keeps the insertion point and marked text on the same layout as committed text.
 class NativeComposerInput: NSTextView {
+    private static let verticalPadding: CGFloat = 5
+
+    override var textContainerOrigin: NSPoint {
+        var origin = super.textContainerOrigin
+        guard let layoutManager, let textContainer, let viewport = enclosingScrollView?.contentSize else {
+            return origin
+        }
+        // TextKit includes spacing between lines, but no trailing gap below a single line.
+        // Shift the drawing and caret origin together without growing the scrollable document.
+        let height = layoutManager.usedRect(for: textContainer).height
+        origin.y = max(origin.y, ceil((viewport.height - height) / 2))
+        return origin
+    }
+
     var needsInitialFocus = false { didSet { requestInitialFocus() } }
     private var offeredInitialFocus = false
 
@@ -820,6 +834,9 @@ class NativeComposerInput: NSTextView {
 
     func sync(_ value: String, typography: TerminalTypography) {
         guard !hasMarkedText() else { return }
+        if applied == nil {
+            textContainerInset = NSSize(width: 0, height: Self.verticalPadding)
+        }
         let contentReplaced = string != value
         if contentReplaced {
             string = value
@@ -858,14 +875,11 @@ class NativeComposerInput: NSTextView {
             layout.addTextContainer(container)
             let visible = layout.glyphRange(forBoundingRect: NSRect(x: 0, y: 0, width: contentWidth, height: 180), in: container)
             let lines = layout.boundingRect(forGlyphRange: visible, in: container)
-            measuredHeight = max(type.lineHeight(size: type.pointSize), ceil(lines.maxY))
+            measuredHeight = ceil(lines.maxY)
             measuredWidth = contentWidth
             measuredText = text
         }
-        let expectedHeight = min(165, max(minimum, measuredHeight + 10))
-        // Set vertical padding for a short draft; long drafts scroll from the top.
-        let inset = max(5, floor((expectedHeight - measuredHeight) / 2))
-        if textContainerInset.height != inset { textContainerInset = NSSize(width: 0, height: inset) }
+        let expectedHeight = min(165, max(minimum, measuredHeight + 2 * Self.verticalPadding))
         return CGSize(width: width, height: expectedHeight)
     }
 }
@@ -984,7 +998,6 @@ private struct TerminalEditor: NSViewRepresentable {
         input.drawsBackground = false
         input.textColor = NSColor(TerminalInk.text)
         input.insertionPointColor = NSColor(TerminalInk.green)
-        input.textContainerInset = NSSize(width: 0, height: 0)
         input.textContainer?.lineFragmentPadding = 2
         input.isHorizontallyResizable = false
         input.isVerticallyResizable = true

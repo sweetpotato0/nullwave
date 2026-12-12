@@ -54,6 +54,9 @@ import WebKit
         }
     }
     static func run() async throws {
+        UserDefaults.standard.register(defaults: [
+            TerminalTypography.familyKey: "Monaco", TerminalTypography.sizeKey: 14.0, TerminalTypography.heightKey: 1.5
+        ])
         let stage = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let project = stage.appendingPathComponent("demo-project", isDirectory: true)
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
@@ -141,6 +144,57 @@ import WebKit
         try await wait("Native transcript must reach the top of the conversation") {
             nativeTranscriptFillsPane() && !bodyHasTitle()
         }
+        func composer(in view: NSView) -> NativeComposerInput? {
+            if view.isHiddenOrHasHiddenAncestor { return nil }
+            if let input = view as? NativeComposerInput { return input }
+            return view.subviews.lazy.compactMap { composer(in: $0) }.first
+        }
+        guard let input = composer(in: host), let scroll = input.enclosingScrollView else {
+            throw Failure(description: "Missing native composer")
+        }
+        win.makeFirstResponder(input)
+        func checkAlignment(_ state: String) throws {
+            host.layoutSubtreeIfNeeded()
+            guard let prompt = tree().first(where: { $0.label == "❯" }) else {
+                throw Failure(description: "Missing composer prompt")
+            }
+            let caret = input.firstRect(forCharacterRange: input.selectedRange(), actualRange: nil)
+            let delta = caret.midY - prompt.rect.midY
+            guard abs(delta) <= 1.5 else {
+                throw Failure(description: "Composer \(state) is off center by \(delta) pt")
+            }
+            print("PASS composer \(state) center offset \(delta) pt")
+        }
+        input.insertText("1111111111", replacementRange: input.selectedRange())
+        try await wait("Expected a send button after typing") { tree().contains { $0.label == "发送消息" } }
+        try checkAlignment("digits")
+        let singleLineHeight = scroll.bounds.height
+        let newline = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0,
+                                       windowNumber: win.windowNumber, context: nil, characters: "\r",
+                                       charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+        input.keyDown(with: newline)
+        try await wait("Shift-Return should grow the composer") {
+            input.string.hasSuffix("\n") && scroll.bounds.height > singleLineHeight
+        }
+        let viewport = win.convertToScreen(scroll.convert(scroll.bounds, to: nil))
+        let first = input.firstRect(forCharacterRange: NSRange(location: 0, length: 1), actualRange: nil)
+        let last = input.firstRect(forCharacterRange: input.selectedRange(), actualRange: nil)
+        guard first.midY > last.midY, viewport.contains(first), viewport.contains(last.origin) else {
+            throw Failure(description: "Shift-Return must keep both lines visible")
+        }
+        input.insertText(String(repeating: "换行", count: 300), replacementRange: input.selectedRange())
+        try await wait("Long drafts should wrap and scroll") {
+            scroll.bounds.height == 165 && input.frame.height > scroll.bounds.height
+        }
+        input.insertText("中文测试", replacementRange: NSRange(location: 0, length: input.string.utf16.count))
+        try await wait("Expected the original height after replacing a long draft") {
+            scroll.bounds.height == singleLineHeight
+        }
+        try checkAlignment("Chinese after wrapping")
+        input.selectAll(nil)
+        input.deleteBackward(nil)
+        try await wait("Expected the empty composer") { tree().contains { $0.label.hasPrefix("输入消息，") } }
+        try checkAlignment("empty caret")
         if CodexDesktopThread.url(for: work.session.threadID ?? "") != nil {
             try await wait("Native Codex action missing from the footer") {
                 tree().contains { $0.role == "AXButton" && $0.label.contains("在 Codex 中打开此会话") && $0.rect.midY < win.frame.midY }
