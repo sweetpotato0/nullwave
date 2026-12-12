@@ -3,6 +3,10 @@ if [[ -n ${WORKBENCH_HAD_ZDOTDIR-} ]]; then
 else
   unset ZDOTDIR
 fi
+# macOS /etc/zshrc sets its default while ZDOTDIR still points at the integration.
+if [[ ${HISTFILE-} == "$WORKBENCH_SHELL_INIT/.zsh_history" ]]; then
+  HISTFILE="${ZDOTDIR:-$HOME}/.zsh_history"
+fi
 [[ ! -r ${ZDOTDIR:-$HOME}/.zshrc ]] || source "${ZDOTDIR:-$HOME}/.zshrc"
 unset WORKBENCH_REAL_ZDOTDIR WORKBENCH_HAD_ZDOTDIR WORKBENCH_SHELL_INIT
 autoload -Uz add-zsh-hook
