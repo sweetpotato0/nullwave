@@ -61,6 +61,42 @@ struct WorktreeDevelopmentTests {
         ]
         let rolloutData = try JSONSerialization.data(withJSONObject: rolloutEvent)
         try (rolloutData + Data([10])).write(to: rolloutPath)
+        let recordedScript = "branch='feature/history'\nworktree='\(historyWorktree.path)'\ngit worktree add \"$worktree\" -b \"$branch\""
+        let liveCommandDirectories = WorktreeDevelopment.directories(
+            fromRecordedCommand: ["/bin/zsh", "-lc", recordedScript],
+            workingDirectory: WorktreeDevelopment.directory(fromRecordedPath: repository.absoluteString)
+        )
+        let relativeRecordedScript = "worktree='../project-worktree-history'\ngit worktree add \"$worktree\""
+        let relativeCommandDirectories = WorktreeDevelopment.directories(
+            fromRecordedCommand: ["/bin/zsh", "-lc", relativeRecordedScript],
+            workingDirectory: WorktreeDevelopment.directory(fromRecordedPath: repository.absoluteString)
+        )
+        precondition(liveCommandDirectories == [historyWorktree.standardizedFileURL],
+                     "live Codex command arrays should resolve shell variables and file URL working directories: \(liveCommandDirectories.map(\.path))")
+        precondition(relativeCommandDirectories == [historyWorktree.standardizedFileURL],
+                     "file URL working directories should resolve relative worktree targets")
+        print("PASS resolves live Codex command arrays and file URL working directories")
+        let commandExecutionEvent: [String: Any] = [
+            "type": "event_msg",
+            "payload": [
+                "type": "item_completed",
+                "item": [
+                    "type": "CommandExecution",
+                    "command": ["/bin/zsh", "-lc", recordedScript],
+                    "cwd": repository.absoluteString
+                ]
+            ]
+        ]
+        let commandExecutionData = try JSONSerialization.data(withJSONObject: commandExecutionEvent)
+        let commandExecutionRolloutPath = temporaryRoot.appendingPathComponent("command-execution-rollout.jsonl")
+        try (commandExecutionData + Data([10])).write(to: commandExecutionRolloutPath)
+        let commandExecutionRoots = WorktreeDevelopment.directories(fromRolloutPath: commandExecutionRolloutPath.path,
+                                                                     project: repository,
+                                                                     defaultWorkingDirectory: repository)
+        precondition(commandExecutionRoots == [historyWorktree.standardizedFileURL],
+                     "Codex command execution events should recover a variable-based worktree path")
+        print("PASS recovers a worktree from Codex CommandExecution history")
+
         let historyRoots = WorktreeDevelopment.directories(fromRolloutPath: rolloutPath.path, project: repository,
                                                             defaultWorkingDirectory: repository)
         precondition(historyRoots == [historyWorktree.standardizedFileURL],
@@ -70,7 +106,7 @@ struct WorktreeDevelopmentTests {
         let store = WorktreeDevelopmentStore()
         await store.refresh([WorktreeDevelopmentStore.ScanRequest(project: repository, sessions: [
             WorktreeDevelopmentStore.SessionDirectory(id: "history-session", directories: [repository],
-                                                      rolloutPath: rolloutPath.path, revision: 0)
+                                                      rolloutPath: commandExecutionRolloutPath.path, revision: 0)
         ])])
         precondition(store.snapshot(for: "history-session")?.root == historyWorktree.standardizedFileURL
                      && store.snapshot(for: "history-session")?.shouldShowFolder == true,

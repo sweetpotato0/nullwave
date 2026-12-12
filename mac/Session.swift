@@ -1209,14 +1209,12 @@ final class Session: ObservableObject {
     }
 
     private func recordWorktreeDirectories(from item: Object) {
-        guard ["commandExecution", "fileChange"].contains(item["type"] as? String ?? "") else { return }
+        guard ["commandexecution", "filechange"].contains((item["type"] as? String ?? "").lowercased()) else { return }
         var directories = [URL]()
-        let commandDirectory = (item["cwd"] as? String).map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let commandDirectory = (item["cwd"] as? String).map(WorktreeDevelopment.directory(fromRecordedPath:))
             ?? workingDirectory ?? projectURL
-        if let command = item["command"] as? String {
-            directories.append(contentsOf: WorktreeDevelopment.directories(fromCommand: command,
-                                                                           workingDirectory: commandDirectory))
-        }
+        directories.append(contentsOf: WorktreeDevelopment.directories(fromRecordedCommand: item["command"],
+                                                                       workingDirectory: commandDirectory))
         if let commandDirectory { directories.append(commandDirectory) }
         for change in item["changes"] as? [Object] ?? [] {
             guard let path = change["path"] as? String else { continue }

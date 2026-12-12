@@ -149,6 +149,14 @@ enum WorktreeDevelopment {
         return unique(directories)
     }
 
+    static func directories(fromRecordedCommand command: Any?, workingDirectory: URL?) -> [URL] {
+        unique(commandStrings(from: command).flatMap { directories(fromCommand: $0, workingDirectory: workingDirectory) })
+    }
+
+    static func directory(fromRecordedPath path: String) -> URL {
+        directoryURL(from: path)
+    }
+
     static func createsWorktree(fromCommand command: String) -> Bool {
         commandWordLists(command).contains { words in
             guard words.contains(where: { URL(fileURLWithPath: $0).lastPathComponent == "git" }) else { return false }
@@ -227,7 +235,7 @@ enum WorktreeDevelopment {
     }
 
     private static func commandWordLists(_ command: String) -> [[String]] {
-        let words = shellWords(command)
+        let words = expandedShellWords(shellWords(command))
         var results = [words]
         for index in words.indices where ["-c", "-lc", "-ilc"].contains(words[index]) {
             if index + 1 < words.count { results.append(contentsOf: commandWordLists(words[index + 1])) }
@@ -261,6 +269,75 @@ enum WorktreeDevelopment {
         return words
     }
 
+    private static func expandedShellWords(_ words: [String]) -> [String] {
+        var variables = [String: String]()
+        return words.map { word in
+            guard let separator = word.firstIndex(of: "=") else { return expandVariables(in: word, using: variables) }
+            let name = String(word[..<separator])
+            guard isShellIdentifier(name) else { return expandVariables(in: word, using: variables) }
+            let value = expandVariables(in: String(word[word.index(after: separator)...]), using: variables)
+            variables[name] = value
+            return "\(name)=\(value)"
+        }
+    }
+
+    private static func expandVariables(in value: String, using variables: [String: String]) -> String {
+        let characters = Array(value)
+        var expanded = ""
+        var index = 0
+        while index < characters.count {
+            guard characters[index] == "$", index + 1 < characters.count else {
+                expanded.append(characters[index])
+                index += 1
+                continue
+            }
+
+            let start = index
+            index += 1
+            let braced = characters[index] == "{"
+            if braced { index += 1 }
+            let nameStart = index
+            while index < characters.count,
+                  characters[index].isLetter || characters[index].isNumber || characters[index] == "_" {
+                index += 1
+            }
+            let name = String(characters[nameStart..<index])
+            if braced, index < characters.count, characters[index] == "}" { index += 1 }
+            guard !name.isEmpty, let replacement = variables[name] else {
+                expanded.append(contentsOf: characters[start..<index])
+                continue
+            }
+            expanded.append(replacement)
+        }
+        return expanded
+    }
+
+    private static func isShellIdentifier(_ value: String) -> Bool {
+        guard let first = value.first, first.isLetter || first == "_" else { return false }
+        return value.dropFirst().allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+    }
+
+    private static func commandStrings(from value: Any?) -> [String] {
+        if let command = value as? String, !command.isEmpty { return [command] }
+        guard let arguments = value as? [String], !arguments.isEmpty else { return [] }
+        let executable = URL(fileURLWithPath: arguments[0]).lastPathComponent.lowercased()
+        if ["sh", "bash", "zsh", "dash", "ksh"].contains(executable), arguments.count > 2,
+           let commandFlag = arguments.dropFirst().first(where: { ["-c", "-lc", "-ilc"].contains($0) }),
+           let flagIndex = arguments.firstIndex(of: commandFlag), flagIndex + 1 < arguments.count {
+            return [arguments[flagIndex + 1]]
+        }
+        return [arguments.map(quoteShellArgument).joined(separator: " ")]
+    }
+
+    private static func quoteShellArgument(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func directoryURL(from value: String) -> URL {
+        if let url = URL(string: value), url.isFileURL { return canonical(url) }
+        return canonical(URL(fileURLWithPath: value, isDirectory: true))
+    }
+
     private static func recordedCommands(from file: FileHandle, offset: UInt64) -> (commands: [RecordedCommand], offset: UInt64)? {
         try? file.seek(toOffset: offset)
         var buffer = Data()
@@ -269,16 +346,21 @@ enum WorktreeDevelopment {
         func consume(_ line: Data) {
             guard line.range(of: Data("custom_tool_call".utf8)) != nil
                     || line.range(of: Data("item_started".utf8)) != nil
-                    || line.range(of: Data("item_completed".utf8)) != nil else { return }
+                    || line.range(of: Data("item_completed".utf8)) != nil
+                    || line.range(of: Data("commandExecution".utf8)) != nil
+                    || line.range(of: Data("fileChange".utf8)) != nil
+                    || line.range(of: Data("CommandExecution".utf8)) != nil
+                    || line.range(of: Data("FileChange".utf8)) != nil else { return }
             guard let value = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                   let payload = value["payload"] as? [String: Any] else { return }
             if let item = payload["item"] as? [String: Any],
-               ["commandExecution", "fileChange"].contains(item["type"] as? String ?? "") {
-                let command = item["command"] as? String ?? ""
-                let cwd = (item["cwd"] as? String).map { URL(fileURLWithPath: $0, isDirectory: true) }
-                if !command.isEmpty { commands.append(RecordedCommand(command: command, workingDirectory: cwd)) }
+               ["commandexecution", "filechange"].contains((item["type"] as? String ?? "").lowercased()) {
+                let cwd = (item["cwd"] as? String).map(directoryURL(from:))
+                for command in commandStrings(from: item["command"]) {
+                    commands.append(RecordedCommand(command: command, workingDirectory: cwd))
+                }
             }
-            guard payload["type"] as? String == "custom_tool_call",
+            guard (payload["type"] as? String)?.lowercased() == "custom_tool_call",
                   let input = payload["input"] as? String else { return }
             for command in propertyValues(named: "cmd", in: input) {
                 commands.append(RecordedCommand(command: command, workingDirectory: nil))
