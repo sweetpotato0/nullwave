@@ -5,15 +5,15 @@ case "${1:-}" in
     conversation-inspector) tests=("$repo/tests/ConversationInspectorTests.swift") ;;
     child-polling) tests=("$repo/tests/ChildPollingTests.swift") ;;
     overview-scroll) tests=("$repo/tests/OverviewScrollTests.swift") ;;
-    composer-images) tests=("$repo/tests/ComposerImageTests.swift") ;;
-    transcript-images) tests=("$repo/tests/TranscriptImageTests.swift") ;;
     session-badge) tests=("$repo"/tests/*BadgeTests.swift) ;;
+    transcript-images) tests=("$repo/tests/TranscriptImageTests.swift") ;;
     file-resources) tests=("$repo/tests/FileResourceTests.swift") ;;
     file-preview) tests=("$repo/tests/FileSelectionTests.swift" "$repo/tests/FileImagePreviewTests.swift") ;;
+    composer-images) tests=("$repo/tests/ComposerImageTests.swift") ;;
     markdown-first-frame) tests=("$repo/tests/MarkdownFirstFrameTests.swift") ;;
     codex-presentation) tests=("$repo/tests/CodexPresentationTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
-    *) echo "Usage: $0 {conversation-inspector|child-polling|session-badge|overview-scroll|composer-images|transcript-images|file-resources|file-preview|markdown-first-frame|sidebar-launch|codex-presentation} [arguments ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {conversation-inspector|child-polling|overview-scroll|session-badge|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift
@@ -29,6 +29,15 @@ for file in "$repo"/mac/*.swift; do
     fi
 done
 executable="$stage/test"
+if [[ "$suite" == conversation-inspector ]]; then
+    contents="$stage/InspectorTests.app/Contents"
+    executable="$contents/MacOS/Nullwave"
+    mkdir -p "$contents/MacOS" "$stage/codex"
+    cp "$repo/mac/Info.plist" "$contents/Info.plist"
+    /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.inspector' "$contents/Info.plist"
+    ln -s Nullwave "$contents/MacOS/workbench-core"
+    export CODEX_HOME="$stage/codex"
+fi
 if [[ "$suite" == file-resources ]]; then
     contents="$stage/FileResourceTests.app/Contents"
     mkdir -p "$contents/MacOS" "$contents/Resources"
@@ -43,15 +52,6 @@ if [[ "$suite" == child-polling ]]; then
     cp "$repo/mac/Info.plist" "$contents/Info.plist"
     /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.child-polling' "$contents/Info.plist"
     ln -s Nullwave "$contents/MacOS/workbench-core"
-fi
-if [[ "$suite" == conversation-inspector ]]; then
-    contents="$stage/InspectorTests.app/Contents"
-    executable="$contents/MacOS/Nullwave"
-    mkdir -p "$contents/MacOS" "$stage/codex"
-    cp "$repo/mac/Info.plist" "$contents/Info.plist"
-    /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.inspector' "$contents/Info.plist"
-    ln -s Nullwave "$contents/MacOS/workbench-core"
-    export CODEX_HOME="$stage/codex"
 fi
 if [[ "$suite" == codex-presentation ]]; then
     contents="$stage/PresentationTests.app/Contents"

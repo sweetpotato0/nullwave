@@ -302,9 +302,9 @@ struct OneTerminal: View {
                             Text("输入第一条消息…").font(typography.font(size: pointSize))
                                 .foregroundStyle(TerminalInk.subtle).allowsHitTesting(false)
                         }
-                        TerminalEditor(text: text, enabled: enabled && workspace.canOpenThread,
+                        TerminalEditor(text: text, enabled: enabled,
                                        completion: launchCompletion, session: workspace.browser,
-                                       initialFocus: false, enableSuggestions: false, submit: send)
+                                       enableSuggestions: false, submit: send)
                     }
                     Button(action: send) {
                         Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold))
@@ -348,6 +348,7 @@ private struct LiveTerminal: View {
     let canOpenThread: Bool
     @State private var follow = true
     @State private var showPrompts = false
+    @State private var pendingSubmit: String?
     @StateObject private var skillCompletion = TerminalSkillCompletion()
     @Environment(\.isEnabled) private var enabled
 
@@ -356,7 +357,10 @@ private struct LiveTerminal: View {
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: max(8, pointSize * 0.60 + typography.lineSpacing(size: pointSize))) {
-                        if session.messages.isEmpty && session.errorMessage == nil && !session.isReadOnly {
+                        if session.messages.isEmpty && session.errorMessage == nil && session.isResumingHistory {
+                            HistoryLoadingRow(projectName: session.projectURL?.lastPathComponent)
+                                .accessibilityIdentifier("history-loading-placeholder")
+                        } else if session.messages.isEmpty && session.errorMessage == nil && !session.isReadOnly {
                             VStack(alignment: .leading, spacing: 12) {
                                 HStack(spacing: 12) {
                                     SignalDisplay(animate: false).frame(width: 100, height: 61)
@@ -372,7 +376,7 @@ private struct LiveTerminal: View {
                                 }
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 9)
                         }
-                        ForEach(TranscriptRow.project(session.messages)) { row in
+                        ForEach(session.transcriptRows) { row in
                             switch row {
                             case .message(let message): TerminalItem(message: message)
                             case .commands(let commands): CommandSummaryRow(messages: commands)
@@ -502,6 +506,14 @@ private struct LiveTerminal: View {
         .background { BackdropWindowObserver { session.setTranscriptVisible($0) } }
         .onDisappear { session.setTranscriptVisible(false); skillCompletion.invalidate() }
         .onChange(of: enabled) { active in if !active { skillCompletion.dismiss() } }
+        .onChange(of: draft) { edited in
+            if edited != pendingSubmit { pendingSubmit = nil }
+        }
+        .onChange(of: session.canSend) { ready in
+            guard ready, let submitted = pendingSubmit else { return }
+            pendingSubmit = nil
+            if draft == submitted { send() }
+        }
     }
 
     @ViewBuilder private var composerHints: some View {
@@ -537,7 +549,7 @@ private struct LiveTerminal: View {
                             .font(typography.font(size: pointSize)).padding(.leading, 2)
                             .allowsHitTesting(false)
                     }
-                    TerminalEditor(text: $draft, enabled: enabled && session.threadID != nil,
+                    TerminalEditor(text: $draft, enabled: enabled && !session.isReadOnly,
                                    completion: skillCompletion, session: session, submit: send)
                 }
                 if session.phase == .running || session.phase == .waiting {
@@ -560,7 +572,13 @@ private struct LiveTerminal: View {
     private func send() {
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = session.imageDraft.images
-        guard session.canSend, session.imageDraft.preparing == 0, !prompt.isEmpty || !images.isEmpty else { return }
+        guard session.imageDraft.preparing == 0, !prompt.isEmpty || !images.isEmpty else { return }
+        guard session.canSend else {
+            if session.threadID == nil && (session.phase == .idle || session.phase == .connecting) {
+                pendingSubmit = draft
+            }
+            return
+        }
         if images.isEmpty, skillCompletion.submitCommand(prompt, session: session) { return }
         session.send(prompt, skills: SkillMention.referencedSkills(in: prompt, chosen: session.draftSkillSelections),
                      mentions: ComposerFileReference.mentions(in: prompt, selected: session.draftAppSelections), images: images)
@@ -611,6 +629,40 @@ private struct TerminalError: View {
         }
         .font(typography.font(size: pointSize * 0.84)).foregroundStyle(TerminalInk.pink)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct HistoryLoadingRow: View {
+    @Environment(\.nativeTerminalType) private var typography
+    let projectName: String?
+
+    var body: some View {
+        HStack(spacing: 11) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(TerminalInk.cyan)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("正在恢复会话")
+                    .font(typography.font(size: typography.pointSize, weight: .semibold))
+                    .foregroundStyle(TerminalInk.text)
+                    .accessibilityIdentifier("history-loading-title")
+                if let projectName {
+                    Text(verbatim: projectName)
+                        .font(typography.font(size: typography.pointSize * 0.78))
+                        .foregroundStyle(TerminalInk.subtle)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(TerminalInk.input, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(TerminalInk.line.opacity(0.8), lineWidth: 1)
+        }
     }
 }
 
@@ -736,8 +788,21 @@ private struct AgentActivityRow: View {
 /// Measures visual lines at the proposed width, including soft wraps and the blank line after Return.
 /// AppKit keeps the insertion point and marked text on the same layout as committed text.
 class NativeComposerInput: NSTextView {
+    var needsInitialFocus = false { didSet { requestInitialFocus() } }
+    private var offeredInitialFocus = false
+
+    private func requestInitialFocus() {
+        guard needsInitialFocus, !offeredInitialFocus, let window else { return }
+        offeredInitialFocus = true
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window, self.window === window, self.isEditable,
+                  !self.isHiddenOrHasHiddenAncestor else { return }
+            window.makeFirstResponder(self)
+        }
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        requestInitialFocus()
         let center = NotificationCenter.default, name = Notification.Name("nullwave.focusConsole")
         center.removeObserver(self, name: name, object: nil)
         if window != nil { center.addObserver(self, selector: #selector(focusFromWorkspace), name: name, object: nil) }
@@ -836,10 +901,13 @@ private struct TerminalEditor: NSViewRepresentable {
             // Let the input method consume selection, conversion and cancellation before terminal shortcuts.
             guard isEditable, !hasMarkedText() else { super.keyDown(with: event); return }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let isReturn = event.keyCode == 36 || event.keyCode == 76
+                || event.characters == "\r" || event.characters == "\n"
             if flags.intersection([.command, .option, .control, .shift]).isEmpty,
                commandKey?(event.keyCode) == true { return }
-            if flags.intersection([.command, .option, .control]).isEmpty, modalKey?(event, self) == true { return }
-            if event.keyCode == 36 || event.keyCode == 76 {
+            if !isReturn, flags.intersection([.command, .option, .control]).isEmpty,
+               modalKey?(event, self) == true { return }
+            if isReturn {
                 if !flags.contains(.shift) && !flags.contains(.option) && !flags.contains(.control) {
                     if UserDefaults.standard.bool(forKey: "oneComposerCommandReturn") && !flags.contains(.command) { insertNewline(nil) }
                     else { send?() }
@@ -868,7 +936,7 @@ private struct TerminalEditor: NSViewRepresentable {
             let body = line.dropFirst(indentation.count)
             guard let dot = body.firstIndex(of: "."), dot > body.startIndex else { return nil }
             let digits = body[..<dot]
-            guard digits.allSatisfy(\.isNumber), let number = Int(digits) else { return nil }
+            guard digits.allSatisfy(\.isNumber), let number = Int(digits), number < Int.max else { return nil }
             let afterDot = body.index(after: dot)..<body.endIndex
             guard let first = body[afterDot].first, first == " " || first == "\t" else { return nil }
             return "\n" + String(indentation) + "\(number + 1). "
@@ -877,7 +945,6 @@ private struct TerminalEditor: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var owner: TerminalEditor
-        var offeredFocus = false
         init(_ owner: TerminalEditor) { self.owner = owner }
         func textDidChange(_ notification: Notification) {
             guard let input = notification.object as? NSTextView else { return }
@@ -972,22 +1039,15 @@ private struct TerminalEditor: NSViewRepresentable {
                 completion.update(editor: input, session: session)
             }
         }
-        if enabled, initialFocus, !context.coordinator.offeredFocus, let window = input.window {
-            context.coordinator.offeredFocus = true
-            DispatchQueue.main.async { [weak window, weak input] in
-                guard let input, input.window === window else { return }
-                window?.makeFirstResponder(input)
-            }
-        }
+        input.needsInitialFocus = enabled && initialFocus
     }
 }
 
 struct OneMatrix: View {
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var workspace: Workspace
-    let onSelect: (UUID) -> Void
+    let onSelect: (Workspace, SidebarEntry) -> Void
     let onNew: () -> Void
-    let onReturn: () -> Void
 
     var body: some View {
         let groups = shelf.projects.filter { !$0.slots.isEmpty || !$0.history.isEmpty }
@@ -995,59 +1055,58 @@ struct OneMatrix: View {
             let liveIDs = Set(owner.slots.compactMap(\.nativeID))
             return total + owner.slots.count + owner.history.filter { !liveIDs.contains($0.id) }.count
         }
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("会话总览").font(.system(size: 30, weight: .bold)).tracking(-1.2)
-                    Text(String(count)).font(.system(size: 22, design: .monospaced)).foregroundStyle(TerminalInk.green)
-                    Spacer()
-                }
-                if groups.isEmpty {
-                    SignalDisplay(animate: false).frame(height: 120)
-                    Text("暂无已打开的会话").font(.system(size: 15)).foregroundStyle(TerminalInk.subtle)
-                }
-                ForEach(groups, id: \.projectURL) { owner in
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack(spacing: 7) {
-                            Image(systemName: "folder")
-                            Text(owner.projectURL?.lastPathComponent ?? "本地项目")
-                            if let branch = shelf.branch(for: owner) {
-                                Text(branch).font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(TerminalInk.subtle)
-                            }
-                        }.font(.system(size: 14, weight: .semibold)).padding(.bottom, 12)
-                        Rectangle().fill(TerminalInk.line).frame(height: 1)
-                        let liveIDs = Set(owner.slots.compactMap(\.nativeID))
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 430, maximum: 680), spacing: 24)], spacing: 24) {
-                            ForEach(owner.slots) { slot in
-                                MatrixChannel(slot: slot, phase: slot.phase, state: slot.activityStatusText,
-                                              selected: owner === workspace && slot.id == workspace.selectedID) {
-                                    shelf.activate(owner)
-                                    onSelect(slot.id)
+        GeometryReader { viewport in
+            let columnCount = viewport.size.width >= 760 ? 2 : 1
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("会话总览").font(.system(size: 30, weight: .bold)).tracking(-1.2)
+                        Text(String(count)).font(.system(size: 22, design: .monospaced)).foregroundStyle(TerminalInk.green)
+                        Spacer()
+                    }
+                    if groups.isEmpty {
+                        SignalDisplay(animate: false).frame(height: 120)
+                        Text("暂无已打开的会话").font(.system(size: 15)).foregroundStyle(TerminalInk.subtle)
+                    }
+                    ForEach(groups, id: \.projectURL) { owner in
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 7) {
+                                Image(systemName: "folder")
+                                Text(owner.projectURL?.lastPathComponent ?? "本地项目")
+                                if let branch = shelf.branch(for: owner) {
+                                    Text(branch).font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(TerminalInk.subtle)
                                 }
-                            }
-                            ForEach(owner.history.filter { !liveIDs.contains($0.id) }) { thread in
-                                MatrixHistoryChannel(thread: thread, title: owner.displayTitle(for: thread)) {
-                                    shelf.activate(owner)
-                                    owner.resumeThread(thread.id)
-                                    onReturn()
+                            }.font(.system(size: 14, weight: .semibold)).padding(.bottom, 12)
+                            Rectangle().fill(TerminalInk.line).frame(height: 1)
+                            let liveIDs = Set(owner.slots.compactMap(\.nativeID))
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 30), count: columnCount), spacing: 32) {
+                                ForEach(owner.slots) { slot in
+                                    MatrixChannel(slot: slot, ownerID: ObjectIdentifier(owner), selected: owner === workspace && slot.id == workspace.selectedID) {
+                                        onSelect(owner, .live(slot))
+                                    }.equatable()
                                 }
-                            }
+                                ForEach(owner.history.filter { !liveIDs.contains($0.id) }) { thread in
+                                    MatrixHistoryChannel(thread: thread, title: owner.displayTitle(for: thread), ownerID: ObjectIdentifier(owner)) {
+                                        onSelect(owner, .saved(thread))
+                                    }.equatable()
+                                }
+                            }.padding(.top, 26)
                         }
                     }
-                }
-                Button(action: onNew) {
-                    HStack(spacing: 7) {
-                        OneToolGlyph(tool: .codex, size: 16)
-                        Text("新建 Codex 会话").font(.system(size: 13, weight: .semibold))
+                    Button(action: onNew) {
+                        HStack(spacing: 7) {
+                            OneToolGlyph(tool: .codex, size: 16)
+                            Text("新建 Codex 会话").font(.system(size: 13, weight: .semibold))
+                        }
+                            .padding(.horizontal, 12).frame(height: 35)
                     }
-                        .padding(.horizontal, 12).frame(height: 35)
+                    .buttonStyle(SignalLaunchStyle())
                 }
-                .buttonStyle(SignalLaunchStyle()).disabled(!workspace.canOpenThread)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 26).padding(.vertical, 24)
-        }.foregroundStyle(TerminalInk.text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 26).padding(.vertical, 24)
+            }.foregroundStyle(TerminalInk.text)
+        }
     }
 }
 
@@ -1063,11 +1122,21 @@ private struct MatrixModeLabel: View {
     }
 }
 
-private struct MatrixHistoryChannel: View {
+private struct MatrixHistoryChannel: View, Equatable {
     let thread: SessionThread
     let title: String
+    let ownerID: ObjectIdentifier
     let open: () -> Void
     @State private var hovered = false
+    @State private var isVisible = false
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.thread.id == rhs.thread.id
+            && lhs.title == rhs.title
+            && lhs.ownerID == rhs.ownerID
+            && lhs.thread.updatedAt == rhs.thread.updatedAt
+            && lhs.thread.model == rhs.thread.model
+    }
 
     private var tilt: Double {
         let value = abs(thread.id.hashValue % 5) - 2
@@ -1099,9 +1168,9 @@ private struct MatrixHistoryChannel: View {
                 }
             }
             .padding(16)
-            .frame(minHeight: 304, alignment: .topLeading)
+            .frame(minHeight: 340, alignment: .topLeading)
             .background(TerminalInk.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(MatrixOrbit(tint: TerminalInk.subtle, phase: hovered ? 0.8 : 0.28)
+            .overlay(MatrixOrbit(tint: TerminalInk.subtle, phase: hovered ? 0.8 : 0.28, isVisible: isVisible)
                 .padding(-5).allowsHitTesting(false))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(hovered ? TerminalInk.text.opacity(0.65) : TerminalInk.line, lineWidth: hovered ? 1.1 : 0.8))
@@ -1110,34 +1179,46 @@ private struct MatrixHistoryChannel: View {
             .scaleEffect(hovered ? 1.015 : 1)
             .contentShape(Rectangle())
         }
-        .buttonStyle(MatrixCardPressStyle())
+        .buttonStyle(StationInteraction(tint: TerminalInk.subtle, radius: 14))
         .accessibilityLabel("打开 " + CodexPresentation.workbench.label + " 历史会话 " + title)
         .onHover { hovered = $0 }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
     }
 }
 
-private struct MatrixChannel: View {
+private struct MatrixChannel: View, Equatable {
     let slot: WorkspaceSlot
-    let phase: SessionPhase
-    let state: String
+    let ownerID: ObjectIdentifier
     let selected: Bool
     let open: () -> Void
+    private let renderKey: MatrixChannelKey
     @State private var hovered = false
+    @State private var isVisible = false
+
+    @MainActor init(slot: WorkspaceSlot, ownerID: ObjectIdentifier, selected: Bool, open: @escaping () -> Void) {
+        self.slot = slot
+        self.ownerID = ownerID
+        self.selected = selected
+        self.open = open
+        renderKey = MatrixChannelKey(slot: slot, ownerID: ownerID, selected: selected)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.renderKey == rhs.renderKey
+    }
 
     private var tilt: Double {
         let value = abs(slot.id.uuidString.hashValue % 5) - 2
         return Double(value) * 0.65
     }
 
-    private var tint: Color { phase.terminalTint }
+    private var state: String {
+        renderKey.state
+    }
 
-    private var latest: String? {
-        if let tty = slot.terminal {
-            let lines = tty.preview.suffix(1700).split(whereSeparator: \.isNewline)
-            return lines.suffix(2).joined(separator: "  ")
-        }
-        return slot.claude?.approval?.name ?? slot.session.approval?.title ??
-            slot.session.errorMessage ?? slot.messages.last?.text
+    private var tint: Color {
+        renderKey.phase.terminalTint
     }
 
     var body: some View {
@@ -1146,28 +1227,28 @@ private struct MatrixChannel: View {
             VStack(alignment: .leading, spacing: 13) {
                 HStack(spacing: 9) {
                     OneToolGlyph(tool: slot.tool, size: 22, tint: presentation?.tint)
-                    Text(slot.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                    Text(renderKey.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                     Spacer(minLength: 4)
                     if let presentation {
                         MatrixModeLabel(presentation: presentation)
                     }
                     Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
                 }
-                MatrixTranscriptPreview(slot: slot, tint: tint)
+                MatrixTranscriptPreview(slot: slot, messages: renderKey.messages, terminalOutput: renderKey.terminalPreview, tint: tint)
                 Spacer(minLength: 3)
                 HStack(spacing: 7) {
-                    SessionStatusMark(phase: phase, tint: tint, dotSize: 5)
+                    SessionStatusMark(phase: renderKey.phase, tint: tint, dotSize: 5)
                     Text(state).font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(tint)
                     Spacer()
-                    if let model = slot.claude?.model ?? slot.session.model {
+                    if let model = renderKey.model {
                         Text(model).font(.system(size: 10, design: .monospaced)).foregroundStyle(TerminalInk.subtle).lineLimit(1)
                     }
                 }
             }
             .padding(16)
-            .frame(minHeight: 304, alignment: .topLeading)
+            .frame(minHeight: 340, alignment: .topLeading)
             .background(TerminalInk.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(MatrixOrbit(tint: tint, phase: selected ? 1 : hovered ? 0.72 : 0.2)
+            .overlay(MatrixOrbit(tint: tint, phase: selected ? 1 : hovered ? 0.72 : 0.2, isVisible: isVisible)
                 .padding(-5).allowsHitTesting(false))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(selected ? tint.opacity(0.9) : hovered ? tint.opacity(0.65) : TerminalInk.line,
@@ -1177,14 +1258,138 @@ private struct MatrixChannel: View {
             .scaleEffect(hovered ? 1.015 : 1)
             .contentShape(Rectangle())
         }
-        .buttonStyle(MatrixCardPressStyle())
+        .buttonStyle(StationInteraction(tint: tint, radius: 14))
+        .accessibilityLabel((presentation.map { "打开 " + $0.label + " 会话 " } ?? "打开会话 ") + slot.title)
         .accessibilityIdentifier("overview-session-" + slot.id.uuidString)
         .accessibilityValue(state)
         .onAppear { slot.session.loadRestoredPreview() }
-        .accessibilityLabel((presentation.map { "打开 " + $0.label + " 会话 " } ?? "打开会话 ") + slot.title)
         .onHover { hovered = $0 }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
     }
 
+}
+
+private struct MatrixChannelKey: Equatable {
+    let id: UUID
+    let ownerID: ObjectIdentifier
+    let title: String
+    let tool: WorkbenchTool
+    let state: String
+    let phase: SessionPhase
+    let messages: [SessionMessage]
+    private let messageKeys: [MatrixPreviewMessageKey]
+    let terminalPreview: String?
+    let model: String?
+    let selected: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id
+            && lhs.ownerID == rhs.ownerID
+            && lhs.title == rhs.title
+            && lhs.tool == rhs.tool
+            && lhs.state == rhs.state
+            && lhs.phase == rhs.phase
+            && lhs.messageKeys == rhs.messageKeys
+            && lhs.terminalPreview == rhs.terminalPreview
+            && lhs.model == rhs.model
+            && lhs.selected == rhs.selected
+    }
+
+    @MainActor init(slot: WorkspaceSlot, ownerID: ObjectIdentifier, selected: Bool) {
+        id = slot.id
+        self.ownerID = ownerID
+        title = String(slot.title.prefix(256))
+        tool = slot.tool
+        state = slot.activityStatusText
+        phase = slot.phase
+        let sourceMessages = Array(slot.messages.suffix(5))
+        messages = Self.previewMessages(sourceMessages)
+        messageKeys = sourceMessages.map(MatrixPreviewMessageKey.init)
+        terminalPreview = slot.terminal.map { String($0.preview.suffix(3000)) }
+        model = (slot.claude?.model ?? slot.session.model).map { String($0.prefix(128)) }
+        self.selected = selected
+    }
+
+    private static func previewMessages(_ source: [SessionMessage]) -> [SessionMessage] {
+        source.map { sourceMessage in
+            var message = MatrixPreviewImage.excerpt(sourceMessage)
+            message.text = String(message.text.prefix(1400))
+            message.images = Array(message.images.prefix(4))
+            if var activity = message.activity {
+                activity.context = activity.context.isEmpty ? "" : "…"
+                activity.output = String(activity.output.suffix(512))
+                activity.agentTargets = Array(activity.agentTargets.prefix(4)).map {
+                    AgentThreadTarget(id: MatrixPreviewMessageKey.bounded($0.id, limit: 128),
+                                      path: MatrixPreviewMessageKey.bounded($0.path, limit: 256))
+                }
+                if let command = activity.command {
+                    activity.command = MatrixPreviewMessageKey.previewCommand(command)
+                }
+                message.activity = activity
+            }
+            return message
+        }
+    }
+}
+
+private struct MatrixPreviewMessageKey: Equatable {
+    let id: String
+    let role: String
+    let text: String
+    let imageCount: Int
+    let imageHashes: [Int]
+    let activityStatus: String?
+    let activityContextPresent: Bool
+    let activityOutput: String?
+    let activityExitCode: Int?
+    let commandSamples: [String]?
+    let commandExploresFiles: Bool?
+    let commandUserInitiated: Bool?
+    let agentTargetPaths: [String]
+
+    init(_ message: SessionMessage) {
+        id = Self.bounded(message.id, limit: 128)
+        role = Self.bounded(message.role, limit: 64)
+        text = String(MatrixPreviewImage.excerpt(message).text.prefix(1400))
+        imageCount = message.images.count
+        imageHashes = Array(message.images.prefix(4)).map(\.hashValue)
+        activityStatus = message.activity?.status
+        activityContextPresent = message.activity?.context.isEmpty == false
+        activityOutput = message.activity.map { String($0.output.suffix(512)) }
+        activityExitCode = message.activity?.exitCode
+        commandSamples = message.activity?.command.map {
+            [Self.bounded($0.raw, limit: 256), Self.bounded($0.display, limit: 256)]
+        }
+        commandExploresFiles = message.activity?.command?.exploresFiles
+        commandUserInitiated = message.activity?.command?.userInitiated
+        agentTargetPaths = Array(message.activity?.agentTargets.prefix(4).map {
+            Self.bounded($0.path, limit: 256)
+        } ?? [])
+    }
+
+    static func bounded(_ value: String, limit: Int) -> String {
+        let leading = String(value.prefix(limit + 1))
+        guard leading.count > limit else { return leading }
+        let headLength = limit / 2
+        let tailLength = limit - headLength - 1
+        return String(leading.prefix(headLength)) + "…" + String(value.suffix(tailLength))
+    }
+
+    static func previewCommand(_ command: CommandExecutionInfo) -> CommandExecutionInfo {
+        let raw = bounded(command.raw, limit: 256)
+        let display = bounded(command.display, limit: 256)
+        let differs = raw != display
+        let storedRaw = differs ? "/bin/sh -c 'preview'" : display
+        let actionType = command.exploresFiles ? "read" : "execute"
+        let action: [String: Any] = ["type": actionType, "command": display]
+        let item: [String: Any] = [
+            "command": storedRaw,
+            "source": command.userInitiated ? "userShell" : "agent",
+            "commandActions": [action]
+        ]
+        return CommandExecutionInfo(item: item, turn: String(command.turn.prefix(128)), previous: nil)
+    }
 }
 
 /// A compact transcript that uses the same message renderer as the active
@@ -1192,13 +1397,17 @@ private struct MatrixChannel: View {
 /// size, so user, assistant, tool and error colors remain identical.
 private struct MatrixTranscriptPreview: View {
     let slot: WorkspaceSlot?
+    let transcriptMessages: [SessionMessage]
+    let terminalOutput: String?
     let history: SessionThread?
     let title: String?
     let tint: Color
     @OneTypographyPreference private var typography
 
-    init(slot: WorkspaceSlot, tint: Color) {
+    init(slot: WorkspaceSlot, messages: [SessionMessage], terminalOutput: String?, tint: Color) {
         self.slot = slot
+        self.transcriptMessages = messages
+        self.terminalOutput = terminalOutput
         self.history = nil
         self.title = nil
         self.tint = tint
@@ -1206,22 +1415,22 @@ private struct MatrixTranscriptPreview: View {
 
     init(history: SessionThread, title: String, tint: Color) {
         self.slot = nil
+        self.transcriptMessages = []
+        self.terminalOutput = nil
         self.history = history
         self.title = title
         self.tint = tint
     }
 
     private var previewTypography: TerminalTypography {
-        TerminalTypography(family: typography.family, size: min(12, max(10, typography.pointSize * 0.64)), lineHeight: 1.08)
-    }
-
-    private var transcriptMessages: [SessionMessage] {
-        Array((slot?.messages ?? []).suffix(5))
+        let size = min(12, max(10, typography.pointSize * 0.64))
+        return TerminalTypography(family: typography.family, size: size, lineHeight: typography.heightMultiplier,
+                                  weight: typography.fontWeight, tracking: typography.tracking * size / typography.pointSize)
     }
 
     private var terminalLines: [String] {
-        guard let preview = slot?.terminal?.preview else { return [] }
-        return preview.split(whereSeparator: \.isNewline)
+        guard let preview = terminalOutput else { return [] }
+        return preview.suffix(3000).split(whereSeparator: \.isNewline)
             .suffix(8)
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -1241,8 +1450,8 @@ private struct MatrixTranscriptPreview: View {
             if !transcriptMessages.isEmpty {
                 GeometryReader { box in
                     MatrixPreviewImage(messages: transcriptMessages.map(MatrixPreviewImage.excerpt), width: box.size.width,
-                                       height: 196, typography: previewTypography, directory: slot?.claude?.projectURL ?? slot?.session.projectURL)
-                }.frame(height: 196)
+                                       height: 224, typography: previewTypography, directory: slot?.claude?.projectURL ?? slot?.session.projectURL)
+                }.frame(height: 224)
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     if !terminalLines.isEmpty {
@@ -1275,7 +1484,7 @@ private struct MatrixTranscriptPreview: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: 196, alignment: .topLeading)
+                .frame(height: 224, alignment: .topLeading)
                 .clipped()
             }
         }
@@ -1284,11 +1493,5 @@ private struct MatrixTranscriptPreview: View {
         .background(TerminalInk.input.opacity(0.42), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(TerminalInk.line.opacity(0.82)))
         .allowsHitTesting(false)
-    }
-}
-
-private struct MatrixCardPressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.opacity(configuration.isPressed ? 0.78 : 1)
     }
 }

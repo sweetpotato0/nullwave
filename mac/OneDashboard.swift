@@ -86,9 +86,166 @@ struct LogSummary {
 }
 
 private struct LogCacheEntry {
-    let size: Int
+    let revision: UInt64
+    let identity: FileIdentity
+    let size: UInt64
     let modified: Date
+    let scanner: RolloutScanner
     let value: LogSummary
+}
+
+private struct FileIdentity: Equatable {
+    let device: UInt64?
+    let inode: UInt64?
+
+    init(_ attributes: [FileAttributeKey: Any]) {
+        device = (attributes[.systemNumber] as? NSNumber)?.uint64Value
+        inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
+    }
+
+    var isStable: Bool { device != nil && inode != nil }
+}
+
+private struct RolloutScanner {
+    private static let eventMarkers = ["token_count", "turn_context", "task_started", "session_meta"].map { Data($0.utf8) }
+    private(set) var offset: UInt64 = 0
+    private var currentModel = "未标记模型"
+    private var previous: SessionUsage?
+    private var previousTurn: String?
+    private var summary = LogSummary()
+    private var inOwnSegment: Bool
+    private var buffer = Data()
+    private var dropping = false
+    private(set) var tail = Data()
+
+    init(thread: SessionThread) {
+        inOwnSegment = thread.forkedFromID == nil
+        if !inOwnSegment { summary.hasUsageGap = true }
+    }
+
+    mutating func append(_ chunk: Data, thread: SessionThread, precise: ISO8601DateFormatter,
+                         seconds: ISO8601DateFormatter, calendar: Calendar) {
+        if chunk.count >= 256 {
+            tail = Data(chunk.suffix(256))
+        } else {
+            tail = Data(tail.suffix(256 - chunk.count)) + chunk
+        }
+        var start = chunk.startIndex
+        while start < chunk.endIndex {
+            let end = chunk[start...].firstIndex(of: 10) ?? chunk.endIndex
+            if !dropping {
+                if buffer.count + end - start <= 2 * 1024 * 1024 {
+                    buffer.append(chunk[start..<end])
+                } else {
+                    buffer.removeAll(keepingCapacity: false)
+                    dropping = true
+                }
+            }
+            guard end != chunk.endIndex else { break }
+            if !dropping { process(buffer[...], thread: thread, precise: precise, seconds: seconds, calendar: calendar) }
+            buffer.removeAll(keepingCapacity: true)
+            dropping = false
+            start = chunk.index(after: end)
+        }
+        offset += UInt64(chunk.count)
+    }
+
+    mutating func discardScratchBuffer() {
+        if buffer.isEmpty { buffer = Data() }
+    }
+
+    func snapshot(thread: SessionThread, precise: ISO8601DateFormatter,
+                  seconds: ISO8601DateFormatter, calendar: Calendar) -> LogSummary {
+        guard !dropping, !buffer.isEmpty else { return summary }
+        var preview = self
+        preview.process(buffer[...], thread: thread, precise: precise, seconds: seconds, calendar: calendar)
+        return preview.summary
+    }
+
+    func matchesTail(in handle: FileHandle) throws -> Bool {
+        guard !tail.isEmpty else { return true }
+        try handle.seek(toOffset: offset - UInt64(tail.count))
+        return try handle.read(upToCount: tail.count) == tail
+    }
+
+    private mutating func process(_ row: Data.SubSequence, thread: SessionThread,
+                                  precise: ISO8601DateFormatter, seconds: ISO8601DateFormatter,
+                                  calendar: Calendar) {
+        guard Self.eventMarkers.contains(where: { row.range(of: $0) != nil }),
+              let obj = try? JSONSerialization.jsonObject(with: row) as? [String: Any],
+              let type = obj["type"] as? String, let payload = obj["payload"] as? [String: Any],
+              let time = obj["timestamp"] as? String else { return }
+        if type == "session_meta" {
+            if let sessionID = payload["id"] as? String { inOwnSegment = sessionID == thread.id }
+            if (payload["forked_from_id"] as? String) != nil || (payload["forked_from_thread_id"] as? String) != nil {
+                summary.hasUsageGap = true
+            }
+            return
+        }
+        let event = payload["type"] as? String
+        guard inOwnSegment, type == "turn_context" || (type == "event_msg" && (event == "task_started" || event == "token_count")),
+              let date = precise.date(from: time) ?? seconds.date(from: time),
+              thread.forkedFromID == nil || date >= (thread.createdAt ?? .distantPast) else { return }
+        let hour = calendar.dateInterval(of: .hour, for: date)?.start ?? date
+        if type == "turn_context" || (type == "event_msg" && payload["type"] as? String == "task_started") {
+            guard let turn = payload["turn_id"] as? String else { return }
+            previousTurn = turn
+            if let model = payload["model"] as? String {
+                summary.activity[DayKey(date: hour, model: "未标记模型")]?.remove(turn)
+                currentModel = model
+                summary.latestModel = model
+                summary.latestEffort = payload["effort"] as? String
+            } else if type != "turn_context" {
+                currentModel = "未标记模型"
+            }
+            summary.activity[DayKey(date: hour, model: currentModel), default: []].insert(turn)
+            return
+        }
+        guard type == "event_msg", payload["type"] as? String == "token_count" else { return }
+        if let limits = payload["rate_limits"] as? [String: Any] {
+            var windows: [QuotaWindow] = []
+            for name in ["primary", "secondary"] {
+                guard let window = limits[name] as? [String: Any], let percent = window["used_percent"] as? Double else { continue }
+                let mins = (window["window_minutes"] ?? window["window_duration_mins"]) as? Int
+                let period = mins.map { $0 % 1440 == 0 ? "\($0 / 1440) 天" : ($0 % 60 == 0 ? "\($0 / 60) 小时" : "\($0) 分钟") }
+                let reset = (window["resets_at"] as? Double).map { Date(timeIntervalSince1970: $0) }
+                windows.append(QuotaWindow(name: period ?? name, used: percent, reset: reset))
+            }
+            if !windows.isEmpty { summary.quota = AccountQuota(stamp: date, windows: windows) }
+        }
+        guard let info = payload["info"] as? [String: Any], let cumulative = info["total_token_usage"] as? [String: Any],
+              let total = SessionUsage(cumulative, nativeLog: true) else { return }
+        let last = (info["last_token_usage"] as? [String: Any]).flatMap { SessionUsage($0, nativeLog: true) }
+        summary.totalUsage = total
+        if let last { summary.lastUsage = last }
+        if let window = info["model_context_window"] as? Int, window > 0 { summary.contextWindow = window }
+        let initial = previous == nil
+        let delta = total.total - (previous?.total ?? 0)
+        guard delta != 0 else { return }
+        let base = previous
+        previous = total
+        summary.latestTotal = total.total
+        guard delta > 0 else { summary.hasUsageGap = true; return }
+        if initial && (last?.total != total.total || summary.hasUsageGap) {
+            summary.hasUsageGap = true
+            guard let last, last.total > 0 else { return }
+            let sample = UsageSample(date: date, model: currentModel, total: last.total, input: last.input,
+                                     cached: last.cachedInput, written: last.cacheWriteInput, output: last.output)
+            summary.usage[DayKey(date: hour, model: currentModel), default: Meter()].add(sample)
+        } else {
+            func difference(_ value: Int?, _ old: Int?) -> Int? {
+                guard let value, let old = initial ? 0 : old, value >= old else { return nil }
+                return value - old
+            }
+            let sample = UsageSample(date: date, model: currentModel, total: delta,
+                                     input: difference(total.input, base?.input),
+                                     cached: difference(total.cachedInput, base?.cachedInput),
+                                     written: difference(total.cacheWriteInput, base?.cacheWriteInput),
+                                     output: difference(total.output, base?.output))
+            summary.usage[DayKey(date: hour, model: currentModel), default: Meter()].add(sample)
+        }
+        if let turn = previousTurn { summary.activity[DayKey(date: hour, model: currentModel), default: []].insert(turn) }
+    }
 }
 
 // The app-server supplies the rollout path after applying the project filter.
@@ -96,149 +253,78 @@ private struct LogCacheEntry {
 actor DashboardIndex {
     static let shared = DashboardIndex()
     private var cache: [String: LogCacheEntry] = [:]
+    private var nextRevision: UInt64 = 0
 
-    func read(_ threads: [SessionThread]) -> [String: LogSummary] {
-        if cache.count > max(256, threads.count * 2) {
+    func read(_ threads: [SessionThread]) async -> [String: LogSummary] {
+        if threads.count > 1, cache.count > max(256, threads.count * 2) {
             let wanted = Set(threads.map(\.id))
             cache = cache.filter { wanted.contains($0.key) }
         }
         var result: [String: LogSummary] = [:]
         for thread in threads {
             if Task.isCancelled { return [:] }
+            await Task.yield()
             guard let path = thread.rolloutPath, let attrs = try? FileManager.default.attributesOfItem(atPath: path),
                   attrs[.type] as? FileAttributeType == .typeRegular,
-                  let size = (attrs[.size] as? NSNumber)?.intValue, let modified = attrs[.modificationDate] as? Date else { continue }
-            if let old = cache[thread.id], old.size == size, old.modified == modified {
+                  let size = (attrs[.size] as? NSNumber)?.uint64Value, let modified = attrs[.modificationDate] as? Date else { continue }
+            let identity = FileIdentity(attrs)
+            if let old = cache[thread.id], old.identity == identity, old.size == size, old.modified == modified {
                 result[thread.id] = old.value
                 continue
             }
-            if let value = scan(URL(fileURLWithPath: path), thread: thread) {
-                cache[thread.id] = LogCacheEntry(size: size, modified: modified, value: value)
-                result[thread.id] = value
+            let prior = cache[thread.id].flatMap { old in
+                old.identity == identity && identity.isStable && size > old.size ? old.scanner : nil
+            }
+            // Revisions order observed file versions, including truncations and replacements.
+            // Another caller can index this thread while scan yields to the actor.
+            nextRevision += 1
+            let revision = nextRevision
+            if let entry = await scan(URL(fileURLWithPath: path), thread: thread, identity: identity,
+                                      size: size, modified: modified, revision: revision, from: prior) {
+                if let current = cache[thread.id], current.revision > revision {
+                    result[thread.id] = current.value
+                } else {
+                    cache[thread.id] = entry
+                    result[thread.id] = entry.value
+                }
             }
         }
         return result
     }
 
-    private func scan(_ file: URL, thread: SessionThread) -> LogSummary? {
+    private func scan(_ file: URL, thread: SessionThread, identity: FileIdentity,
+                      size: UInt64, modified: Date, revision: UInt64,
+                      from previous: RolloutScanner?) async -> LogCacheEntry? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
         let precise = ISO8601DateFormatter()
         precise.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let seconds = ISO8601DateFormatter()
         let calendar = Calendar.current
-        var currentModel = "未标记模型"
-        var previous: SessionUsage?
-        var previousTurn: String?
-        var summary = LogSummary()
-        var inOwnSegment = thread.forkedFromID == nil
-        if !inOwnSegment { summary.hasUsageGap = true }
-        var buffer = Data(), dropping = false
-        let events = ["token_count", "turn_context", "task_started", "session_meta"].map { Data($0.utf8) }
-
-        func process(_ row: Data.SubSequence) {
-            guard events.contains(where: { row.range(of: $0) != nil }),
-                  let obj = try? JSONSerialization.jsonObject(with: row) as? [String: Any],
-                  let type = obj["type"] as? String, let payload = obj["payload"] as? [String: Any],
-                  let time = obj["timestamp"] as? String else { return }
-            if type == "session_meta" {
-                if let sessionID = payload["id"] as? String { inOwnSegment = sessionID == thread.id }
-                if (payload["forked_from_id"] as? String) != nil || (payload["forked_from_thread_id"] as? String) != nil {
-                    summary.hasUsageGap = true
-                }
-                return
-            }
-            let event = payload["type"] as? String
-            guard inOwnSegment, type == "turn_context" || (type == "event_msg" && (event == "task_started" || event == "token_count")),
-                  let date = precise.date(from: time) ?? seconds.date(from: time),
-                  thread.forkedFromID == nil || date >= (thread.createdAt ?? .distantPast) else { return }
-            let hour = calendar.dateInterval(of: .hour, for: date)?.start ?? date
-            if type == "turn_context" || (type == "event_msg" && payload["type"] as? String == "task_started") {
-                guard let turn = payload["turn_id"] as? String else { return }
-                previousTurn = turn
-                // turn_context also supplies the model. Deduplicate its preceding task_started event.
-                if let model = payload["model"] as? String {
-                    summary.activity[DayKey(date: hour, model: "未标记模型")]?.remove(turn)
-                    currentModel = model
-                    summary.latestModel = model
-                    summary.latestEffort = payload["effort"] as? String
-                } else if type != "turn_context" {
-                    currentModel = "未标记模型"
-                }
-                summary.activity[DayKey(date: hour, model: currentModel), default: []].insert(turn)
-                return
-            }
-            guard type == "event_msg", payload["type"] as? String == "token_count" else { return }
-            if let limits = payload["rate_limits"] as? [String: Any] {
-                var windows: [QuotaWindow] = []
-                for name in ["primary", "secondary"] {
-                    guard let window = limits[name] as? [String: Any], let percent = window["used_percent"] as? Double else { continue }
-                    let mins = (window["window_minutes"] ?? window["window_duration_mins"]) as? Int
-                    let period = mins.map { $0 % 1440 == 0 ? "\($0 / 1440) 天" : ($0 % 60 == 0 ? "\($0 / 60) 小时" : "\($0) 分钟") }
-                    let reset = (window["resets_at"] as? Double).map { Date(timeIntervalSince1970: $0) }
-                    windows.append(QuotaWindow(name: period ?? name, used: percent, reset: reset))
-                }
-                if !windows.isEmpty { summary.quota = AccountQuota(stamp: date, windows: windows) }
-            }
-            guard let info = payload["info"] as? [String: Any], let cumulative = info["total_token_usage"] as? [String: Any],
-                  let total = SessionUsage(cumulative, nativeLog: true) else { return }
-            let last = (info["last_token_usage"] as? [String: Any]).flatMap { SessionUsage($0, nativeLog: true) }
-            summary.totalUsage = total
-            if let last { summary.lastUsage = last }
-            if let window = info["model_context_window"] as? Int, window > 0 { summary.contextWindow = window }
-            let initial = previous == nil
-            let delta = total.total - (previous?.total ?? 0)
-            guard delta != 0 else { return }
-            let base = previous
-            previous = total
-            summary.latestTotal = total.total
-            guard delta > 0 else { summary.hasUsageGap = true; return }
-            // A first sample can include inherited context. Date only the last response
-            // in that case. An unknown baseline contributes no attributed usage.
-            if initial && (last?.total != total.total || summary.hasUsageGap) {
-                summary.hasUsageGap = true
-                guard let last, last.total > 0 else { return }
-                let sample = UsageSample(date: date, model: currentModel, total: last.total, input: last.input,
-                                         cached: last.cachedInput, written: last.cacheWriteInput, output: last.output)
-                summary.usage[DayKey(date: hour, model: currentModel), default: Meter()].add(sample)
-            } else {
-                func difference(_ value: Int?, _ old: Int?) -> Int? {
-                    guard let value, let old = initial ? 0 : old, value >= old else { return nil }
-                    return value - old
-                }
-                let sample = UsageSample(date: date, model: currentModel, total: delta,
-                                         input: difference(total.input, base?.input),
-                                         cached: difference(total.cachedInput, base?.cachedInput),
-                                         written: difference(total.cacheWriteInput, base?.cacheWriteInput),
-                                         output: difference(total.output, base?.output))
-                summary.usage[DayKey(date: hour, model: currentModel), default: Meter()].add(sample)
-            }
-            if let turn = previousTurn { summary.activity[DayKey(date: hour, model: currentModel), default: []].insert(turn) }
+        var scanner = previous ?? RolloutScanner(thread: thread)
+        if previous != nil, scanner.offset > 0 {
+            do {
+                if try !scanner.matchesTail(in: handle) { scanner = RolloutScanner(thread: thread) }
+                try handle.seek(toOffset: scanner.offset)
+            } catch { return nil }
         }
+        var bytesSinceYield = 0
         do {
-            while let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
-                if Task.isCancelled { return nil }
-                var start = chunk.startIndex
-                while start < chunk.endIndex {
-                    let end = chunk[start...].firstIndex(of: 10) ?? chunk.endIndex
-                    if !dropping {
-                        if buffer.count + end - start <= 2 * 1024 * 1024 {
-                            buffer.append(chunk[start..<end])
-                        } else {
-                            buffer.removeAll(keepingCapacity: false)
-                            dropping = true
-                        }
-                    }
-                    guard end != chunk.endIndex else { break }
-                    if !dropping { process(buffer[...]) }
-                    buffer.removeAll(keepingCapacity: true)
-                    dropping = false
-                    start = chunk.index(after: end)
+            while scanner.offset < size {
+                let remaining = Int(min(64 * 1024, size - scanner.offset))
+                guard !Task.isCancelled, let chunk = try handle.read(upToCount: remaining),
+                      !chunk.isEmpty else { return nil }
+                scanner.append(chunk, thread: thread, precise: precise, seconds: seconds, calendar: calendar)
+                bytesSinceYield += chunk.count
+                if bytesSinceYield >= 256 * 1024 {
+                    bytesSinceYield = 0
+                    await Task.yield()
                 }
             }
         } catch { return nil }
-        if !dropping && !buffer.isEmpty { process(buffer[...]) }
-        return summary
+        scanner.discardScratchBuffer()
+        let value = scanner.snapshot(thread: thread, precise: precise, seconds: seconds, calendar: calendar)
+        return LogCacheEntry(revision: revision, identity: identity, size: scanner.offset, modified: modified, scanner: scanner, value: value)
     }
 }
 
@@ -276,6 +362,11 @@ private struct DashboardTotals {
     var partial = false
 }
 
+private final class DashboardTotalsCache {
+    var key: Int?
+    var value: DashboardTotals?
+}
+
 private enum DashMeasure: String, CaseIterable {
     case tokens = "Tokens", cost = "成本", sessions = "活跃会话"
 }
@@ -297,7 +388,10 @@ struct OneDashboard: View {
     @State private var search = ""
     @State private var loading = false
     @State private var refresh = 0
+    @State private var indexedOnce = false
     @State private var logs: [String: LogSummary] = [:]
+    @State private var logsRevision = 0
+    @State private var totalsCache = DashboardTotalsCache()
     @AppStorage(OnePricing.preferenceKey) private var customPricing = Data()
 
     private var calendar: Calendar { .current }
@@ -329,7 +423,25 @@ struct OneDashboard: View {
         for owner in shelf.projects {
             h.combine(owner.projectURL)
             for row in owner.history { h.combine(row.id); h.combine(row.updatedAt) }
-            for slot in owner.slots { h.combine(slot.session.threadID); h.combine(slot.session.tokens); h.combine(slot.session.phase.rawValue) }
+            for slot in owner.slots { h.combine(slot.session.threadID) }
+        }
+        return h.finalize()
+    }
+    private var liveUsageKey: Int {
+        var h = Hasher()
+        for owner in visibleProjects {
+            for slot in owner.slots {
+                let session = slot.session
+                h.combine(session.threadID)
+                h.combine(session.tokens)
+                h.combine(session.liveUsage.count)
+                h.combine(session.lastUsage?.input)
+                h.combine(session.lastUsage?.cachedInput)
+                h.combine(session.lastUsage?.cacheWriteInput)
+                h.combine(session.lastUsage?.output)
+                h.combine(session.liveUsage.last?.date)
+                h.combine(session.liveUsage.last?.model)
+            }
         }
         return h.finalize()
     }
@@ -343,7 +455,20 @@ struct OneDashboard: View {
         return values.sorted()
     }
 
-    private func aggregate() -> DashboardTotals {
+    private func aggregate(dataKey: Int, liveKey: Int) -> DashboardTotals {
+        var keyHasher = Hasher()
+        keyHasher.combine(dataKey)
+        keyHasher.combine(liveKey)
+        keyHasher.combine(logsRevision)
+        keyHasher.combine(period.rawValue)
+        keyHasher.combine(calendar.startOfDay(for: Date()))
+        keyHasher.combine(calendar.timeZone.identifier)
+        keyHasher.combine(filterModel)
+        keyHasher.combine(filterProject)
+        keyHasher.combine(customPricing)
+        let key = keyHasher.finalize()
+        if totalsCache.key == key, let cached = totalsCache.value { return cached }
+
         let bounds = range, cal = calendar
         var values = DashboardTotals()
         let pricing = OnePricing(custom: customPricing)
@@ -413,11 +538,14 @@ struct OneDashboard: View {
             }
             if log?.hasUsageGap == true { values.partial = true }
         }
+        totalsCache.key = key
+        totalsCache.value = values
         return values
     }
 
     var body: some View {
-        let stats = aggregate()
+        let dataKey = updateKey
+        let stats = aggregate(dataKey: dataKey, liveKey: liveUsageKey)
         GeometryReader { geometry in
             let inset: CGFloat = geometry.size.width < 540 ? 12 : 24
             let contentWidth = min(1432, max(0, geometry.size.width - inset * 2))
@@ -455,11 +583,19 @@ struct OneDashboard: View {
             }
         }
         .foregroundColor(DashInk.ink)
-        .task(id: updateKey) {
+        .task(id: dataKey) {
             loading = true
-            let entries = await DashboardIndex.shared.read(shelf.projects.flatMap { rows(in: $0) })
+            if indexedOnce {
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            indexedOnce = true
+            let threads = shelf.projects.flatMap { rows(in: $0) }
+            let entries = await DashboardIndex.shared.read(threads)
             guard !Task.isCancelled else { return }
-            logs = entries; loading = false
+            logs = entries
+            logsRevision &+= 1
+            loading = false
         }
         .onChange(of: filterProject) { _ in filterModel = nil; selectedBucket = nil }
         .onChange(of: period) { _ in selectedBucket = nil }

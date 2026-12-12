@@ -238,6 +238,13 @@ final class Session: ObservableObject {
     @Published private(set) var projectURL: URL?
     @Published private(set) var threads: [SessionThread] = []
     @Published private(set) var messages: [SessionMessage] = []
+    private var cachedTranscriptRows: [TranscriptRow] = []
+    private var cachedTranscriptRowStarts: [Int] = []
+    private var transcriptDirtyFrom: Int? = 0
+    var transcriptRows: [TranscriptRow] {
+        synchronizeTranscriptRows()
+        return cachedTranscriptRows
+    }
     @Published private(set) var threadID: String?
     @Published private(set) var phase: SessionPhase = .idle
     @Published private(set) var reconnectStatus: CodexReconnectStatus?
@@ -292,12 +299,19 @@ final class Session: ObservableObject {
     @Published private(set) var followReady = false
     private weak var overviewSource: Session?
     private var restoredPreviewID: String?
+    private var openingHistoryID: String?
     private var loadingPreview = false
     var isRestoredTab: Bool { restoredPreviewID != nil }
+    var isResumingHistory: Bool { pendingResumeID != nil || openingHistoryID != nil }
 
     private weak var historySource: Session?
     private var historyTransport: Session { historySource ?? self }
     var canReadHistory: Bool { connected }
+    /// A browser has no transcript, live writer, or in-flight history query to
+    /// overlap with the promoted slot.
+    var canPromoteHistoryTransport: Bool {
+        connected && !ownsWriter && threadID == nil && !historyRequestInFlight
+    }
     private var legacyHistory = false
     // The recent page can change until the external writer finishes the turn.
     private var newestReadTurn: String?
@@ -307,6 +321,9 @@ final class Session: ObservableObject {
     private var nextID = 1
     private var callbacks: [Int: (Object?, String?) -> Void] = [:]
     private var activeTurn: String?
+    private var pendingResumeID: String?
+    private(set) var lastResumeRequestAtUptime: TimeInterval?
+    private(set) var lastResumeResponseAtUptime: TimeInterval?
     private var outgoingMessage: SessionMessage?
     private var startingTurn = false
     private var stopRequested = false
@@ -318,10 +335,38 @@ final class Session: ObservableObject {
     private var approvalItems = Set<String>()
     private var messageIndex: [String: Int] = [:]
     private var listRevision = 0
+    private var historyRequestInFlight = false
     @Published private(set) var historyLoadError: String?
     var historyWillLoad: (() -> Void)?
     var historyDidLoad: (([SessionThread]) -> Void)?
     var threadDidStart: ((String) -> Void)?
+
+    private func markTranscriptChanged(from index: Int) {
+        transcriptDirtyFrom = min(transcriptDirtyFrom ?? index, index)
+    }
+
+    private func synchronizeTranscriptRows() {
+        guard let dirtyIndex = transcriptDirtyFrom else { return }
+        let changedIndex = min(max(0, dirtyIndex), messages.count)
+        var rowIndex = cachedTranscriptRowStarts.lastIndex(where: { $0 <= changedIndex }) ?? 0
+        if changedIndex < messages.count, rowIndex < cachedTranscriptRowStarts.count,
+           cachedTranscriptRowStarts[rowIndex] == changedIndex, rowIndex > 0 {
+            // A changed first item may now join the command group immediately before it.
+            rowIndex -= 1
+        }
+        let messageStart = rowIndex < cachedTranscriptRowStarts.count ? cachedTranscriptRowStarts[rowIndex] : 0
+        if rowIndex < cachedTranscriptRows.count {
+            cachedTranscriptRows.removeSubrange(rowIndex...)
+            cachedTranscriptRowStarts.removeSubrange(rowIndex...)
+        }
+        var nextMessage = messageStart
+        for row in TranscriptRow.project(messages[messageStart...]) {
+            cachedTranscriptRowStarts.append(nextMessage)
+            cachedTranscriptRows.append(row)
+            nextMessage += row.messageCount
+        }
+        transcriptDirtyFrom = nil
+    }
 
     /// Preserve restored tab identity without starting a writer until its conversation is displayed.
     func prepareRestoredTab(_ thread: SessionThread, via browser: Session) {
@@ -362,6 +407,7 @@ final class Session: ObservableObject {
         threads = []
         historyLoadError = nil
         clearThread()
+        if case .resume(let thread) = destination { openingHistoryID = thread.id }
         phase = .connecting
         errorMessage = nil
         let connection = generation
@@ -444,6 +490,7 @@ final class Session: ObservableObject {
             case .history: self.refreshThreads()
             case .newThread: self.newThread()
             case .resume(let thread):
+                self.openingHistoryID = nil
                 self.threads = [thread]
                 self.resumeThread(thread.id)
             case .follow(let thread):
@@ -463,6 +510,7 @@ final class Session: ObservableObject {
         guard connected, let path = projectURL?.path else { return }
         listRevision += 1
         let revision = listRevision
+        historyRequestInFlight = true
         historyWillLoad?()
         if let historyLoadError, errorMessage == historyLoadError { errorMessage = nil }
         historyLoadError = nil
@@ -492,6 +540,7 @@ final class Session: ObservableObject {
                     }
                     readPage(next)
                 } else {
+                    self.historyRequestInFlight = false
                     self.threads = rows
                     self.historyDidLoad?(rows)
                 }
@@ -501,16 +550,40 @@ final class Session: ObservableObject {
     }
 
     private func reportHistoryError(_ problem: String) {
+        historyRequestInFlight = false
         historyLoadError = problem
         errorMessage = problem
     }
 
     func newThread() { selectThread(nil) }
 
-    func resumeThread(_ id: String) {
-        guard threads.contains(where: { $0.id == id }) else { return }
-        if id == threadID { return }
+    func resumeThread(_ id: String, summary: SessionThread? = nil) {
+        guard threads.contains(where: { $0.id == id }) || summary?.id == id else { return }
+        guard id != threadID, pendingResumeID != id else { return }
+        if !threads.contains(where: { $0.id == id }), let summary { threads.append(summary) }
+        pendingResumeID = id
+        loadResumePreview(for: id)
         selectThread(id)
+    }
+
+    /// Show a small, already cached portion of the selected history while the
+    /// server loads the complete thread. The preview never grants write access.
+    private func loadResumePreview(for id: String) {
+        guard connected, let directory = projectURL else { return }
+        request("thread/items/list", ["threadId": id, "sortDirection": "desc", "limit": 8]) { [weak self] result, _ in
+            guard let self, self.pendingResumeID == id, self.threadID != id,
+                  self.projectURL == directory, self.phase == .connecting,
+                  let entries = result?["data"] as? [Object] else { return }
+            let rows = entries.reversed().compactMap { row -> SessionMessage? in
+                guard let item = row["item"] as? Object, let turn = row["turnId"] as? String else { return nil }
+                return Self.project(item, turn: turn, directory: directory)
+            }
+            let preview = Array(rows.suffix(5))
+            if self.messages != preview {
+                self.messages = preview
+                self.markTranscriptChanged(from: 0)
+            }
+        }
     }
 
     func retryWriting() {
@@ -562,6 +635,7 @@ final class Session: ObservableObject {
         if !isReadOnly || id != threadID { leaveThread() }
         threadRevision += 1
         let revision = threadRevision
+        pendingResumeID = id
         cancelFollowing()
         followReady = false
         phase = .connecting
@@ -569,8 +643,15 @@ final class Session: ObservableObject {
         var params: Object = ["cwd": projectURL.path, "approvalPolicy": "on-request",
                               "approvalsReviewer": "user", "sandbox": "workspace-write"]
         if let id { params["threadId"] = id }
+        if id != nil {
+            lastResumeRequestAtUptime = ProcessInfo.processInfo.systemUptime
+            lastResumeResponseAtUptime = nil
+        }
         request(id == nil ? "thread/start" : "thread/resume", params) { [weak self] result, problem in
-            guard let self, self.threadRevision == revision else { return }
+            guard let self else { return }
+            if id != nil { self.lastResumeResponseAtUptime = ProcessInfo.processInfo.systemUptime }
+            guard self.threadRevision == revision else { return }
+            self.pendingResumeID = nil
             if let problem {
                 if let id, problem.localizedCaseInsensitiveContains("already has an active writer") {
                     self.threadID = id
@@ -751,6 +832,7 @@ final class Session: ObservableObject {
         for row in messages[start...] { messageIndex.removeValue(forKey: row.id) }
         messages.replaceSubrange(start..., with: suffix)
         for index in start..<messages.count { messageIndex[messages[index].id] = index }
+        markTranscriptChanged(from: start)
     }
 
     private func loadEarlierTurns(thread: String, cursor: String?, seen: Set<String>, revision: Int) {
@@ -769,6 +851,7 @@ final class Session: ObservableObject {
             let previous = self.messages
             self.messages = []
             self.messageIndex = [:]
+            self.markTranscriptChanged(from: 0)
             let earlier = Array((result?["data"] as? [Object] ?? []).reversed())
             self.hydrate(earlier)
             for message in previous { self.upsert(message) }
@@ -1007,7 +1090,10 @@ final class Session: ObservableObject {
 
     private func appendText(_ text: String, key: String) {
         guard !text.isEmpty else { return }
-        if let i = messageIndex[key] { messages[i].text += text }
+        if let i = messageIndex[key] {
+            messages[i].text += text
+            markTranscriptChanged(from: i)
+        }
         else { upsert(SessionMessage(id: key, role: "assistant", text: text)) }
     }
 
@@ -1195,9 +1281,8 @@ final class Session: ObservableObject {
               let match = expression.firstMatch(in: message, range: NSRange(message.startIndex..., in: message)),
               let attemptRange = Range(match.range(at: 1), in: message),
               let limitRange = Range(match.range(at: 2), in: message),
-              let attempt = Int(message[attemptRange]), let limit = Int(message[limitRange]), limit > 0 else {
-            return nil
-        }
+              let attempt = Int(message[attemptRange]), let limit = Int(message[limitRange]),
+              attempt > 0, limit >= attempt else { return nil }
         return (attempt, limit)
     }
 
@@ -1225,7 +1310,10 @@ final class Session: ObservableObject {
         if method == "item/permissions/requestApproval", let previous = messages.last,
            previous.activity?.command?.turn == turn { boundaries.append(previous.id) }
         for key in boundaries where approvalItems.insert(key).inserted {
-            if let index = messageIndex[key] { messages[index].activity?.approvalBoundary = true }
+            if let index = messageIndex[key] {
+                messages[index].activity?.approvalBoundary = true
+                markTranscriptChanged(from: index)
+            }
         }
         if !boundaries.isEmpty {
             UserDefaults.standard.set(Array(approvalItems), forKey: "commandApprovalItems." + target)
@@ -1306,6 +1394,7 @@ final class Session: ObservableObject {
     private func showInterruption(_ id: String) {
         for i in messages.indices where messages[i].id.hasPrefix(id + ":") && messages[i].activity?.status == "inProgress" {
             Self.markInterrupted(&messages[i])
+            markTranscriptChanged(from: i)
         }
         upsert(Self.interruption(id))
     }
@@ -1394,16 +1483,21 @@ final class Session: ObservableObject {
            let i = messageIndex.removeValue(forKey: sent.id) {
             messages[i] = message
             messageIndex[key] = i
+            markTranscriptChanged(from: i)
             outgoingMessage = nil
         } else { upsert(message) }
     }
 
     private func upsert(_ message: SessionMessage) {
         if let index = messageIndex[message.id] {
-            if messages[index] != message { messages[index] = message }
+            if messages[index] != message {
+                messages[index] = message
+                markTranscriptChanged(from: index)
+            }
         } else {
             messageIndex[message.id] = messages.count
             messages.append(message)
+            markTranscriptChanged(from: messages.count - 1)
         }
     }
 
@@ -1457,6 +1551,7 @@ final class Session: ObservableObject {
         draftAppSelections = [:]
         outgoingMessage = nil
         messages = []
+        markTranscriptChanged(from: 0)
         messageIndex = [:]
         tokens = nil
         usage = nil
@@ -1498,7 +1593,10 @@ final class Session: ObservableObject {
         connected = false
         listRevision += 1
         callbacks = [:]
+        historyRequestInFlight = false
         activeTurn = nil
+        pendingResumeID = nil
+        openingHistoryID = nil
         startingTurn = false
         stopRequested = false
         interruptInFlight = false

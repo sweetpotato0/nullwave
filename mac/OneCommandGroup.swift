@@ -12,7 +12,14 @@ enum TranscriptRow: Identifiable {
         }
     }
 
-    static func project(_ messages: [SessionMessage]) -> [Self] {
+    var messageCount: Int {
+        switch self {
+        case .message: return 1
+        case .commands(let messages): return messages.count
+        }
+    }
+
+    static func project<Messages: Sequence>(_ messages: Messages) -> [Self] where Messages.Element == SessionMessage {
         var rows = [Self](), pending = [SessionMessage]()
         func flush() {
             if let first = pending.first {

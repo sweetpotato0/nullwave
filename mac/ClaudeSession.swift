@@ -9,6 +9,10 @@ struct ClaudeApproval: Identifiable {
     fileprivate let input: [String: Any]
 }
 
+private final class ClaudeRestoreBuffer {
+    var messages: [SessionMessage] = []
+}
+
 @MainActor
 final class ClaudeSession: ObservableObject {
     typealias Packet = [String: Any]
@@ -66,7 +70,15 @@ final class ClaudeSession: ObservableObject {
     private var historyTask: Task<Void, Never>?
     private let markdownWarmup = HistoryMarkdownWarmup()
     private var transcriptVisible = false
+    private var restoreBuffer: ClaudeRestoreBuffer?
+    private var restoreTimestamp: Date?
     private var expectedSessionID: String?
+
+    private func message(at index: Int) -> SessionMessage? {
+        if let restoreBuffer { return restoreBuffer.messages[index] }
+        guard messages.indices.contains(index) else { return nil }
+        return messages[index]
+    }
 
     init(projectURL: URL, resumeID: String? = nil) {
         self.projectURL = projectURL.standardizedFileURL.resolvingSymlinksInPath()
@@ -80,7 +92,13 @@ final class ClaudeSession: ObservableObject {
             guard let self, !Task.isCancelled, !self.closed else { return }
             self.ledger = usage
             self.prepareHistoryMarkdown(rows)
+            let buffer = ClaudeRestoreBuffer()
+            self.restoreBuffer = buffer
             for row in rows { self.restore(row) }
+            self.messages = buffer.messages
+            self.restoreBuffer = nil
+            self.lastUpdatedAt = self.restoreTimestamp
+            self.restoreTimestamp = nil
             self.loading = false
             if let text = self.pendingPrompt {
                 self.pendingPrompt = nil
@@ -413,7 +431,7 @@ final class ClaudeSession: ObservableObject {
     private func tool(_ block: Packet) {
         guard let id = block["id"] as? String, let name = block["name"] as? String else { return }
         let input = block["input"] as? Packet ?? [:]
-        var data = applied[id].flatMap { messages[$0].activity } ?? SessionActivity(status: "inProgress")
+        var data = applied[id].flatMap { message(at: $0)?.activity } ?? SessionActivity(status: "inProgress")
         if !input.isEmpty { data.context = SessionActivity.tail(Self.format(input)) }
         let label = (input["command"] ?? input["file_path"] ?? input["pattern"] ?? input["description"]) as? String
         let brief = label?.split(whereSeparator: \.isNewline).first.map { String($0.prefix(180)) }
@@ -423,7 +441,7 @@ final class ClaudeSession: ObservableObject {
     private func toolResults(_ message: Packet) {
         for part in message["content"] as? [Packet] ?? [] where part["type"] as? String == "tool_result" {
             guard let id = part["tool_use_id"] as? String else { continue }
-            let original = applied[id].map { messages[$0] }
+            let original = applied[id].flatMap { self.message(at: $0) }
             var data = original?.activity ?? SessionActivity()
             data.status = part["is_error"] as? Bool == true ? "failed" : "completed"
             if let value = part["content"] as? String {
@@ -444,7 +462,7 @@ final class ClaudeSession: ObservableObject {
                 strategy: .iso8601
                     .year().month().day().time(includingFractionalSeconds: true).timeZone(separator: .omitted))
         {
-            lastUpdatedAt = max(lastUpdatedAt ?? date, date)
+            restoreTimestamp = max(restoreTimestamp ?? date, date)
         }
         if row["type"] as? String == "assistant" {
             fullAssistant(message)
@@ -470,7 +488,14 @@ final class ClaudeSession: ObservableObject {
     private func notice(_ message: String) { put(SessionMessage(id: UUID().uuidString, role: "system", text: message)) }
     private func put(_ row: SessionMessage) {
         if row.role == "assistant" { receivedAssistantReply = true }
-        if let i = applied[row.id] {
+        if let restoreBuffer {
+            if let i = applied[row.id] {
+                restoreBuffer.messages[i] = row
+            } else {
+                applied[row.id] = restoreBuffer.messages.count
+                restoreBuffer.messages.append(row)
+            }
+        } else if let i = applied[row.id] {
             messages[i] = row
         } else {
             applied[row.id] = messages.count

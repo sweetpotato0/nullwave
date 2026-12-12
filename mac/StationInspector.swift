@@ -1,5 +1,17 @@
 import SwiftUI
 
+@MainActor
+func projectFileOpenURLAction(relativeToDocument: @escaping () -> String?,
+                             onOpenFile: @escaping (TranscriptFileLink) -> Void) -> OpenURLAction {
+    OpenURLAction { url in
+        if let link = TranscriptFileLink(url: url, relativeToDocument: relativeToDocument()) {
+            onOpenFile(link)
+            return .handled
+        }
+        return .systemAction
+    }
+}
+
 /// Selected documents and unsaved edits survive closing the file workspace or switching projects.
 @MainActor
 final class StationInspectorState: ObservableObject {
@@ -36,9 +48,13 @@ struct StationInspector: View {
 
     var body: some View {
         if let project = workspace.projectURL {
-            OneFiles(project: project, changes: changes, browser: state.files(for: project),
+            let browser = state.files(for: project)
+            OneFiles(project: project, changes: changes, browser: browser,
                      referenceTarget: workspace.selectedSlot?.tool.title ?? "Codex",
                      onClose: onClose, onReference: onReference, onReferenceRange: onReferenceRange)
+                .environment(\.openURL, projectFileOpenURLAction(relativeToDocument: { browser.selection }) {
+                    browser.requestOpen($0)
+                })
                 .id(project)
         }
     }

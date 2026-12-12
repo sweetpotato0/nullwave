@@ -9,21 +9,29 @@ struct OneBackdrop: View {
     @State private var elapsed: TimeInterval = 0
     @State private var anchor: TimeInterval?
 
-    private var moving: Bool { windowVisible && !reduceMotion && !still && scene != "纯净深色" }
-    private var fps: Double {
+    private var activeScene: String {
         switch scene {
-        case "电影雷雨夜": return 24
-        case "夏夜萤火": return 16
-        case "深空星雨": return 12
+        case "纯净深色", "极光脉冲", "电路网格", "量子粒子", "星轨回廊", "潮汐流线", "轨道环": return scene
+        default: return "纯净深色"
+        }
+    }
+
+    private var moving: Bool { windowVisible && !reduceMotion && !still && activeScene != "纯净深色" }
+    private var fps: Double {
+        switch activeScene {
         case "极光脉冲": return 12
         case "电路网格": return 14
+        case "量子粒子": return 10
+        case "星轨回廊": return 12
+        case "潮汐流线": return 12
+        case "轨道环": return 14
         default: return 10
         }
     }
 
     var body: some View {
         ZStack {
-            if scene != "纯净深色" {
+            if activeScene != "纯净深色" {
                 // Removing TimelineView when paused leaves no periodic work in the view.
                 if moving {
                     TimelineView(.periodic(from: .now, by: 1 / fps)) { _ in
@@ -51,13 +59,13 @@ struct OneBackdrop: View {
     private func frame(at time: TimeInterval) -> some View {
         Canvas(opaque: false, rendersAsynchronously: false) { context, size in
             guard size.width > 0 && size.height > 0 else { return }
-            switch scene {
-            case "电影雷雨夜": Self.rain(context, size, time)
-            case "夏夜萤火": Self.fireflies(context, size, time)
-            case "深空星雨": Self.stars(context, size, time)
-            case "午夜窗影": Self.bokeh(context, size, time)
+            switch activeScene {
             case "极光脉冲": Self.aurora(context, size, time)
             case "电路网格": Self.circuit(context, size, time)
+            case "量子粒子": Self.quantumParticles(context, size, time)
+            case "星轨回廊": Self.starTrails(context, size, time)
+            case "潮汐流线": Self.tidalWaves(context, size, time)
+            case "轨道环": Self.orbitalRings(context, size, time)
             default: break
             }
         }
@@ -202,6 +210,93 @@ struct OneBackdrop: View {
                 context.stroke(trace, with: .color(grid.opacity(0.10)), lineWidth: 0.9)
             }
         }
+    }
+
+    private static func quantumParticles(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        let count = max(12, min(96, Int(size.width * size.height / 38_000)))
+        let palette = [Color(red: 0.45, green: 0.90, blue: 0.82),
+                       Color(red: 0.55, green: 0.64, blue: 1.0),
+                       Color(red: 0.82, green: 0.58, blue: 0.96)]
+        for index in 0..<count {
+            let phase = noise(index, 31) * .pi * 2
+            let baseX = size.width * noise(index, 32)
+            let baseY = size.height * noise(index, 33)
+            let x = baseX + 15 * sin(time * 0.22 + phase)
+            let y = baseY + 11 * cos(time * 0.18 + phase * 1.7)
+            let pulse = 0.08 + 0.18 * (0.5 + 0.5 * sin(time * 0.8 + phase))
+            let radius = 1.2 + noise(index, 34) * 2.8
+            glow(context, at: CGPoint(x: x, y: y), radius: radius * 5, color: palette[index % palette.count], opacity: pulse)
+            context.fill(Path(ellipseIn: CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)),
+                         with: .color(palette[index % palette.count].opacity(min(0.55, pulse + 0.14))))
+        }
+    }
+
+    private static func starTrails(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        let center = CGPoint(x: size.width * 0.52, y: size.height * 0.42)
+        let count = max(18, min(72, Int(size.width * size.height / 52_000)))
+        for index in 0..<count {
+            let angle = noise(index, 42) * .pi * 2
+            let radius = 80 + noise(index, 43) * max(size.width, size.height) * 0.70
+            let arc = 0.12 + noise(index, 44) * 0.42
+            let phase = time * (0.05 + noise(index, 45) * 0.08)
+            let start = angle + phase
+            let end = start + arc
+            var path = Path()
+            path.addArc(center: center, radius: radius, startAngle: .radians(start), endAngle: .radians(end), clockwise: false)
+            let tint = Color(red: 0.56 + noise(index, 46) * 0.25,
+                             green: 0.70 + noise(index, 47) * 0.20,
+                             blue: 1.0)
+            context.stroke(path, with: .color(tint.opacity(0.07 + noise(index, 48) * 0.13)), lineWidth: 0.6 + noise(index, 49) * 1.2)
+        }
+        glow(context, at: center, radius: min(size.width, size.height) * 0.22, color: Color(red: 0.35, green: 0.45, blue: 0.95), opacity: 0.06)
+    }
+
+    private static func tidalWaves(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        let colors = [Color(red: 0.25, green: 0.86, blue: 0.84),
+                      Color(red: 0.33, green: 0.56, blue: 0.98),
+                      Color(red: 0.63, green: 0.42, blue: 0.92)]
+        for index in 0..<5 {
+            let baseline = size.height * (0.28 + CGFloat(index) * 0.13)
+            let amplitude = size.height * (0.018 + CGFloat(index) * 0.004)
+            let phase = noise(index, 54) * .pi * 2
+            var path = Path()
+            path.move(to: CGPoint(x: -12, y: baseline))
+            for column in stride(from: CGFloat(-12), through: size.width + 12, by: CGFloat(18)) {
+                let normalized = column / max(1, size.width)
+                let y = baseline + amplitude * sin(normalized * 10 + time * (0.16 + Double(index) * 0.025) + phase)
+                path.addLine(to: CGPoint(x: column, y: y))
+            }
+            context.stroke(path, with: .color(colors[index % colors.count].opacity(0.09)), lineWidth: 8)
+            context.stroke(path, with: .color(colors[index % colors.count].opacity(0.19)), lineWidth: 0.85)
+        }
+    }
+
+    private static func orbitalRings(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        let center = CGPoint(x: size.width * 0.64, y: size.height * 0.48)
+        let count = 4
+        for index in 0..<count {
+            let radius = min(size.width, size.height) * (0.13 + CGFloat(index) * 0.075)
+            let tilt = 0.20 + noise(index, 61) * 0.38
+            let phase = time * (0.14 + Double(index) * 0.04) + noise(index, 62) * .pi * 2
+            var path = Path()
+            for step in 0...48 {
+                let angle = phase + Double(step) / 48 * .pi * 2
+                let x = center.x + radius * CGFloat(cos(angle))
+                let y = center.y + radius * CGFloat(sin(angle)) * tilt
+                if step == 0 { path.move(to: CGPoint(x: x, y: y)) }
+                else { path.addLine(to: CGPoint(x: x, y: y)) }
+            }
+            let tint = Color(red: 0.45 + noise(index, 63) * 0.25,
+                             green: 0.72 + noise(index, 64) * 0.18,
+                             blue: 0.92)
+            context.stroke(path, with: .color(tint.opacity(0.15)), lineWidth: 1.0)
+            let markerAngle = phase + 1.9
+            let marker = CGPoint(x: center.x + radius * CGFloat(cos(markerAngle)),
+                                 y: center.y + radius * CGFloat(sin(markerAngle)) * tilt)
+            context.fill(Path(ellipseIn: CGRect(x: marker.x - 2, y: marker.y - 2, width: 4, height: 4)),
+                         with: .color(tint.opacity(0.65)))
+        }
+        glow(context, at: center, radius: 34, color: Color(red: 0.34, green: 0.86, blue: 0.95), opacity: 0.14)
     }
 }
 

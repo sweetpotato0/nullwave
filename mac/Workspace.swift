@@ -4,7 +4,7 @@ import Combine
 @MainActor
 struct WorkspaceSlot: Identifiable {
     let id: UUID
-    let session: Session
+    var session: Session
     fileprivate let target: SessionThread?
     fileprivate let sequence: Int
     var terminal: ToolTerminal? = nil
@@ -57,7 +57,7 @@ final class Workspace: ObservableObject {
 
     // The directory browser never attaches to a thread. Each live tab owns its
     // own app-server connection, so its callbacks and approvals stay isolated.
-    let browser = Session()
+    @Published private(set) var browser = Session()
     private var browserObserver: AnyCancellable?
     private var observers: [UUID: AnyCancellable] = [:]
     private var initialActions: [UUID: AnyCancellable] = [:]
@@ -90,16 +90,53 @@ final class Workspace: ObservableObject {
     }
 
     init() {
-        browser.historyWillLoad = { [weak self] in self?.requestedStamp = CodexHistoryStamp.current() }
-        browser.historyDidLoad = { [weak self] rows in
-            guard let self else { return }
+        configureBrowser(browser)
+    }
+
+    private func configureBrowser(_ session: Session) {
+        session.historyWillLoad = { [weak self, weak session] in
+            guard let self, self.browser === session else { return }
+            self.requestedStamp = CodexHistoryStamp.current()
+        }
+        session.historyDidLoad = { [weak self, weak session] rows in
+            guard let self, self.browser === session else { return }
             self.historyStamp = self.requestedStamp
             self.restoreTabs(from: rows)
             self.replaceHistory(rows)
         }
-        browserObserver = browser.objectWillChange.sink { [weak self] _ in
-            self?.scheduleUIUpdate()
+        browserObserver = session.objectWillChange.sink { [weak self, weak session] _ in
+            guard let self, self.browser === session else { return }
+            self.scheduleUIUpdate()
         }
+    }
+
+    /// Move an initialized history transport into a session slot. A replacement
+    /// browser keeps the project index available while the selected chat resumes.
+    private func replaceBrowserAfterPromotion(_ project: URL) {
+        browser.historyWillLoad = nil
+        browser.historyDidLoad = nil
+        browserObserver = nil
+        let replacement = Session()
+        replacement.openProject(project)
+        browser = replacement
+        configureBrowser(replacement)
+    }
+
+    @discardableResult
+    private func promoteBrowser(_ transport: Session, into slotID: UUID, target: SessionThread) -> Bool {
+        guard browser === transport,
+              transport.canPromoteHistoryTransport,
+              let projectURL,
+              transport.projectURL == projectURL,
+              let index = slots.firstIndex(where: { $0.id == slotID }) else { return false }
+        if slots[index].session !== transport {
+            slots[index].session.close(force: true)
+            slots[index].session = transport
+            observers[slotID] = observe(transport, for: slotID)
+        }
+        replaceBrowserAfterPromotion(projectURL)
+        transport.resumeThread(target.id, summary: target)
+        return true
     }
 
     var projectURL: URL? { browser.projectURL }
@@ -277,7 +314,8 @@ final class Workspace: ObservableObject {
     }
 
     func newThread() {
-        guard canOpenThread else { return }
+        // Each tab owns its own app-server connection and can open immediately.
+        guard projectURL != nil else { return }
         openSlot(target: nil)
     }
 
@@ -371,7 +409,9 @@ final class Workspace: ObservableObject {
         if let existing = slots.first(where: { $0.nativeID == id }) {
             if existing.session.threadID == nil && existing.session.phase == .failed,
                let projectURL, let target = existing.target {
-                existing.session.openProject(projectURL, destination: .resume(target))
+                if !promoteBrowser(browser, into: existing.id, target: target) {
+                    existing.session.openProject(projectURL, destination: .resume(target))
+                }
             }
             selectSlot(existing.id)
             return
@@ -386,13 +426,30 @@ final class Workspace: ObservableObject {
         }
         // Each native slot connects independently, including clicks on a restored index.
         guard let row = historyByID[id] else { return }
-        openSlot(target: row)
+        if let projectURL, browser.canPromoteHistoryTransport, browser.projectURL == projectURL {
+            let connectedBrowser = browser
+            openSlot(target: row, using: connectedBrowser)
+            guard let slot = slots.first(where: { $0.session === connectedBrowser }) else { return }
+            _ = promoteBrowser(connectedBrowser, into: slot.id, target: row)
+        } else {
+            openSlot(target: row)
+        }
+    }
+
+    @discardableResult
+    private func observe(_ session: Session, for id: UUID) -> AnyCancellable {
+        session.objectWillChange.sink { [weak self] _ in
+            self?.scheduleUIUpdate()
+        }
     }
 
     private func openSlot(target: SessionThread?, select: Bool = true) {
+        openSlot(target: target, using: Session(), select: select)
+    }
+
+    private func openSlot(target: SessionThread?, using client: Session, select: Bool = true) {
         guard let projectURL else { return }
         sequence += 1
-        let client = Session()
         let slot = WorkspaceSlot(id: UUID(), session: client, target: target, sequence: sequence)
         addSlot(slot)
         if target == nil {
@@ -411,9 +468,11 @@ final class Workspace: ObservableObject {
                 self.slots[index].createdThreadID = id
             }
         }
-        observers[slot.id] = client.objectWillChange.sink { [weak self] _ in self?.scheduleUIUpdate() }
+        observers[slot.id] = observe(client, for: slot.id)
         if let target, !select {
             client.prepareRestoredTab(target, via: browser)
+        } else if target != nil, client === browser, client.canReadHistory {
+            if select { selectSlot(slot.id) }
         } else {
             if select { selectSlot(slot.id) }
             client.openProject(projectURL, destination: target.map(SessionDestination.resume) ?? .newThread)
@@ -428,7 +487,10 @@ final class Workspace: ObservableObject {
     private func attachRestoredSelection() {
         guard isCurrentProject, let slot = selectedSlot, slot.session.isRestoredTab,
               let target = slot.target, let projectURL else { return }
-        slot.session.openProject(projectURL, destination: .resume(target))
+        guard promoteBrowser(browser, into: slot.id, target: target) else {
+            slot.session.openProject(projectURL, destination: .resume(target))
+            return
+        }
     }
 
     func selectSlot(_ id: UUID) {

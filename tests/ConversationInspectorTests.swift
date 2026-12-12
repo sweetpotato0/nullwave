@@ -117,6 +117,19 @@ enum ConversationInspectorTests {
         defer { workspace.browser.close() }
         try await wait("Fixture app-server did not connect") { workspace.browser.canReadHistory }
         let inspectorState = StationInspectorState()
+        let markdownBrowser = FileBrowserState()
+        markdownBrowser.selection = "docs/README.md"
+        var openedMarkdownLink: TranscriptFileLink?
+        let markdownLinks = projectFileOpenURLAction(relativeToDocument: { markdownBrowser.selection }) {
+            openedMarkdownLink = $0
+        }
+        markdownLinks(URL(string: "examples/service")!)
+        guard let openedMarkdownLink,
+              try openedMarkdownLink.relativePath(in: project) == "docs/examples/service" else {
+            throw Failure(description: "A relative Markdown link was not routed to the project file browser")
+        }
+        print("PASS relative Markdown links route to the project file browser")
+
         let panel = ConversationInspector(workspace: workspace, files: inspectorState,
                                           onReference: { _ in }, onReferenceRange: { _, _, _ in }) {
             InspectorTestLinks()

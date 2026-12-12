@@ -106,6 +106,9 @@ import WebKit
         func nativeTranscriptFillsPane() -> Bool {
             tree().contains { $0.role == "AXScrollArea" && mainAreaStartsAtTop($0.rect) }
         }
+        func newConversationHeroVisible() -> Bool {
+            tree().contains { $0.role == "AXStaticText" && $0.label == "新建对话" }
+        }
         func bodyHasTitle() -> Bool {
             tree().contains { $0.role == "AXStaticText" && $0.label == title && $0.rect.midX > win.frame.minX + 258 }
         }
@@ -116,6 +119,21 @@ import WebKit
             if let problem { throw Failure(description: problem) }
         }
         try await wait("Project did not load") { work.canOpenThread }
+        let historyID = "01234567-89ab-4cde-8fab-0123456789ab"
+        try await wait("History fixture did not load") { work.history.contains { $0.id == historyID } }
+        let holdResume = project.appendingPathComponent("hold-resume")
+        let resumeRequest = project.appendingPathComponent("resume-request")
+        try Data().write(to: holdResume)
+        work.resumeThread(historyID)
+        try await wait("History resume RPC was not held") { FileManager.default.fileExists(atPath: resumeRequest.path) }
+        try await Task.sleep(nanoseconds: 250_000_000)
+        guard work.session.isResumingHistory, work.session.messages.isEmpty, !newConversationHeroVisible() else {
+            throw Failure(description: "History loading must show a stable restore state instead of the new conversation hero")
+        }
+        try FileManager.default.removeItem(at: holdResume)
+        try await wait("History session did not finish restoring") { work.session.canSend }
+        try? FileManager.default.removeItem(at: resumeRequest)
+        print("PASS history restoration stays in a stable loading state without flashing the new conversation hero")
         work.newThread()
         try await wait("Native app-server did not start") { work.session.canSend }
         guard let native = work.selectedID else { throw Failure(description: "Native selection missing") }
@@ -181,13 +199,28 @@ import WebKit
         let path = CommandLine.arguments.last!
         let thread: Packet = ["id": "01234567-89ab-4cde-8fab-0123456789ab", "name": "Fixture", "cwd": path, "model": "fixture-model",
                               "turns": [], "status": ["type": "idle"]]
+        let newThread: Packet = ["id": "11234567-89ab-4cde-8fab-0123456789ab", "name": "New fixture", "cwd": path, "model": "fixture-model",
+                                 "turns": [], "status": ["type": "idle"]]
         while let line = readLine(), let packet = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Packet {
             guard let id = packet["id"], let method = packet["method"] as? String else { continue }
             var result: Packet = [:]
             switch method {
             case "thread/list": result["data"] = [thread]
-            case "thread/start", "thread/read", "thread/resume": result = ["thread": thread, "model": "fixture-model"]
+            case "thread/start": result = ["thread": newThread, "model": "fixture-model"]
+            case "thread/read", "thread/resume": result = ["thread": thread, "model": "fixture-model"]
             default: break
+            }
+            if method == "thread/resume" {
+                let project = URL(fileURLWithPath: path, isDirectory: true)
+                let hold = project.appendingPathComponent("hold-resume")
+                if FileManager.default.fileExists(atPath: hold.path) {
+                    FileManager.default.createFile(atPath: project.appendingPathComponent("resume-request").path,
+                                                   contents: Data())
+                    let deadline = Date().addingTimeInterval(10)
+                    while FileManager.default.fileExists(atPath: hold.path), Date() < deadline {
+                        Thread.sleep(forTimeInterval: 0.01)
+                    }
+                }
             }
             var answer = try JSONSerialization.data(withJSONObject: ["id": id, "result": result])
             answer.append(10)

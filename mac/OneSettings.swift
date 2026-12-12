@@ -131,7 +131,13 @@ struct OneSettings: View {
             .frame(width: width, height: min(634, max(1, box.size.height - 28)))
             .position(x: box.size.width / 2, y: box.size.height / 2)
             .preferredColorScheme(.dark)
+        .onAppear(perform: normalizeBackdrop)
         }
+    }
+
+    private func normalizeBackdrop() {
+        let allowed = Set(["纯净深色", "极光脉冲", "电路网格", "量子粒子", "星轨回廊", "潮汐流线", "轨道环"])
+        if !allowed.contains(backdrop) { backdrop = "纯净深色" }
     }
 
     private func title(_ name: String, hint: String? = nil) -> some View {
@@ -190,12 +196,12 @@ struct OneSettings: View {
                     Spacer()
                     Button("纯净深色 (0 fps)") { backdrop = "纯净深色" }.controlSize(.small)
                 }
-                let options = [("电影雷雨夜", "bolt", "斜雨 · 滑落水珠 · 分叉闪电", OneStyle.ink(0x89b4fa)),
-                               ("夏夜萤火", "sparkles", "有机慢游 · 微光尾迹", OneStyle.ink(0xf9e2af)),
-                               ("深空星雨", "globe", "三层星海 · 暗星云 · 流星", OneStyle.ink(0xf5c2e7)),
-                               ("午夜窗影", "eye", "周边散景 · 护眼留白 · 流光掠窗", OneStyle.ink(0xfab387)),
-                               ("极光脉冲", "waveform.path.ecg", "柔和极光 · 慢速波纹 · 低对比度", OneStyle.ink(0x72dfdd)),
-                               ("电路网格", "point.3.connected.trianglepath.dotted", "细线网格 · 节点脉冲 · 科技感", OneStyle.ink(0x82aaff))]
+                let options = [("极光脉冲", "waveform.path.ecg", "柔和极光 · 慢速波纹 · 低对比度", OneStyle.ink(0x72dfdd)),
+                               ("电路网格", "point.3.connected.trianglepath.dotted", "细线网格 · 节点脉冲 · 科技感", OneStyle.ink(0x82aaff)),
+                               ("量子粒子", "sparkle.magnifyingglass", "粒子漂移 · 聚散呼吸 · 低负载", OneStyle.ink(0xcba6f7)),
+                               ("星轨回廊", "star.leadinghalf.filled", "同心星轨 · 缓慢旋转 · 深空蓝", OneStyle.ink(0x91b8ff)),
+                               ("潮汐流线", "water.waves", "多层流线 · 柔和呼吸 · 低对比度", OneStyle.ink(0x63d8dc)),
+                               ("轨道环", "circle.dashed.inset.filled", "轨道环带 · 节点运动 · 科技感", OneStyle.ink(0x82d9f1))]
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                     ForEach(options, id: \.0) { name, icon, detail, tint in
                         Button { backdrop = name } label: {
