@@ -87,11 +87,10 @@ struct OneTerminal: View {
             } else if let claude = workspace.selectedSlot?.claude {
                 ClaudeSessionView(session: claude, draft: $draft).id(workspace.selectedID)
             } else if let terminal = workspace.selectedSlot?.terminal {
-                ToolTerminalView(terminal: terminal, sessionTitle: workspace.selectedSlot?.customTitle)
+                ToolTerminalView(terminal: terminal)
                     .id(workspace.selectedID)
             } else {
-                LiveTerminal(session: session, draft: $draft, title: workspace.selectedSlot?.title ?? "Codex",
-                             onNew: onNew, canOpenThread: workspace.canOpenThread)
+                LiveTerminal(session: session, draft: $draft, onNew: onNew, canOpenThread: workspace.canOpenThread)
                     .id(workspace.selectedID)
             }
         }
@@ -345,7 +344,6 @@ private struct LiveTerminal: View {
     private var pointSize: CGFloat { typography.pointSize }
     @ObservedObject var session: Session
     @Binding var draft: String
-    let title: String
     let onNew: () -> Void
     let canOpenThread: Bool
     @State private var follow = true
@@ -355,24 +353,6 @@ private struct LiveTerminal: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SignalHeading(tool: .codex, title: title, subtitle: session.projectURL.map(displayPath), presentation: .workbench) {
-                if let version = session.cliVersion {
-                    Text(verbatim: version).lineLimit(1).foregroundStyle(TerminalInk.subtle)
-                        .help("Codex 版本 " + version)
-                }
-                if let id = session.threadID, let url = CodexDesktopThread.url(for: id) {
-                    Button {
-                        session.openInCodex { NSWorkspace.shared.open(url) }
-                    } label: {
-                        Image(systemName: "arrow.up.forward.app")
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!session.canNavigate || session.messages.isEmpty)
-                    .accessibilityLabel("在 Codex 中打开此会话")
-                    .help(session.canNavigate ? "在 Codex 官方客户端继续此会话" : "当前操作结束后可在 Codex 中继续")
-                }
-                StationKeycap(text: Action.terminal.shortcut).help("聚焦输入框")
-            }
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: max(8, pointSize * 0.60 + typography.lineSpacing(size: pointSize))) {
@@ -398,7 +378,11 @@ private struct LiveTerminal: View {
                             case .commands(let commands): CommandSummaryRow(messages: commands)
                             }
                         }
-                        if let error = session.errorMessage {
+                        if let reconnect = session.reconnectStatus {
+                            CodexReconnectRow(status: reconnect)
+                                .id(reconnect.id)
+                                .padding(.horizontal, 10)
+                        } else if let error = session.errorMessage {
                             TerminalError(message: error).padding(.horizontal, 10)
                         }
                         Color.clear.frame(height: 1).id("output-end")
@@ -414,6 +398,10 @@ private struct LiveTerminal: View {
                 .onChange(of: session.messages.last?.activity?.output.utf8.count) { _ in
                     if follow { reader.scrollTo("output-end", anchor: .bottom) }
                 }
+                .onChange(of: session.reconnectStatus?.id) { id in
+                    guard id != nil, follow else { return }
+                    reader.scrollTo("output-end", anchor: .bottom)
+                }
                 .onChange(of: typography) { _ in
                     if follow { DispatchQueue.main.async { reader.scrollTo("output-end", anchor: .bottom) } }
                 }
@@ -421,7 +409,7 @@ private struct LiveTerminal: View {
                     if enabled { reader.scrollTo("output-end", anchor: .bottom) }
                 }
             }
-            if session.phase == .running, let started = session.runningSince {
+            if session.phase == .running, let started = session.runningSince, session.reconnectStatus == nil {
                 OneWorkingLine(started: started, pointSize: pointSize, operation: session.currentOperation)
             }
             if let approval = session.approval {
@@ -473,6 +461,17 @@ private struct LiveTerminal: View {
                     Text(UserDefaults.standard.bool(forKey: "oneComposerCommandReturn") ? "⌘↵ 发送 · ↵ 换行" : "↵ 发送 · ⇧↵ 换行").lineLimit(1)
                 }
                 Spacer()
+                if let id = session.threadID, let url = CodexDesktopThread.url(for: id) {
+                    Button {
+                        session.openInCodex { NSWorkspace.shared.open(url) }
+                    } label: {
+                        Image(systemName: "arrow.up.forward.app")
+                    }
+                    .disabled(!session.canNavigate || session.messages.isEmpty)
+                    .accessibilityLabel("在 Codex 中打开此会话")
+                    .help(session.canNavigate ? "在 Codex 官方客户端继续此会话" : "当前操作结束后可在 Codex 中继续")
+                }
+                StationKeycap(text: Action.terminal.shortcut).help("聚焦输入框")
                 Button { follow.toggle() } label: {
                     Image(systemName: follow ? "arrow.down.to.line" : "pause")
                 }.help(follow ? "暂停跟随输出" : "跟随最新输出")

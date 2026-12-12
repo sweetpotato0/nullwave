@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WebKit
 
 @MainActor private struct PresentationWindow: View {
     @ObservedObject var shelf: ProjectShelf
@@ -24,7 +25,6 @@ import SwiftUI
             guard node.responds(to: NSSelectorFromString(key)) else { return nil }
             return node.value(forKey: key) as? T
         }
-        var id: String { attribute("accessibilityIdentifier") ?? "" }
         var rect: NSRect { (attribute("accessibilityFrame") as NSValue?)?.rectValue ?? .zero }
         var role: String { attribute("accessibilityRole") ?? "" }
         var label: String {
@@ -76,7 +76,6 @@ import SwiftUI
             win.close()
         }
         func tree() -> [Element] { Element(node: host).tree }
-        func mode(_ label: String) -> Element? { tree().first { $0.id == "codex-mode-" + label && !$0.rect.isEmpty } }
         let title = "同名验证"
         // SwiftUI virtualizes the project list. Hit-test the scroll area to retrieve each actual row button.
         func row(_ expected: String) -> Element? {
@@ -92,7 +91,22 @@ import SwiftUI
             }
             return nil
         }
-        func headerHasTitle() -> Bool {
+        func mainAreaStartsAtTop(_ rect: CGRect) -> Bool {
+            abs(rect.maxY - win.frame.maxY) < 2 && rect.minX >= win.frame.minX + 258 && rect.width > 200
+        }
+        func visibleWebView(in view: NSView) -> WKWebView? {
+            if view.isHiddenOrHasHiddenAncestor { return nil }
+            if let web = view as? WKWebView { return web }
+            return view.subviews.lazy.compactMap { visibleWebView(in: $0) }.first
+        }
+        func terminalFillsPane() -> Bool {
+            guard let web = visibleWebView(in: host) else { return false }
+            return mainAreaStartsAtTop(win.convertToScreen(web.convert(web.bounds, to: nil)))
+        }
+        func nativeTranscriptFillsPane() -> Bool {
+            tree().contains { $0.role == "AXScrollArea" && mainAreaStartsAtTop($0.rect) }
+        }
+        func bodyHasTitle() -> Bool {
             tree().contains { $0.role == "AXStaticText" && $0.label == title && $0.rect.midX > win.frame.minX + 258 }
         }
         func rename(_ id: UUID) async throws {
@@ -106,46 +120,66 @@ import SwiftUI
         try await wait("Native app-server did not start") { work.session.canSend }
         guard let native = work.selectedID else { throw Failure(description: "Native selection missing") }
         try await rename(native)
-        try await wait("Workbench label does not match") { mode("workbench")?.label.contains("Codex 工作台") == true }
+        try await wait("Native transcript must reach the top of the conversation") {
+            nativeTranscriptFillsPane() && !bodyHasTitle()
+        }
+        if CodexDesktopThread.url(for: work.session.threadID ?? "") != nil {
+            try await wait("Native Codex action missing from the footer") {
+                tree().contains { $0.role == "AXButton" && $0.label.contains("在 Codex 中打开此会话") && $0.rect.midY < win.frame.midY }
+            }
+        }
         guard let cli = work.openTerminal(.codex), let cliTerminal = work.selectedSlot?.terminal else {
             throw Failure(description: "Failed to create CLI")
         }
         try await rename(cli)
         try await wait("CLI app did not receive PTY fixture output: " + cliTerminal.statusText) { cliTerminal.preview.contains("CLI window fixture ready") }
-        try await wait("CLI label does not match") { mode("cli")?.label.contains("Codex CLI") == true }
+        try await wait("CLI viewport must reach the top of the conversation") { terminalFillsPane() && !bodyHasTitle() }
         try await wait("Same-title Codex rows must expose separate workbench and CLI labels") {
-            headerHasTitle() && row("Codex 工作台") != nil && row("Codex CLI") != nil
+            row("Codex 工作台") != nil && row("Codex CLI") != nil
         }
         guard let nativeRow = row("Codex 工作台"), let cliRow = row("Codex CLI"), nativeRow.rect != cliRow.rect else {
             throw Failure(description: "Same-title sidebar buttons must be independently clickable")
         }
         print("PASS same-title Codex rows: " + nativeRow.label + " | " + cliRow.label)
         nativeRow.click(win)
-        try await wait("Sidebar click did not restore the native header and custom title") {
-            work.selectedID == native && mode("workbench") != nil && mode("cli") == nil && headerHasTitle()
+        try await wait("Sidebar click did not restore the native transcript") {
+            work.selectedID == native && nativeTranscriptFillsPane() && !bodyHasTitle()
         }
-        guard let shell = work.openTerminal(.shell) else { throw Failure(description: "Failed to create Shell") }
-        try await wait("Shell retains a Codex mode label") { work.selectedID == shell && mode("workbench") == nil && mode("cli") == nil }
+        guard let shell = work.openTerminal(.shell), let shellTerminal = work.selectedSlot?.terminal else { throw Failure(description: "Failed to create Shell") }
+        try await wait("Shell viewport must reach the top") { work.selectedID == shell && terminalFillsPane() }
         guard let cliControl = row("Codex CLI") else { throw Failure(description: "Missing CLI sidebar control") }
         cliControl.click(win)
-        try await wait("Sidebar click did not return to same CLI") { work.selectedID == cli && mode("cli") != nil && mode("workbench") == nil && cliTerminal.isRunning && headerHasTitle() }
+        try await wait("Sidebar click did not return to same CLI") {
+            work.selectedID == cli && terminalFillsPane() && cliTerminal.isRunning && !bodyHasTitle()
+        }
         cliTerminal.submit("fixture-input")
         try await wait("CLI input and output no longer work") { cliTerminal.preview.contains("echo: fixture-input") }
-        print("PASS live window, native → CLI → native → shell → CLI, terminal accepted input, rendered reply, no stale mode label")
+        print("PASS native, CLI and shell panes reach the top after switching; CLI input and output work")
         for width: CGFloat in [780, 650] {
             win.setContentSize(.init(width: width, height: 620))
-            try await wait("CLI label clipped at \(width)") {
-                guard let button = mode("cli") else { return false }
-                return abs(win.frame.width - width) < 1 && win.frame.contains(button.rect) && button.rect.minX >= win.frame.minX + 258
+            try await wait("CLI viewport at window width \(width)") {
+                abs(win.frame.width - width) < 1 && terminalFillsPane() && !bodyHasTitle()
             }
         }
-        print("PASS Codex CLI remains visible at 780 and 650 pt window widths")
+        print("PASS full-height CLI at 1080, 780 and 650 pt")
+        func restartButton() -> Element? {
+            tree().first { $0.role == "AXButton" && $0.label.contains("重新启动") && !$0.rect.isEmpty }
+        }
+        work.selectSlot(shell)
+        try await wait("Shell must be interactive") { shellTerminal.isRunning && terminalFillsPane() }
+        shellTerminal.submit("exit")
+        try await wait("Exited shell must offer restart") { !shellTerminal.isRunning && restartButton() != nil }
+        restartButton()?.click(win)
+        try await wait("Restarted shell must regain the entire viewport") {
+            shellTerminal.isRunning && terminalFillsPane() && restartButton() == nil
+        }
+        print("PASS exited shell offers restart and restores an interactive viewport")
     }
     // The test bundle invokes itself as workbench-core. No personal history or provider credentials are used.
     nonisolated private static func serveProject() throws {
         typealias Packet = [String: Any]
         let path = CommandLine.arguments.last!
-        let thread: Packet = ["id": "presentation-native", "name": "Fixture", "cwd": path, "model": "fixture-model",
+        let thread: Packet = ["id": "01234567-89ab-4cde-8fab-0123456789ab", "name": "Fixture", "cwd": path, "model": "fixture-model",
                               "turns": [], "status": ["type": "idle"]]
         while let line = readLine(), let packet = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Packet {
             guard let id = packet["id"], let method = packet["method"] as? String else { continue }

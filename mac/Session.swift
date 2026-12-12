@@ -217,6 +217,13 @@ struct SessionApproval: Identifiable {
     let detail: String
 }
 
+struct CodexReconnectStatus: Identifiable, Equatable {
+    let id: UUID
+    let attempt: Int?
+    let limit: Int?
+    let detail: String
+}
+
 private typealias Object = [String: Any]
 
 private struct PendingApproval {
@@ -233,6 +240,7 @@ final class Session: ObservableObject {
     @Published private(set) var messages: [SessionMessage] = []
     @Published private(set) var threadID: String?
     @Published private(set) var phase: SessionPhase = .idle
+    @Published private(set) var reconnectStatus: CodexReconnectStatus?
     private(set) var readyStatusText = "就绪"
     @Published private(set) var errorMessage: String?
     @Published private(set) var tokens: Int?
@@ -882,6 +890,7 @@ final class Session: ObservableObject {
 
     func stop() {
         guard phase == .running || phase == .waiting, !stopRequested else { return }
+        reconnectStatus = nil
         flushText()
         stopRequested = true
         if let confirmedTurn { interrupt(confirmedTurn) }
@@ -1089,6 +1098,7 @@ final class Session: ObservableObject {
             if stopRequested { interrupt(turnID) }
         case "turn/completed":
             flushText()
+            reconnectStatus = nil
             endOperations()
             finishedTurns.insert(turnID)
             runningSince = nil
@@ -1110,15 +1120,18 @@ final class Session: ObservableObject {
             }
         case "item/agentMessage/delta", "item/plan/delta":
             guard let id = params["itemId"] as? String, let delta = params["delta"] as? String else { return }
+            reconnectStatus = nil
             let key = turnID + ":" + id
             enqueueText(delta, key: key)
         case "turn/plan/updated":
+            reconnectStatus = nil
             let steps = params["plan"] as? [Object] ?? []
             activePlanStep = steps.first { $0["status"] as? String == "inProgress" }?["step"] as? String
             updateOperation()
         case "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress":
             guard let id = params["itemId"] as? String,
                   let chunk = (params["delta"] ?? params["message"]) as? String, !chunk.isEmpty else { return }
+            reconnectStatus = nil
             let key = turnID + ":" + id
             let old = messageIndex[key].map { messages[$0] }
             let label = method.contains("commandExecution") ? "Running command" : (method.contains("fileChange") ? "File changes" : "Tool")
@@ -1129,12 +1142,14 @@ final class Session: ObservableObject {
             message.activity = activity
             upsert(message)
         case "item/fileChange/patchUpdated":
+            reconnectStatus = nil
             if let id = params["itemId"] as? String, let changes = params["changes"] as? [Object] {
                 recordProposal(id, changes)
                 render(["id": id, "type": "fileChange", "changes": changes, "status": "inProgress"], turn: turnID)
             }
         case "item/started", "item/completed":
             if let item = params["item"] as? Object {
+                reconnectStatus = nil
                 flushText()
                 trackOperation(item, starting: method == "item/started")
                 if method == "item/started", item["type"] as? String == "fileChange",
@@ -1146,10 +1161,44 @@ final class Session: ObservableObject {
             }
         case "error":
             if let info = params["error"] as? Object, let message = info["message"] as? String {
-                errorMessage = (params["willRetry"] as? Bool == true ? "正在重试：" : "") + message
+                if params["willRetry"] as? Bool == true,
+                   Self.isTransportRetry(info["codexErrorInfo"]) {
+                    let progress = Self.reconnectProgress(message)
+                    let details = (info["additionalDetails"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let detail = details.flatMap { $0.isEmpty ? nil : $0 } ?? message
+                    let existing = reconnectStatus
+                    reconnectStatus = CodexReconnectStatus(
+                        id: existing?.id ?? UUID(),
+                        attempt: progress?.attempt,
+                        limit: progress?.limit,
+                        detail: detail
+                    )
+                    errorMessage = nil
+                } else {
+                    reconnectStatus = nil
+                    errorMessage = message
+                }
             }
         default: break
         }
+    }
+
+    private static func isTransportRetry(_ value: Any?) -> Bool {
+        guard let info = value as? Object else { return false }
+        return ["httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected"]
+            .contains { info[$0] != nil }
+    }
+
+    private static func reconnectProgress(_ message: String) -> (attempt: Int, limit: Int)? {
+        let pattern = #"^Reconnecting\.\.\.\s*(\d+)\s*/\s*(\d+)\s*$"#
+        guard let expression = try? NSRegularExpression(pattern: pattern),
+              let match = expression.firstMatch(in: message, range: NSRange(message.startIndex..., in: message)),
+              let attemptRange = Range(match.range(at: 1), in: message),
+              let limitRange = Range(match.range(at: 2), in: message),
+              let attempt = Int(message[attemptRange]), let limit = Int(message[limitRange]), limit > 0 else {
+            return nil
+        }
+        return (attempt, limit)
     }
 
     private func serverRequest(_ rpcID: Any, _ method: String, _ params: Object) {
@@ -1388,6 +1437,7 @@ final class Session: ObservableObject {
     }
 
     private func clearThread() {
+        reconnectStatus = nil
         readyStatusText = "就绪"
         restoredPreviewID = nil
         overviewSource = nil
@@ -1439,6 +1489,7 @@ final class Session: ObservableObject {
     }
 
     private func disconnect() {
+        reconnectStatus = nil
         flushText()
         endOperations()
         cancelFollowing()
@@ -1463,6 +1514,7 @@ final class Session: ObservableObject {
     }
 
     private func fail(_ message: String) {
+        reconnectStatus = nil
         runningSince = nil
         errorMessage = message
         phase = .failed

@@ -14,19 +14,11 @@ struct ClaudeSessionView: View {
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: fontSize * 0.5 + typography.lineSpacing(size: fontSize)) {
-                        HStack(alignment: .top, spacing: 10) {
-                            OneToolGlyph(tool: .claude, size: fontSize * 1.25)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Claude Code").bold().foregroundStyle(orange)
-                                Text(verbatim: (session.projectURL.path as NSString).abbreviatingWithTildeInPath)
-                                    .foregroundStyle(quiet)
-                            }
-                        }.padding(.horizontal, 4).padding(.top, 14).padding(.bottom, 7)
                         ForEach(session.messages) { message in
                             TerminalItem(message: message).id(message.id)
                         }
                         Color.clear.frame(height: 1).id("claude-end")
-                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
                 }
                 .onChange(of: typography) { _ in
                     if session.isRunning { DispatchQueue.main.async { reader.scrollTo("claude-end", anchor: .bottom) } }

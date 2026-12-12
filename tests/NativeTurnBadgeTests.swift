@@ -35,6 +35,17 @@ enum NativeTurnBadgeTests {
             try emit(["id": id, "result": result])
             if method == "turn/start", turns == 1 {
                 try event("turn/started", ["turn": ["id": "turn-1", "status": "inProgress"]])
+                try event("error", ["turnId": "turn-1", "willRetry": true,
+                                     "error": ["message": "Reconnecting... 1/5",
+                                               "codexErrorInfo": ["responseStreamDisconnected": ["httpStatusCode": NSNull()]],
+                                               "additionalDetails": "stream disconnected before completion"]])
+                Thread.sleep(forTimeInterval: 0.12)
+                try event("error", ["turnId": "turn-1", "willRetry": true,
+                                     "error": ["message": "Reconnecting... 2/5",
+                                               "codexErrorInfo": ["responseStreamDisconnected": ["httpStatusCode": NSNull()]],
+                                               "additionalDetails": "stream disconnected before completion"]])
+                Thread.sleep(forTimeInterval: 0.12)
+                try event("item/agentMessage/delta", ["turnId": "turn-1", "itemId": "assistant", "delta": "recovered"])
                 try emit(["id": "permission-1", "method": "item/commandExecution/requestApproval",
                           "params": ["threadId": thread, "turnId": "turn-1", "itemId": "cmd", "command": "pwd"]])
                 try event("thread/status/changed", ["threadId": "foreign-child", "status": ["type": "active"]])
@@ -43,6 +54,15 @@ enum NativeTurnBadgeTests {
                 try event("turn/started", ["turn": ["id": "turn-1", "status": "inProgress"]])
                 try event("turn/started", ["threadId": "foreign-child", "turn": ["id": "foreign-turn", "status": "inProgress"]])
             } else if method == "turn/start", turns == 3 {
+                try event("error", ["turnId": "turn-3", "willRetry": true,
+                                     "error": ["message": "Reconnecting... 1/5",
+                                               "codexErrorInfo": ["responseStreamDisconnected": ["httpStatusCode": NSNull()]],
+                                               "additionalDetails": "temporary stream interruption"]])
+                Thread.sleep(forTimeInterval: 0.12)
+                try event("error", ["turnId": "turn-3", "willRetry": false,
+                                     "error": ["message": "terminal provider error",
+                                               "codexErrorInfo": ["responseStreamDisconnected": ["httpStatusCode": NSNull()]]]])
+                Thread.sleep(forTimeInterval: 0.12)
                 try event("turn/completed", ["turn": ["id": "turn-3", "status": "failed", "error": ["message": "fixture failure"]]])
             }
         }
@@ -67,6 +87,20 @@ enum NativeTurnBadgeTests {
         codex.openProject(project, destination: .resume(SessionThread(id: "native-activity", title: "fixture", updatedAt: nil)))
         try await wait("Codex restored stale history as an executing turn") { codex.canSend && codex.readyStatusText == "已完成" }
         codex.send("request approval")
+        try await wait("Codex retryable stream interruption was not surfaced") {
+            codex.reconnectStatus?.attempt == 1
+        }
+        guard let reconnectEpisode = codex.reconnectStatus else { throw Failure(description: "Missing reconnection episode") }
+        guard reconnectEpisode.limit == 5,
+              reconnectEpisode.detail == "stream disconnected before completion" else {
+            throw Failure(description: "Codex reconnection detail or retry limit was not preserved")
+        }
+        try await wait("Codex retry progress did not advance within the same episode") {
+            codex.reconnectStatus?.attempt == 2 && codex.reconnectStatus?.id == reconnectEpisode.id
+        }
+        try await wait("Recovered Codex stream should clear its transient status") {
+            codex.phase == .waiting && codex.approval != nil && codex.reconnectStatus == nil
+        }
         try await wait("Codex approval should pause activity") { codex.phase == .waiting && codex.approval != nil }
         codex.respondToApproval(allow: true)
         try await wait("Codex resolving the approval should resume activity") { codex.phase == .running && codex.approval == nil }
@@ -75,8 +109,13 @@ enum NativeTurnBadgeTests {
         codex.send("finish in start reply")
         try await wait("A completed start reply left Codex running") { codex.canSend && codex.readyStatusText == "已完成" }
         codex.send("fail in completion")
-        try await wait("Codex failed turn should stop activity") { codex.phase == .failed && codex.canSend && codex.runningSince == nil }
-        print("PASS Codex stale resume, working, approval, resumed work, interruption, late/foreign events, completed start reply and failure")
+        try await wait("Terminal Codex error should clear its retry status") {
+            codex.errorMessage == "terminal provider error" && codex.reconnectStatus == nil
+        }
+        try await wait("Codex failed turn should stop activity") {
+            codex.phase == .failed && codex.canSend && codex.runningSince == nil && codex.reconnectStatus == nil
+        }
+        print("PASS Codex stale resume, working, retry progress, stable retry episode, recovery, approval, interruption, late/foreign events, completed start reply and terminal failure")
 
         // Hold the CLI alive after reporting its final result to distinguish process and turn lifetime.
         let script = root.appendingPathComponent("claude-fixture")

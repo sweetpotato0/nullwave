@@ -772,25 +772,21 @@ private final class ToolScreen: NSObject, WKScriptMessageHandler, WKNavigationDe
 struct ToolTerminalView: View {
     @ObservedObject var terminal: ToolTerminal
     var isPrimary = true
-    var sessionTitle: String? = nil
     @OneTypographyPreference private var typography
     private let phosphor = Color(red: 0.71, green: 1, blue: 0.41)
     private let surface = Color(red: 11 / 255, green: 16 / 255, blue: 14 / 255)
 
     var body: some View {
         VStack(spacing: 0) {
-            SignalHeading(tool: terminal.tool, title: headingTitle,
-                          subtitle: (terminal.projectURL.path as NSString).abbreviatingWithTildeInPath,
-                          presentation: terminal.tool == .codex ? .cli : nil) {
-                SessionStatusMark(phase: terminal.badgePhase, tint: phosphor, dotSize: 5)
-                Text(terminal.badgeStatus).lineLimit(1)
-                if isPrimary { StationKeycap(text: Action.terminal.shortcut).help("聚焦终端") }
-                if terminal.webView != nil && !terminal.isRunning {
-                    Button("重新启动") { terminal.restart() }.controlSize(.small)
-                }
-            }
             if terminal.webView != nil {
                 ToolWebHost(terminal: terminal, typography: typography, isPrimary: isPrimary)
+                if !terminal.isRunning {
+                    HStack {
+                        Text(terminal.statusText).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("重新启动") { terminal.restart() }.controlSize(.small)
+                    }.font(.caption).padding(.horizontal, 10).padding(.vertical, 5)
+                }
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "terminal").font(.system(size: 30)).foregroundColor(phosphor)
@@ -812,10 +808,6 @@ struct ToolTerminalView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private var headingTitle: String? {
-        if terminal.tool == .codex { return sessionTitle }
-        return terminal.tool == .shell ? terminal.shellName : terminal.tool.title
-    }
 }
 
 private struct ToolWebHost: NSViewRepresentable {
