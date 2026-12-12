@@ -84,6 +84,17 @@ import SwiftUI
                 .joined(separator: " ")
         }
         var frame: CGRect { (attribute("accessibilityFrame") as NSValue?)?.rectValue ?? .zero }
+        @MainActor func click(in window: NSWindow) {
+            let rect = frame
+            precondition(!rect.isEmpty)
+            let point = window.convertPoint(fromScreen: CGPoint(x: rect.midX, y: rect.midY))
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+                NSApp.postEvent(event, atStart: false)
+            }
+        }
         var tree: [Element] {
             let children: [NSObject] = attribute("accessibilityChildren") ?? []
             return [self] + children.flatMap { Element(object: $0).tree }
@@ -112,17 +123,7 @@ import SwiftUI
         func element(_ id: String) -> Element? { Element(object: host).tree.first { $0.id == id } }
         func badge() -> Element? { element("session-status-badge") }
         func card() -> Element? { element("session-status-details") }
-        func click(_ element: Element) {
-            let rect = element.frame
-            precondition(!rect.isEmpty)
-            let point = window.convertPoint(fromScreen: CGPoint(x: rect.midX, y: rect.midY))
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                    context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
-                NSApp.postEvent(event, atStart: false)
-            }
-        }
+        func click(_ element: Element) { element.click(in: window) }
         func openCard(containing title: String) async throws -> Element {
             try await wait("Missing \(title) badge") { badge()?.text.contains(title) == true && card() == nil }
             click(badge()!)
@@ -211,6 +212,89 @@ import SwiftUI
         print("PASS switching back restores the correct usage and Escape dismisses")
     }
 
+    private static func checkResourcePanel() async throws {
+        let shelf = ProjectShelf()
+        let top = OneTopBar(shelf: shelf, workspace: shelf.current, sidebar: true, overviewOpen: false,
+                            usageOpen: false, onPrompts: {}, onHandoff: {}, onDashboard: {}, run: { _ in })
+        let host = NSHostingView(rootView: VStack(spacing: 0) { top; Color.black }
+            .oneUsageOverlay(enabled: true).environment(\.accessibilityEnabled, true))
+        let window = NSWindow(contentRect: .init(x: 30, y: 40, width: 800, height: 510),
+                              styleMask: [.titled, .miniaturizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.level = .floating
+        if #available(macOS 14, *) { NSApp.activate() }
+        else { NSApp.activate(ignoringOtherApps: true) }
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        defer { window.close() }
+
+        func element(_ id: String) -> Element? { Element(object: host).tree.first { $0.id == id } }
+        func card() -> Element? { element("system-resource-details") }
+        func rows() -> [Element] {
+            (card()?.tree ?? []).filter { $0.id.hasPrefix("resource-process-") }.sorted { $0.frame.minY > $1.frame.minY }
+        }
+        func click(_ id: String) throws {
+            guard let button = element(id) else { throw Failure(description: "Missing " + id) }
+            button.click(in: window)
+        }
+        try await wait("Missing system status button") { element("system-resource-badge") != nil }
+        try click("system-resource-badge")
+        try await wait("Resource panel did not receive ten live processes and bandwidth") {
+            rows().count == 10 && rows().first?.text.contains("%") == true
+                && element("resource-network-upload")?.text.contains("/s") == true
+                && element("resource-network-download")?.text.contains("/s") == true
+        }
+        let panel = try requiredFrame(card())
+        let anchor = try requiredFrame(element("system-resource-badge"))
+        let content = window.convertToScreen(host.convert(host.bounds, to: nil))
+        guard content.contains(panel), panel.maxY <= anchor.minY + 1,
+              rows().allSatisfy({ panel.contains($0.frame) }),
+              element("resource-cpu-history")?.text.contains("%") == true,
+              element("resource-memory-history")?.text.contains("GiB") == true else {
+            throw Failure(description: "Resource panel, rows, anchor or live curves missing at 800 × 510")
+        }
+        func values(byMemory: Bool) -> [Double] {
+            rows().compactMap { row in
+                let fields = row.text.components(separatedBy: byMemory ? "内存 " : "CPU ")
+                guard fields.count == 2, let token = fields.last else { return nil }
+                if !byMemory { return Double(token.prefix(while: { $0 != "%" })) }
+                let memory = token.split(separator: " ")
+                guard memory.count >= 2, let value = Double(memory[0]) else { return nil }
+                let scale: [String: Double] = ["B": 1, "KiB": 1024, "MiB": 1_048_576, "GiB": 1_073_741_824]
+                return scale[String(memory[1])].map { value * $0 }
+            }
+        }
+        func sortedRows(byMemory: Bool) -> Bool {
+            let numbers = values(byMemory: byMemory)
+            return numbers.count == 10 && numbers == numbers.sorted(by: >)
+        }
+        try await wait("Initial CPU rank is not descending") { sortedRows(byMemory: false) }
+        try click("resource-sort-memory")
+        try await wait("Memory rank control did not reorder the live rows") {
+            element("resource-sort-memory")?.text.contains("降序") == true && sortedRows(byMemory: true)
+        }
+        try click("resource-sort-cpu")
+        try await wait("CPU rank control did not restore descending order") {
+            element("resource-sort-cpu")?.text.contains("降序") == true && sortedRows(byMemory: false)
+        }
+        try click("system-resource-badge")
+        try await wait("Second click did not close system resources") { card() == nil }
+        try click("system-resource-badge")
+        try await wait("Could not reopen system resources") { card() != nil }
+        let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53)!
+        NSApp.postEvent(escape, atStart: false)
+        try await wait("Escape did not close system resources") { card() == nil }
+        print("PASS real resource button, constrained card with ten visible processes, live system metrics, both rankings, toggle and Escape")
+    }
+
+    private static func requiredFrame(_ element: Element?) throws -> CGRect {
+        guard let frame = element?.frame, !frame.isEmpty else { throw Failure(description: "Missing accessibility frame") }
+        return frame
+    }
+
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "codex" { try serveCodex(); return }
         setbuf(stdout, nil)
@@ -222,6 +306,7 @@ import SwiftUI
                 try await TerminalBadgeTests.run()
                 try AntigravityBadgeTests.run()
                 try await checkWindow(stage: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))
+                try await checkResourcePanel()
                 exit(0)
             } catch {
                 print("FAIL", error)

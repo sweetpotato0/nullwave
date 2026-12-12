@@ -81,11 +81,44 @@ struct StationStatus: View {
     @StateObject private var telemetry = OneTelemetry()
     let showsChart: Bool
 
+    @State private var showingDetails = false
+    @State private var windowVisible = false
+    @Environment(\.isEnabled) private var enabled
+
     var body: some View {
+        Button { showingDetails.toggle() } label: {
+            statusLabel
+        }
+        .buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 13))
+        .accessibilityLabel("本机资源与进程")
+        .accessibilityIdentifier("system-resource-badge")
+        .accessibilityValue("CPU " + cpuText + "，内存 " + memoryText)
+        .accessibilityAddTraits(showingDetails ? .isSelected : [])
+        .help("查看本机 CPU、内存、网速和进程排行")
+        .usagePopover(isPresented: showingDetails && enabled, dismiss: { showingDetails = false }) {
+            SystemResourceMonitor(telemetry: telemetry, windowVisible: windowVisible)
+        }
+        .background {
+            BackdropWindowObserver { visible in
+                windowVisible = visible
+                if visible { telemetry.start() } else { telemetry.stop() }
+            }
+        }
+        .onChange(of: enabled) { if !$0 { showingDetails = false } }
+        .onDisappear {
+            showingDetails = false
+            telemetry.stop()
+        }
+    }
+
+    private var cpuText: String { telemetry.cpu.map { "\($0)%" } ?? "—" }
+    private var memoryText: String { telemetry.memoryGiB.map { String(format: "%.1fG", $0) } ?? "—" }
+
+    private var statusLabel: some View {
         HStack(spacing: showsChart ? 7 : 5) {
             Text(verbatim: "\(shelf.projects.reduce(0) { $0 + $1.slots.count }) 会话")
             Capsule().fill(NWInk.edge).frame(width: 1, height: 10)
-            Text(verbatim: "CPU " + (telemetry.cpu.map { "\($0)%" } ?? "—"))
+            Text(verbatim: "CPU " + cpuText)
             if showsChart {
                 Canvas { context, size in
                     for (index, sample) in telemetry.samples.suffix(19).enumerated() {
@@ -96,18 +129,13 @@ struct StationStatus: View {
                 }.frame(width: 38, height: 13).accessibilityHidden(true)
             }
             Capsule().fill(NWInk.edge).frame(width: 1, height: 10)
-            Text(verbatim: "MEM " + (telemetry.memoryGiB.map { String(format: "%.1fG", $0) } ?? "—"))
+            Text(verbatim: "MEM " + memoryText)
         }
         .font(NWInk.mono(showsChart ? 11 : 10)).foregroundStyle(NWInk.muted)
         .padding(.horizontal, showsChart ? 9 : 6).frame(height: 26)
         .background(NWInk.base.opacity(0.56), in: Capsule())
-        .accessibilityElement(children: .combine)
-        .background {
-            BackdropWindowObserver { visible in
-                if visible { telemetry.start() } else { telemetry.stop() }
-            }
-        }
-        .onDisappear { telemetry.stop() }
+        .overlay(Capsule().strokeBorder(showingDetails ? NWInk.cyan.opacity(0.7) : .clear))
+        .contentShape(Capsule())
     }
 }
 

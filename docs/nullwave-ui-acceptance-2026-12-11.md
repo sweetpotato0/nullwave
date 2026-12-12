@@ -515,3 +515,25 @@ swiftc mac/TranscriptFileLink.swift tests/TranscriptFileLinkTests.swift -o /tmp/
 ## 43. 新建项目的启动工具与资源占用
 
 新建与打开已有项目已通过真实窗口验收。六项工具的安装状态、选择、悬停提示及键盘行为，以及会话恢复、文件浏览、Git 刷新和后台采样的同机对照，见[性能与新建项目验收](performance-audit-2026-12-12.md)。
+
+## 44. 顶栏本机资源与进程排行
+
+点击右上角 CPU / MEM，即可在按钮下方打开资源卡片。它和中间的会话用量共用定位与收起交互。回点状态栏、点击面板外或按 Esc 都可收起。
+
+| 验收项 | 方法与结果 |
+| --- | --- |
+| 布局 | 在 800 × 510 pt 的 AppKit 内容区点击实际顶栏，430 × 414 pt 的面板、两张趋势图和十个进程行均位于窗口内。 |
+| 整机曲线 | 顶栏显示时保留最近 60 秒的 CPU 和内存观测。打开面板后每秒更新；整机 CPU 以所有核心合计 100% 计。内存沿用顶栏的活跃、有线和压缩物理页，并列出物理总量。验证 CPU 计数回绕、图形采样和真实窗口读数。 |
+| 上行与下行 | 从物理网络接口的 64 位收发字节计数计算区间速率，避免隧道和底层网卡重复计数。核对本机 6 个端口的双向计数与系统 netstat 的前后读数。测试覆盖首次采样、网卡插拔和计数重置。 |
+| 排序与名称 | 用独立样本及真实进程分别点击 CPU、内存列头，验证最多十行按当前指标降序排列。显示软件或可执行文件名称、PID、CPU 和物理内存。进程 CPU 以单核为 100%，多线程可超过 100%。首次采样后可查看内存排行，CPU 排行在取得第二次采样后出现。系统限制读取部分进程时在表中提示。 |
+| 开销与生命周期 | 排序使用同一个后台采样结果。Apple M2 上约 750 个进程，两次各 10 轮采集的中位耗时为 2.78 和 7.15 ms。收起面板停止网络与进程采集，顶栏保留每两秒的整机读数。最小化和恢复真实窗口后，上传与下载速率继续更新。 |
+
+可运行 `tests/run-macos-tests.sh session-badge` 复验顶栏交互；两套采样测试可在 macOS 的仓库根目录运行：
+
+```sh
+test_dir=$(mktemp -d)
+xcrun swiftc -O mac/OneTelemetry.swift mac/SystemResourceSampler.swift tests/SystemResourceSamplerTests.swift -o "$test_dir/system"
+"$test_dir/system"
+xcrun swiftc -O mac/ResourceProcessSampler.swift tests/ResourceProcessSamplerTests.swift -o "$test_dir/processes"
+"$test_dir/processes" --live
+```

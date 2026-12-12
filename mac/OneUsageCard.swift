@@ -74,7 +74,7 @@ struct UsageCost {
     var detail: String { priced == 0 ? "缺少用量或模型费率" : (missing ? "仅含有费率的记录 · 估算" : "按模型单价折算 · USD") }
 }
 
-private enum CardInk {
+enum CardInk {
     static let surface = OneStyle.ink(0x191925)
     static let raised = OneStyle.ink(0x252839)
     static let body = OneStyle.ink(0xe7e8f5)
@@ -197,14 +197,22 @@ struct UsagePopoverLayout: Layout {
 }
 
 extension View {
+    func usagePopover<Card: View>(isPresented: Bool, dismiss: @escaping () -> Void,
+                                  @ViewBuilder card: @escaping () -> Card) -> some View {
+        anchorPreference(key: UsageAnchorKey.self, value: .bounds) { anchor in
+            guard isPresented else { return nil }
+            return CardAnchor(anchor: anchor, card: AnyView(card().padding(.vertical, 8)), dismiss: dismiss)
+        }
+    }
+
     func oneUsageOverlay(enabled: Bool) -> some View {
         overlayPreferenceValue(UsageAnchorKey.self) { payload in
             if enabled, let payload {
                 GeometryReader { geo in
                     let anchor = geo[payload.anchor]
                     ZStack(alignment: .topLeading) {
-                        Color.clear.contentShape(Rectangle()).onTapGesture(perform: payload.dismiss)
-                            .accessibilityHidden(true)
+                        Button(action: payload.dismiss) { Color.clear.contentShape(Rectangle()) }
+                            .buttonStyle(.plain).focusable(false).accessibilityHidden(true)
                         UsagePopoverLayout(trigger: anchor) { payload.card }
                     }
                     .background {
@@ -403,16 +411,12 @@ private struct SessionStatusCapsule: View {
             .compactMap { $0 }.joined(separator: "，"))
         .accessibilityAddTraits(visible ? .isSelected : [])
         .onHover { hovered = $0 }
-        .anchorPreference(key: UsageAnchorKey.self, value: .bounds) { anchor in
-            guard visible && enabled else { return nil }
-            return CardAnchor(anchor: anchor, card: AnyView(
-                OneUsageCard(tool: tool, title: title, source: source, status: status, tint: tint,
-                             numbers: numbers, promptCount: prompts, directory: directory, nativeCodex: nativeCodex,
-                             data: $pricing, actions: SessionBadgeActions(
-                                onDashboard: { dismiss(); actions.onDashboard() }, onPrompts: { dismiss(); actions.onPrompts() },
-                                onHandoff: { dismiss(); actions.onHandoff() }))
-                    .padding(.vertical, 8)
-            ), dismiss: dismiss)
+        .usagePopover(isPresented: visible && enabled, dismiss: dismiss) {
+            OneUsageCard(tool: tool, title: title, source: source, status: status, tint: tint,
+                         numbers: numbers, promptCount: prompts, directory: directory, nativeCodex: nativeCodex,
+                         data: $pricing, actions: SessionBadgeActions(
+                            onDashboard: { dismiss(); actions.onDashboard() }, onPrompts: { dismiss(); actions.onPrompts() },
+                            onHandoff: { dismiss(); actions.onHandoff() }))
         }
         .onChange(of: enabled) { enabled in if !enabled { dismiss() } }
         .onDisappear { dismiss() }
