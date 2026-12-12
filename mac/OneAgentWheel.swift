@@ -184,6 +184,7 @@ struct OneAgentWheel: View {
 
     private func sector(_ index: Int, tool: WorkbenchTool) -> some View {
         let highlighted = selected == index
+        let title = tool == .codex ? "Codex CLI" : tool.title
         let tint = OneToolGlyph.tint(for: tool)
         let segment = DialSector(index: index, inner: 55, outer: 143)
         let bearing = CGFloat(index) * .pi / 3 - .pi / 2
@@ -206,13 +207,14 @@ struct OneAgentWheel: View {
                         Text(verbatim: "\(index + 1)").font(NWInk.mono(9,.semibold)).foregroundStyle(tint)
                             .padding(.horizontal, 3).overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(tint.opacity(0.36)))
                     }
-                    Text(verbatim: tool == .codex ? "Codex CLI" : tool.title).font(.system(size: 11.5, weight: .semibold))
+                    Text(verbatim: title).font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(highlighted ? NWInk.text : NWInk.text.opacity(0.86))
                 }.offset(x: 99 * cos(bearing), y: 99 * sin(bearing))
             }.frame(width: Self.diameter, height: Self.diameter)
                 .contentShape(segment)
         }.buttonStyle(DialPressStyle(staticMode: reduceMotion || still)).contentShape(segment)
-            .accessibilityLabel("启动 " + tool.title).accessibilityHint("快捷键 \(index + 1)")
+            .help(tool == .codex ? "在内置终端中启动 Codex 官方命令行" : "启动 " + title)
+            .accessibilityLabel("启动 " + title).accessibilityHint("快捷键 \(index + 1)")
             .accessibilityAddTraits(highlighted ? .isSelected : [])
     }
 
@@ -224,10 +226,10 @@ struct OneAgentWheel: View {
                 Text(verbatim: projectName).font(NWInk.mono(9, .medium)).foregroundStyle(NWInk.muted)
                     .lineLimit(1).truncationMode(.middle).frame(width: 72)
                 if onNewNative != nil {
-                    HStack(spacing: 6) {
-                        OneToolGlyph(tool: .codex, size: 15)
-                        Text("Codex").font(.system(size: 13, weight: .bold))
-                    }
+                    HStack(spacing: 4) {
+                        OneToolGlyph(tool: .codex, size: 13)
+                        Text("Codex 工作台").font(.system(size: 12, weight: .bold))
+                    }.fixedSize(horizontal: true, vertical: false)
                     Text(verbatim: Action.new.shortcut).font(NWInk.mono(10, .semibold))
                         .foregroundStyle(activeTint)
                 } else {
@@ -241,7 +243,7 @@ struct OneAgentWheel: View {
                 .contentShape(Circle())
         }.buttonStyle(DialPressStyle(staticMode: reduceMotion || still))
             .accessibilityLabel(onNewNative == nil ? "启动所选工具 " + active.title : "新建 Codex 工作台会话")
-            .help("在 " + projectName + " 中" + (onNewNative == nil ? "启动 " + active.title : Action.new.title))
+            .help(onNewNative == nil ? "在 " + projectName + " 中启动 " + active.title : "在 Nullwave 工作台中与 Codex 对话，可并排打开文件和子会话")
     }
 
     private func highlight(_ index: Int) {
