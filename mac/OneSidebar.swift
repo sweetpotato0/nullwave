@@ -205,7 +205,7 @@ struct OneSidebar: View {
     }
 
     private func session(_ entry: SidebarEntry, _ owner: Workspace) -> some View {
-        let selected: Bool, selectedTool: WorkbenchTool, state: String, statusColor: Color
+        let selected: Bool, selectedTool: WorkbenchTool, state: String, phase: SessionPhase, statusColor: Color
         let metadata = modelAndDate(entry)
         let presentation: CodexPresentation?
         switch entry {
@@ -213,22 +213,17 @@ struct OneSidebar: View {
             selected = owner === shelf.current && slot.id == owner.selectedID && !filesOpen
             presentation = CodexPresentation(slot: slot)
             selectedTool = slot.tool
-            if let term = slot.terminal { state = term.statusText; statusColor = term.isRunning ? NWInk.green : NWInk.muted }
-            else {
-                switch slot.phase {
-                case .running: state = "运行中"; statusColor = NWInk.green
-                case .ready: state = "就绪"; statusColor = NWInk.green
-                case .waiting: state = "等待输入"; statusColor = NWInk.amber
-                case .failed: state = "错误"; statusColor = NWInk.amber
-                case .readOnly: state = "只读"; statusColor = NWInk.muted
-                case .connecting: state = "连接中"; statusColor = NWInk.muted
-                case .idle: state = "空闲"; statusColor = NWInk.muted
-                }
+            phase = slot.phase
+            state = slot.activityStatusText
+            switch phase {
+            case .running, .ready: statusColor = NWInk.green
+            case .waiting, .failed: statusColor = NWInk.amber
+            case .readOnly, .connecting, .idle: statusColor = NWInk.muted
             }
         case .saved:
             selected = owner === shelf.current && !filesOpen && owner.sidebarSelectedID == entry.id
             presentation = .workbench
-            selectedTool = .codex; state = "历史"; statusColor = NWInk.muted
+            selectedTool = .codex; state = "历史"; phase = .idle; statusColor = NWInk.muted
         }
         let accent = presentation?.tint ?? NWInk.green
         return Button {
@@ -250,7 +245,7 @@ struct OneSidebar: View {
                                 .lineLimit(1)
                         }
                     }
-                    SidebarSessionDetails(presentation: presentation, model: metadata.0, state: state,
+                    SidebarSessionDetails(presentation: presentation, model: metadata.0, state: state, phase: phase,
                                           statusColor: statusColor, scale: scale)
                 }
                 Spacer(minLength: 2)
@@ -263,6 +258,8 @@ struct OneSidebar: View {
                 .overlay(alignment: .leading) { if selected { Capsule().fill(accent).frame(width: 2, height: 21 * scale) } }
                 .contentShape(RoundedRectangle(cornerRadius: 7))
         }.buttonStyle(StationInteraction(tint: accent, radius: 7)).help(title(entry,owner))
+            .accessibilityIdentifier("sidebar-session-" + entry.id)
+            .accessibilityValue(state)
             .oneSecondaryAction("会话操作", in:"oneDesktop") { point in onSessionMenu(owner,entry,point) }
     }
 }
@@ -271,6 +268,7 @@ private struct SidebarSessionDetails: View {
     let presentation: CodexPresentation?
     let model: String
     let state: String
+    let phase: SessionPhase
     let statusColor: Color
     let scale: CGFloat
 
@@ -283,7 +281,7 @@ private struct SidebarSessionDetails: View {
                     .fixedSize()
                     .accessibilityLabel(presentation.label)
             }
-            Circle().fill(statusColor).frame(width: 4, height: 4)
+            SessionStatusMark(phase: phase, tint: statusColor, dotSize: 4)
             Text(verbatim: presentation != nil && model == WorkbenchTool.codex.title ? state : model + " / " + state)
                 .lineLimit(1)
         }

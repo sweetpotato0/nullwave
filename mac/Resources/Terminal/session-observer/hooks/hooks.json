@@ -43,6 +43,63 @@
           }
         ]
       }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh \"$CLAUDE_PLUGIN_ROOT/hooks/identity.sh\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -f \"$NULLWAVE_CLAUDE_OBSERVER/waiting\" ]; then /bin/sh \"$CLAUDE_PLUGIN_ROOT/hooks/identity.sh\"; fi",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -f \"$NULLWAVE_CLAUDE_OBSERVER/waiting\" ]; then /bin/sh \"$CLAUDE_PLUGIN_ROOT/hooks/identity.sh\"; fi",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh \"$CLAUDE_PLUGIN_ROOT/hooks/identity.sh\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "idle_prompt",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh \"$CLAUDE_PLUGIN_ROOT/hooks/identity.sh\"",
+            "timeout": 3
+          }
+        ]
+      }
     ]
   }
 }

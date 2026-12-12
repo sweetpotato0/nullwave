@@ -9,6 +9,8 @@ else
 fi
 _workbench_prompt() {
   local saved=$? entry prefix number command encoded
+  _workbench_armed=
+  builtin printf '\033]777;ST;%s;ready\007' "$WORKBENCH_TERMINAL_ID"
   entry=$(HISTTIMEFORMAT='' builtin history 1)
   if [[ $entry =~ ^[[:space:]]*([0-9]+)[*[:space:]][[:space:]](.*)$ ]]; then
     number=${BASH_REMATCH[1]}; command=${BASH_REMATCH[2]}
@@ -22,8 +24,22 @@ _workbench_prompt() {
   fi
   return "$saved"
 }
+# PS0 is expanded only after Bash has accepted a command. For macOS Bash 3,
+# leave an existing user DEBUG handler alone; otherwise arm ours after the prompt.
+if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
+  PS0=$'\033]777;ST;'"$WORKBENCH_TERMINAL_ID"$';working\007'"${PS0-}"
+elif [[ -z $(trap -p DEBUG) ]]; then
+  _workbench_before_command() {
+    if [[ -n ${_workbench_armed-} && $1 != _workbench_prompt ]]; then
+      _workbench_armed=
+      builtin printf '\033]777;ST;%s;working\007' "$WORKBENCH_TERMINAL_ID"
+    fi
+  }
+  trap '_workbench_before_command "$BASH_COMMAND"' DEBUG
+fi
+_workbench_arm() { _workbench_armed=1; }
 if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a '* ]]; then
-  PROMPT_COMMAND=(_workbench_prompt "${PROMPT_COMMAND[@]}")
+  PROMPT_COMMAND=(_workbench_prompt "${PROMPT_COMMAND[@]}" _workbench_arm)
 else
-  PROMPT_COMMAND="_workbench_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+  PROMPT_COMMAND="_workbench_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}; _workbench_arm"
 fi

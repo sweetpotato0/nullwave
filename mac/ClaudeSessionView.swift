@@ -34,10 +34,10 @@ struct ClaudeSessionView: View {
                 .onChange(of: session.messages.count) { _ in reader.scrollTo("claude-end", anchor: .bottom) }
                 .onChange(of: session.messages.last?.text) { _ in reader.scrollTo("claude-end", anchor: .bottom) }
             }
-            if let start = session.runningSince {
+            if session.phase == .running, let start = session.runningSince {
                 TimelineView(.periodic(from: start, by: 1)) { time in
                     HStack(spacing: 6) {
-                        Text("•").foregroundColor(orange)
+                        SessionStatusMark(phase: .running, tint: orange, dotSize: 5)
                         (Text("Working (\(max(0, Int(time.date.timeIntervalSince(start))))s • ") + Text("esc").bold()
                             + Text(" to interrupt)"))
                             .foregroundStyle(quiet)
@@ -67,7 +67,7 @@ struct ClaudeSessionView: View {
                     if draft.isEmpty { Text("向 Claude 发送消息").foregroundStyle(quiet).allowsHitTesting(false) }
                     ClaudeComposer(text: $draft, typography: typography, send: submit, stop: session.stop)
                 }
-                if session.isRunning {
+                if session.phase == .running || session.phase == .waiting {
                     Button("停止", action: session.stop).controlSize(.small)
                 } else if !draft.isEmpty {
                     Button(action: submit) { Image(systemName: "arrow.turn.down.left") }
@@ -79,7 +79,7 @@ struct ClaudeSessionView: View {
             HStack(spacing: 7) {
                 Text(verbatim: session.model ?? "Claude Code").foregroundStyle(orange)
                 Text("·")
-                Text(verbatim: session.statusText)
+                Text(verbatim: session.badgeStatusText)
             }.font(typography.font(size: fontSize * 0.79)).foregroundStyle(quiet).padding(.horizontal, 8)
                 .padding(.vertical, 6)
         }
@@ -89,7 +89,7 @@ struct ClaudeSessionView: View {
         .padding(.leading, 3).padding(.trailing, 10)
         .onAppear { session.setTranscriptVisible(true) }
         .onDisappear { session.setTranscriptVisible(false) }
-        .onExitCommand { if session.isRunning { session.stop() } }
+        .onExitCommand { if session.phase == .running || session.phase == .waiting { session.stop() } }
     }
     private func submit() {
         guard session.canSend, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }

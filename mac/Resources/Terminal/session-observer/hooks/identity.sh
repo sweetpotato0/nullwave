@@ -16,6 +16,11 @@ extract_identity() {
     fi
 }
 if extract_identity > "$file" && [ -s "$file" ]; then
+    case "$(cat "$file")" in
+        *'"event":"PermissionRequest"'*|*'"event":"PreToolUse"'*)
+            : > "$NULLWAVE_CLAUDE_OBSERVER/waiting" ;;
+        *) [ ! -f "$NULLWAVE_CLAUDE_OBSERVER/waiting" ] || /bin/rm -f "$NULLWAVE_CLAUDE_OBSERVER/waiting" ;;
+    esac
     /bin/mv -f "$file" "$NULLWAVE_CLAUDE_OBSERVER/active.json"
 fi
 exit 0

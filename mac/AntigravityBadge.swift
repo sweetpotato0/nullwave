@@ -51,7 +51,7 @@ struct AntigravityBadge {
         case "authenticating": (phase, status) = (.waiting, "等待登录")
         case "initializing": (phase, status) = (.connecting, "连接中")
         case "error": (phase, status) = (.failed, "执行出错")
-        default: (phase, status) = (.running, nil)
+        default: (phase, status) = (.ready, nil)
         }
     }
 

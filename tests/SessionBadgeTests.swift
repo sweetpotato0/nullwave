@@ -352,16 +352,25 @@ import SwiftUI
     }
 
     static func main() throws {
-        if CommandLine.arguments.dropFirst().first == "codex" { try serveCodex(); return }
+        if CommandLine.arguments.dropFirst().first == "codex" {
+            if CommandLine.arguments.last?.hasSuffix("/native-turn-fixture") == true {
+                try NativeTurnBadgeTests.serveCodex()
+            } else {
+                try serveCodex()
+            }
+            return
+        }
         setbuf(stdout, nil)
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         Task { @MainActor in
             do {
+                let stage = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+                try TerminalBadgeTests.isolateLaunchers(in: stage)
+                try await NativeTurnBadgeTests.run()
                 try await ClaudeBadgeTests.run()
                 try await TerminalBadgeTests.run()
                 try AntigravityBadgeTests.run()
-                let stage = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
                 try await checkWindow(stage: stage)
                 try await checkResourcePanel(stage: stage)
                 exit(0)

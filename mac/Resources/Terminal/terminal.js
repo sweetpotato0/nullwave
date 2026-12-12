@@ -37,6 +37,7 @@ terminal.parser.registerOscHandler(9, value => {
 terminal.onBinary(data => report('binary', btoa(data)));
 terminal.onResize(size => report('resize', [size.cols, size.rows]));
 terminal.parser.registerOscHandler(777, value => {
+  if (value.startsWith('ST;') && value.length < 64) report('shell-activity', value.slice(3));
   if (value.startsWith('WB;')) report('command', value.slice(3));
   return true;
 });

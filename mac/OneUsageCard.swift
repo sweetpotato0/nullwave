@@ -265,7 +265,7 @@ private struct CodexUsageBadge: View {
         let log = loaded.flatMap { $0.thread == session.threadID && $0.path == summary?.rolloutPath ? $0.log : nil }
         let metrics = SessionBadgeMetrics(session: session, summary: summary, log: log, custom: pricing)
         SessionStatusCapsule(tool: .codex, title: metrics.model ?? "Codex", source: "Codex", phase: session.phase,
-                             status: status, numbers: metrics, prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
+                             status: session.activityStatusText, numbers: metrics, prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
                              directory: session.projectURL, nativeCodex: true, pricing: $pricing, visible: $visible, actions: actions)
             .task(id: DiskRevision(thread: session.threadID, path: summary?.rolloutPath, open: visible, ready: session.phase == .ready)) {
                 guard let summary, let path = summary.rolloutPath else { loaded = nil; return }
@@ -280,18 +280,6 @@ private struct CodexUsageBadge: View {
         let path: String?
         let open: Bool
         let ready: Bool
-    }
-
-    private var status: String {
-        switch session.phase {
-        case .ready: return session.messages.contains { $0.role == "assistant" } ? "已完成" : "就绪"
-        case .running: return "运行中"
-        case .waiting: return "等待输入"
-        case .connecting: return "连接中"
-        case .readOnly: return "只读"
-        case .failed: return "出错"
-        case .idle: return "未启动"
-        }
     }
 }
 
@@ -368,7 +356,7 @@ private struct SessionStatusCapsule: View {
     var body: some View {
         Button { visible.toggle() } label: {
             HStack(spacing: 6) {
-                Circle().fill(tint).frame(width: 6, height: 6)
+                SessionStatusMark(phase: phase, tint: tint, dotSize: 6)
                 OneToolGlyph(tool: tool, size: 15).foregroundStyle(CardInk.body)
                 Text(verbatim: title).font(.system(size: 13, weight: .bold)).truncationMode(.tail)
                 if let effort = numbers.effort {
@@ -412,7 +400,7 @@ private struct SessionStatusCapsule: View {
         .accessibilityAddTraits(visible ? .isSelected : [])
         .onHover { hovered = $0 }
         .usagePopover(isPresented: visible && enabled, dismiss: dismiss) {
-            OneUsageCard(tool: tool, title: title, source: source, status: status, tint: tint,
+            OneUsageCard(tool: tool, title: title, source: source, phase: phase, status: status, tint: tint,
                          numbers: numbers, promptCount: prompts, directory: directory, nativeCodex: nativeCodex,
                          data: $pricing, actions: SessionBadgeActions(
                             onDashboard: { dismiss(); actions.onDashboard() }, onPrompts: { dismiss(); actions.onPrompts() },
@@ -460,6 +448,7 @@ private struct OneUsageCard: View {
     let tool: WorkbenchTool
     let title: String
     let source: String
+    let phase: SessionPhase
     let status: String
     let tint: Color
     let numbers: SessionBadgeMetrics
@@ -489,7 +478,7 @@ private struct OneUsageCard: View {
                 }
                 Spacer(minLength: 2)
                 HStack(spacing: 6) {
-                    Circle().fill(tint).frame(width: 6, height: 6)
+                    SessionStatusMark(phase: phase, tint: tint, dotSize: 6)
                     Text(verbatim: status).foregroundColor(tint)
                 }.font(.system(size: 12, weight: .semibold)).fixedSize()
             }.padding(.horizontal, 19).frame(height: 69)

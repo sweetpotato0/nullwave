@@ -4,6 +4,82 @@ import CryptoKit
 
 enum TerminalBadgeTests {
     struct Failure: Error { let message: String }
+    static func isolateLaunchers(in stage: URL) throws {
+        let home = stage.appendingPathComponent("terminal-home")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        for key in ["HOME", "ZDOTDIR", "KIMI_SHARE_DIR", "KIMI_CODE_HOME"] { setenv(key, home.path, 1) }
+        setenv("HISTFILE", home.appendingPathComponent("history").path, 1)
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("fixtures/TerminalActivityCLI.sh")
+        for tool in WorkbenchTool.allCases where tool != .shell {
+            let exe = home.appendingPathComponent(tool.rawValue)
+            try FileManager.default.copyItem(at: fixture, to: exe)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: exe.path)
+            setenv(tool.configurationVariable, exe.path, 1)
+        }
+        setenv(WorkbenchTool.shell.configurationVariable, "/bin/zsh", 1)
+    }
+
+    @MainActor private static func checkLiveActivity(in project: URL) async throws {
+        func wait(_ name: String, _ test: () -> Bool) async throws {
+            let deadline = ProcessInfo.processInfo.systemUptime + 8
+            while !test() {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw Failure(message: name) }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+        // No top bar or view observes these terminals. Activity must reach background tabs.
+        let other = ToolTerminal(tool: .codex, projectURL: project)
+        other.start()
+        defer { other.close() }
+        for tool in [WorkbenchTool.codex, .claude, .grok] {
+            let terminal = ToolTerminal(tool: tool, projectURL: project)
+            terminal.start()
+            defer { terminal.close() }
+            try await wait("Missing ready fixture " + tool.title) {
+                terminal.preview.contains("fixture ready") && terminal.badgePhase == .ready
+            }
+            for (input, phase) in [("work", SessionPhase.running), ("ask", .waiting), ("done", .ready)] {
+                terminal.submit(input)
+                try await wait("Missing " + tool.title + " " + input) { terminal.badgePhase == phase }
+                precondition(terminal.isRunning && other.isRunning && other.badgePhase == .ready)
+            }
+            print("PASS live \(tool.title) PTY ready → running → waiting → completed without a selected view")
+        }
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            setenv(WorkbenchTool.shell.configurationVariable, shell, 1)
+            defer { setenv(WorkbenchTool.shell.configurationVariable, "/bin/zsh", 1) }
+            let terminal = ToolTerminal(tool: .shell, projectURL: project)
+            terminal.start()
+            defer { terminal.close() }
+            try await wait("Missing shell prompt " + shell) { !terminal.preview.isEmpty && terminal.badgePhase == .ready }
+            terminal.submit("sleep 1")
+            try await wait("Shell never entered command execution " + shell) { terminal.badgePhase == .running }
+            try await wait("Shell continued reporting execution at the prompt " + shell) { terminal.badgePhase == .ready }
+            precondition(terminal.isRunning && other.badgePhase == .ready)
+            print("PASS live \(shell) sleep command and return to prompt")
+        }
+        let kimi = ToolTerminal(tool: .kimi, projectURL: project)
+        let pathHash = Insecure.MD5.hash(data: Data(project.path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let wire = URL(fileURLWithPath: ProcessInfo.processInfo.environment["KIMI_SHARE_DIR"]!)
+            .appendingPathComponent("sessions/\(pathHash)/\(kimi.id.uuidString.lowercased())/wire.jsonl")
+        try FileManager.default.createDirectory(at: wire.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: wire)
+        kimi.start()
+        defer { kimi.close() }
+        try await wait("Missing idle Kimi fixture") { kimi.preview.contains("fixture ready") && kimi.badgePhase == .ready }
+        let log = try FileHandle(forWritingTo: wire)
+        defer { try? log.close() }
+        for (kind, phase) in [("TurnBegin", SessionPhase.running), ("StepInterrupted", .ready)] {
+            var row = try JSONSerialization.data(withJSONObject: ["timestamp": Date().timeIntervalSince1970,
+                "message": ["type": kind, "payload": [:]] as [String: Any]])
+            row.append(10)
+            try log.write(contentsOf: row)
+            try await wait("Background Kimi missed " + kind) { kimi.badgePhase == phase }
+            precondition(kimi.isRunning && other.badgePhase == .ready)
+        }
+        print("PASS background Kimi wire turn start and interrupt")
+    }
+
     static func run() async throws {
         let first = "01234567-89ab-7cde-8fab-abcdef123456"
         let second = "21234567-89ab-7cde-8fab-abcdef123456"
@@ -18,13 +94,14 @@ enum TerminalBadgeTests {
         precondition(ToolTerminal.codexProgramStatus("state=working:app=codex")?.0 == .running)
         precondition(ToolTerminal.codexProgramStatus("state=blocked:app=codex:kind=question")?.0 == .waiting)
         precondition(ToolTerminal.codexProgramStatus("state=done:app=codex")?.0 == .ready)
-        precondition(ToolTerminal.codexProgramStatus("state=clear")?.1 == nil)
+        precondition(ToolTerminal.codexProgramStatus("state=clear")?.0 == .ready)
         precondition(ToolTerminal.codexProgramStatus("state=blocked:app=codex:kind=question:id=child") == nil)
         let fm = FileManager.default
         let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: home) }
         let root = home.standardizedFileURL.resolvingSymlinksInPath()
+        try await checkLiveActivity(in: root)
         let codex = home.appendingPathComponent(".codex")
         try fm.createDirectory(at: codex, withIntermediateDirectories: true)
         var db: OpaquePointer?

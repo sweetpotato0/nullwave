@@ -233,6 +233,7 @@ final class Session: ObservableObject {
     @Published private(set) var messages: [SessionMessage] = []
     @Published private(set) var threadID: String?
     @Published private(set) var phase: SessionPhase = .idle
+    private(set) var readyStatusText = "就绪"
     @Published private(set) var errorMessage: String?
     @Published private(set) var tokens: Int?
     @Published private(set) var model: String?
@@ -586,14 +587,16 @@ final class Session: ObservableObject {
             let turns = thread["turns"] as? [Object] ?? []
             self.prepareHistoryMarkdown(turns)
             self.hydrate(turns)
+            self.readyStatusText = Self.readyLabel(after: turns.last)
             self.phase = .ready
             let status = thread["status"] as? Object
-            if status?["type"] as? String != "idle",
-               let running = turns.last(where: { $0["status"] as? String == "inProgress" }) {
-                self.activeTurn = running["id"] as? String
-                self.confirmedTurn = self.activeTurn
-                self.runningSince = Self.startTime(running) ?? Date()
-                self.phase = .running
+            // Restored transcripts may retain an interrupted turn marked inProgress.
+            // Only a live, active thread can supply a turn that is still executing.
+            if status?["type"] as? String == "active", let running = turns.last,
+               running["status"] as? String == "inProgress", let id = running["id"] as? String {
+                self.activeTurn = id
+                self.confirmedTurn = id
+                self.runningSince = Self.startTime(running)
             }
             self.applyStatus(status)
             if let cursor = result?["turnsBackwardsCursor"] as? String {
@@ -868,7 +871,10 @@ final class Session: ObservableObject {
                 self.fail("Codex 未返回本次运行的 ID。")
                 return
             }
-            if !self.finishedTurns.contains(id) {
+            guard !self.finishedTurns.contains(id) else { return }
+            if let status = turn["status"] as? String, ["completed", "interrupted", "failed"].contains(status) {
+                self.notify("turn/completed", ["turn": turn])
+            } else {
                 self.beginTurn(id)
             }
         }
@@ -912,6 +918,14 @@ final class Session: ObservableObject {
         write(["id": pending.rpcID, "result": result])
         pendingApprovals.removeFirst()
         showPendingApproval()
+    }
+
+    private static func readyLabel(after turn: Object?) -> String {
+        switch turn?["status"] as? String {
+        case "completed": return "已完成"
+        case "interrupted": return "已中断"
+        default: return "就绪"
+        }
     }
 
     private static func startTime(_ turn: Object?) -> Date? {
@@ -1090,6 +1104,7 @@ final class Session: ObservableObject {
             if turn?["status"] as? String == "failed" {
                 fail((turn?["error"] as? Object)?["message"] as? String ?? "本次运行失败。")
             } else {
+                readyStatusText = Self.readyLabel(after: turn)
                 phase = .ready
                 if turn?["status"] as? String == "interrupted" { showInterruption(turnID) }
             }
@@ -1373,6 +1388,7 @@ final class Session: ObservableObject {
     }
 
     private func clearThread() {
+        readyStatusText = "就绪"
         restoredPreviewID = nil
         overviewSource = nil
         loadingPreview = false

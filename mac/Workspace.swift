@@ -15,8 +15,7 @@ struct WorkspaceSlot: Identifiable {
     var isNativeCodex: Bool { terminal == nil && claude == nil }
     var messages: [SessionMessage] { claude?.messages ?? session.messages }
     var phase: SessionPhase {
-        if let terminal { return terminal.isRunning ? .running : .idle }
-        return claude?.phase ?? session.phase
+        terminal?.badgePhase ?? claude?.phase ?? session.phase
     }
 
     var title: String {

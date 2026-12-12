@@ -8,6 +8,7 @@ unset WORKBENCH_REAL_ZDOTDIR WORKBENCH_HAD_ZDOTDIR WORKBENCH_SHELL_INIT
 autoload -Uz add-zsh-hook
 _workbench_preexec() {
   emulate -L zsh
+  builtin printf '\e]777;ST;%s;working\a' "$WORKBENCH_TERMINAL_ID"
   (( ${#1} > 0 && ${#1} <= 8192 )) || return 0
   # Only the shell's parsed command reaches this hook. TTY input at e.g. a
   # sudo/password prompt is handled inside the program and never captured.
@@ -16,3 +17,7 @@ _workbench_preexec() {
   builtin printf '\e]777;WB;%s;%s\a' "$WORKBENCH_TERMINAL_ID" "${encoded//$'\n'/}"
 }
 add-zsh-hook preexec _workbench_preexec
+_workbench_precmd() {
+  builtin printf '\e]777;ST;%s;ready\a' "$WORKBENCH_TERMINAL_ID"
+}
+add-zsh-hook precmd _workbench_precmd

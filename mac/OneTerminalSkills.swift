@@ -66,7 +66,7 @@ struct OneWorkingLine: View {
             let seconds = Self.seconds(from: started, to: context.date)
             VStack(alignment: .leading, spacing: max(2, typography.lineSpacing(size: pointSize))) {
                 HStack(spacing: pointSize * 0.65) {
-                    Text("•").foregroundColor(Color(red: 0.53, green: 0.55, blue: 0.65).opacity(seconds.isMultiple(of: 2) ? 0.7 : 0.38))
+                    SessionStatusMark(phase: .running, tint: TerminalInk.cyan, dotSize: 5)
                     (Text(verbatim: operation ?? "Working") + Text(" (\(seconds)s • ") + Text("esc").bold().foregroundColor(Color(red: 0.82, green: 0.84, blue: 0.94)) + Text(" to interrupt)"))
                         .lineLimit(2).truncationMode(.middle)
                 }

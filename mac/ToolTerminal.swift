@@ -15,11 +15,12 @@ final class ToolTerminal: ObservableObject {
     @Published private(set) var prompts: [String] = []
     @Published private(set) var launchDraft: String?
 
-    private(set) var badgePhase: SessionPhase = .idle
+    @Published private(set) var badgePhase: SessionPhase = .idle
     private var turnStatus: String?
-    var badgeStatus: String { turnStatus ?? (isRunning ? "进程运行中" : statusText) }
+    var badgeStatus: String { turnStatus ?? statusText }
     private var processStarted: Date?
     private var codexIdentity: String?
+    private var claudeProgramStatus = false
     private var claudeObserver: URL?
     private var antigravity: AntigravityBadge?
     private var antigravityProgramStatus = false
@@ -29,6 +30,10 @@ final class ToolTerminal: ObservableObject {
     private var kimiToken = UUID().uuidString + UUID().uuidString
     private var kimiOutputTail = Data()
     private lazy var kimiExitHint = Data(("To resume this session: kimi -r " + id.uuidString.lowercased()).utf8)
+    private var activitySource: DispatchSourceFileSystemObject?
+    private var observedActivityFile: URL?
+    private var activityRefresh: Task<Void, Never>?
+    private var activityPending = false
     private var badgeRead: TerminalBadgeReport?
     private var badgeReader = TerminalBadgeReader()
 
@@ -44,14 +49,12 @@ final class ToolTerminal: ObservableObject {
         while !Task.isCancelled {
             let process = processStarted
             let identity: String?
-            var claudeState: TerminalTurnState?
             switch tool {
             case .codex: identity = codexIdentity
             case .claude:
                 if let claudeObserver {
                     let event = await badgeReader.claudeEvent(observer: claudeObserver, project: projectURL, initial: id.uuidString.lowercased())
                     identity = event?.id
-                    claudeState = event?.state
                 }
                 else { identity = id.uuidString.lowercased() }
             case .kimi: identity = kimiSessionEnded ? nil : (kimiSessionID ?? id.uuidString.lowercased())
@@ -65,8 +68,6 @@ final class ToolTerminal: ObservableObject {
                 badgeReader = TerminalBadgeReader()
             }
             let reader = badgeReader
-            if tool == .claude { applyObservedTurn(claudeState) }
-            if tool == .kimi, identity == nil { applyObservedTurn(nil) }
             if let identity {
                 let report = await reader.read(tool: tool, id: identity, project: projectURL)
                 if !Task.isCancelled, reader === badgeReader, tool != .codex || codexIdentity == identity, !kimiSessionEnded,
@@ -75,7 +76,6 @@ final class ToolTerminal: ObservableObject {
                         objectWillChange.send()
                         badgeRead = report
                     }
-                    if tool == .kimi { applyObservedTurn(report?.currentTurn(processStarted: process, isRunning: isRunning)) }
                 }
             }
             do { try await Task.sleep(nanoseconds: tool == .kimi || tool == .claude ? 500_000_000 : 2_000_000_000) } catch { return }
@@ -84,7 +84,7 @@ final class ToolTerminal: ObservableObject {
 
     private func applyObservedTurn(_ state: TerminalTurnState?) {
         guard isRunning else { return }
-        let phase = state?.display.0 ?? .running
+        let phase = state?.display.0 ?? .ready
         let status = state?.display.1
         if phase != badgePhase || status != turnStatus {
             objectWillChange.send()
@@ -93,12 +93,88 @@ final class ToolTerminal: ObservableObject {
         }
     }
 
+    // Watch this launch's own Claude hook directory or Kimi wire log even when
+    // its tab is in the background. Vnode notifications coalesce bursts of writes.
+    private func watchActivity(_ url: URL?) {
+        guard url != observedActivityFile else { return }
+        activitySource?.cancel()
+        activitySource = nil
+        observedActivityFile = nil
+        guard let url else { return }
+        let fd = open(url.path, O_EVTONLY | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
+        source.setCancelHandler { Darwin.close(fd) }
+        source.setEventHandler { [weak self] in
+            guard let self, self.observedActivityFile == url else { return }
+            if let flags = self.activitySource?.data, !flags.intersection([.rename, .delete]).isEmpty {
+                self.watchActivity(nil)
+            }
+            self.queueActivityRefresh()
+        }
+        activitySource = source
+        observedActivityFile = url
+        source.resume()
+    }
+
+    private func queueActivityRefresh() {
+        guard isRunning, tool == .claude || tool == .kimi else { return }
+        activityPending = true
+        guard activityRefresh == nil else { return }
+        activityRefresh = Task { [weak self] in
+            while let self, self.activityPending, !Task.isCancelled {
+                self.activityPending = false
+                await self.refreshActivity()
+                do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+            }
+            self?.activityRefresh = nil
+        }
+    }
+
+    private func refreshActivity() async {
+        if tool == .claude, !claudeProgramStatus, let claudeObserver {
+            let event = await badgeReader.claudeEvent(observer: claudeObserver, project: projectURL, initial: id.uuidString.lowercased())
+            guard !Task.isCancelled, !claudeProgramStatus, self.claudeObserver == claudeObserver else { return }
+            applyObservedTurn(event?.state)
+        } else if tool == .kimi, !kimiSessionEnded {
+            let reader = badgeReader
+            let identity = kimiSessionID ?? id.uuidString.lowercased()
+            let report = await reader.read(tool: .kimi, id: identity, project: projectURL)
+            let file = await reader.kimiActivityFile
+            guard !Task.isCancelled, reader === badgeReader, !kimiSessionEnded else { return }
+            if observedActivityFile != file {
+                watchActivity(file)
+                // Cover writes between the first log read and installing the watch.
+                if observedActivityFile != nil { activityPending = true }
+            }
+            applyObservedTurn(report?.currentTurn(processStarted: processStarted, isRunning: isRunning))
+        }
+    }
+
+    private func stopActivityObservation() {
+        activityRefresh?.cancel()
+        activityRefresh = nil
+        activityPending = false
+        watchActivity(nil)
+    }
+
+    fileprivate func acceptShellActivity(_ event: String) {
+        guard tool == .shell, isRunning else { return }
+        switch event {
+        case sessionToken + ";working": applyObservedTurn(.working)
+        case sessionToken + ";ready": applyObservedTurn(.ready)
+        default: break
+        }
+    }
+
     fileprivate func acceptTitle(_ title: String) {
         if tool == .antigravity, isRunning, let value = AntigravityBadge(title: title, token: sessionToken) {
             objectWillChange.send()
             antigravity = value
-            badgePhase = value.phase
-            turnStatus = value.status
+            if value.status != nil || !antigravityProgramStatus {
+                badgePhase = value.phase
+                turnStatus = value.status
+            }
             return
         }
         guard tool == .codex, isRunning else { return }
@@ -124,16 +200,19 @@ final class ToolTerminal: ObservableObject {
         kimiSessionEnded = id == nil
         badgeRead = nil
         badgeReader = TerminalBadgeReader()
+        watchActivity(nil)
         applyObservedTurn(nil)
+        if id != nil { queueActivityRefresh() }
     }
 
     fileprivate func acceptProgramStatus(_ payload: String) {
-        guard isRunning, tool == .codex || tool == .grok || tool == .antigravity else { return }
+        guard isRunning, tool == .codex || tool == .claude || tool == .grok || tool == .antigravity else { return }
         if payload == "?" {
             write(Data("\u{1b}]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\u{1b}\\".utf8))
             return
         }
         guard let update = Self.programStatus(payload, app: tool.rawValue) else { return }
+        if tool == .claude { claudeProgramStatus = true }
         if tool == .antigravity { antigravityProgramStatus = payload != "state=clear" }
         if turnStatus != update.1 || badgePhase != update.0 {
             objectWillChange.send()
@@ -147,7 +226,7 @@ final class ToolTerminal: ObservableObject {
     }
 
     nonisolated static func programStatus(_ payload: String, app: String) -> (SessionPhase, String?)? {
-        if payload == "state=clear" { return (.running, nil) }
+        if payload == "state=clear" { return (.ready, nil) }
         let parts = payload.split(separator: ":")
         guard parts.contains(Substring("app=" + app)), !parts.contains(where: { $0.hasPrefix("id=") }) else { return nil }
         switch parts.first {
@@ -169,7 +248,8 @@ final class ToolTerminal: ObservableObject {
         switch state {
         case 4: update = (.waiting, "等待输入")
         case 2: update = (.failed, "执行出错")
-        case 0, 1, 3: update = (.running, nil)
+        case 0: update = (.ready, nil)
+        case 1, 3: update = TerminalTurnState.working.display
         default: return
         }
         if turnStatus != update.1 || badgePhase != update.0 {
@@ -310,10 +390,12 @@ final class ToolTerminal: ObservableObject {
         guard error == 0 else { Darwin.close(observed); failure(error); return }
         child = pid
         processStarted = launchTime
-        badgePhase = .running
+        badgePhase = .ready
         isRunning = true
         if let argumentPrompt { prompts.append(argumentPrompt) }
-        statusText = "运行中"
+        statusText = "就绪"
+        if let claudeObserver { watchActivity(claudeObserver) }
+        queueActivityRefresh()
         let source = DispatchSource.makeReadSource(fileDescriptor: observed, queue: .main)
         readSource = source
         source.setCancelHandler { Darwin.close(observed) }
@@ -369,6 +451,7 @@ final class ToolTerminal: ObservableObject {
         started = false
         if let claudeObserver { try? FileManager.default.removeItem(at: claudeObserver); self.claudeObserver = nil }
         antigravity = nil
+        claudeProgramStatus = false
         antigravityProgramStatus = false
         observedTranscriptID = nil
         kimiSessionEnded = false
@@ -410,6 +493,7 @@ final class ToolTerminal: ObservableObject {
             kill(-child, SIGHUP)
         }
         stopIO()
+        stopActivityObservation()
         isRunning = false
         turnStatus = nil
         badgePhase = .idle
@@ -422,6 +506,7 @@ final class ToolTerminal: ObservableObject {
         guard child == pid else { return }
         child = 0
         let wasRunning = isRunning
+        stopActivityObservation()
         isRunning = false
         if wasRunning {
             turnStatus = nil
@@ -456,9 +541,12 @@ final class ToolTerminal: ObservableObject {
                         objectWillChange.send()
                         kimiSessionEnded = true
                         badgeRead = nil
+                        watchActivity(nil)
+                        applyObservedTurn(nil)
                     }
                     kimiOutputTail = Data(kimiOutputTail.suffix(kimiExitHint.count - 1))
                 }
+                if tool == .kimi, observedActivityFile == nil, !kimiSessionEnded { queueActivityRefresh() }
                 output.append(contentsOf: bytes[..<count])
                 continue
             }
@@ -526,6 +614,12 @@ final class ToolTerminal: ObservableObject {
 
     fileprivate func write(_ data: Data) {
         guard isRunning, master >= 0, !data.isEmpty else { return }
+        // Older Claude TUIs do not emit the program-status reset on user interrupt.
+        // Only the standalone Escape / Ctrl-C key qualifies, never an arrow sequence.
+        if tool == .claude, !claudeProgramStatus, badgePhase == .running, data.count == 1,
+           data.first == 0x1b || data.first == 0x03 {
+            applyObservedTurn(.interrupted)
+        }
         input.append(data)
         flushInput()
     }
@@ -594,6 +688,8 @@ final class ToolTerminal: ObservableObject {
     fileprivate var webView: WKWebView? { renderer?.web }
 
     deinit {
+        activityRefresh?.cancel()
+        activitySource?.cancel()
         if let claudeObserver { try? FileManager.default.removeItem(at: claudeObserver) }
         if paused { readSource?.resume() }
         readSource?.cancel(); writeSource?.cancel()
@@ -652,6 +748,8 @@ private final class ToolScreen: NSObject, WKScriptMessageHandler, WKNavigationDe
             if let title = event["value"] as? String { owner.acceptTitle(title) }
         case "preview":
             if let text = event["value"] as? String { owner.acceptPreview(String(text.prefix(2000))) }
+        case "shell-activity":
+            if let event = event["value"] as? String { owner.acceptShellActivity(event) }
         case "command":
             if let command = event["value"] as? String { owner.recordCommand(command) }
         case "input":
@@ -684,8 +782,8 @@ struct ToolTerminalView: View {
             SignalHeading(tool: terminal.tool, title: headingTitle,
                           subtitle: (terminal.projectURL.path as NSString).abbreviatingWithTildeInPath,
                           presentation: terminal.tool == .codex ? .cli : nil) {
-                Circle().fill(terminal.isRunning ? phosphor : Color.secondary).frame(width: 5, height: 5)
-                Text(terminal.statusText).lineLimit(1)
+                SessionStatusMark(phase: terminal.badgePhase, tint: phosphor, dotSize: 5)
+                Text(terminal.badgeStatus).lineLimit(1)
                 if isPrimary { StationKeycap(text: Action.terminal.shortcut).help("聚焦终端") }
                 if terminal.webView != nil && !terminal.isRunning {
                     Button("重新启动") { terminal.restart() }.controlSize(.small)

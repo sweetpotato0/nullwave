@@ -42,11 +42,11 @@ final class ClaudeSession: ObservableObject {
     var phase: SessionPhase {
         if closed { return .idle }
         if loading { return .connecting }
-        if approval != nil { return .waiting }
-        if isRunning { return .running }
         switch status {
+        case .working, .stopping: return .running
+        case .permission: return .waiting
         case .failed, .launchFailed, .missing: return .failed
-        default: return .ready
+        case .ready, .stopped: return .ready
         }
     }
     private var applied: [String: Int] = [:]
@@ -259,7 +259,7 @@ final class ClaudeSession: ObservableObject {
     }
 
     func stop() {
-        guard isRunning, !canceled, let child = process, child.isRunning else { return }
+        guard isRunning, !hadResult, !canceled, let child = process, child.isRunning else { return }
         canceled = true
         status = .stopping
         write(["type": "control_request", "request_id": UUID().uuidString.lowercased(), "request": ["subtype": "interrupt"]])
@@ -315,6 +315,7 @@ final class ClaudeSession: ObservableObject {
             if sessionID != id { sessionID = id }
         }
         if ledger.consume(row) { objectWillChange.send() }
+        guard !hadResult else { return }
         switch kind {
         case "control_request":
             guard !canceled, let id = row["request_id"] as? String, let request = row["request"] as? Packet else { return }
@@ -342,6 +343,8 @@ final class ClaudeSession: ObservableObject {
         case "user":
             if let body = row["message"] as? Packet { toolResults(body) }
         case "result":
+            // Nested tool results cannot end the foreground user's turn.
+            guard row["parent_tool_use_id"] as? String == nil else { return }
             hadResult = true
             failedResult = row["is_error"] as? Bool == true || row["subtype"] as? String != "success"
             if !canceled {
@@ -352,6 +355,12 @@ final class ClaudeSession: ObservableObject {
                     put(SessionMessage(id: UUID().uuidString, role: "assistant", text: output))
                 }
             }
+            // The CLI may remain alive to flush stdout and exit after its final result.
+            // Keep its process ownership for cleanup without advertising an active turn.
+            queue.removeAll()
+            approval = nil
+            runningSince = nil
+            status = canceled ? .stopped : (failedResult ? .failed : .ready)
             closeInput()
         default: break
         }

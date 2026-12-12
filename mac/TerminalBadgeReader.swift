@@ -3,12 +3,13 @@ import SQLite3
 import CryptoKit
 
 enum TerminalTurnState {
-    case ready, working, completed, interrupted, failed
+    case ready, working, waiting, completed, interrupted, failed
 
     var display: (SessionPhase, String) {
         switch self {
         case .ready: return (.ready, "就绪")
         case .working: return (.running, "执行中")
+        case .waiting: return (.waiting, "等待输入")
         case .completed: return (.ready, "已完成")
         case .interrupted: return (.ready, "已中断")
         case .failed: return (.failed, "执行出错")
@@ -17,8 +18,9 @@ enum TerminalTurnState {
 
     static func claude(_ event: String?) -> Self? {
         switch event {
-        case "SessionStart": return .ready
-        case "UserPromptSubmit": return .working
+        case "SessionStart", "Notification": return .ready
+        case "UserPromptSubmit", "PostToolUse", "PostToolUseFailure": return .working
+        case "PermissionRequest", "PreToolUse": return .waiting
         case "Stop": return .completed
         case "StopFailure": return .failed
         default: return nil
@@ -75,6 +77,7 @@ actor TerminalBadgeReader {
     private let kimiCodeHome: URL
     private let kimiHome: URL
     private var transcript: URL?
+    var kimiActivityFile: URL? { transcript.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil } }
     private var inode: UInt64?
     private var offset: UInt64 = 0
     private var modified: Date?

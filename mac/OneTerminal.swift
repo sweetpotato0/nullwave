@@ -466,8 +466,8 @@ private struct LiveTerminal: View {
             }
 
             HStack(spacing: 8) {
-                Circle().fill(session.phase.terminalTint).frame(width: 5, height: 5)
-                Text(session.phase.terminalLabel).foregroundStyle(session.phase.terminalTint)
+                SessionStatusMark(phase: session.phase, tint: session.phase.terminalTint, dotSize: 5)
+                Text(session.activityStatusText).foregroundStyle(session.phase.terminalTint)
                 if !session.isReadOnly {
                     if UserDefaults.standard.bool(forKey: "oneComposerVim") { Text(skillCompletion.vimNormal ? "NORMAL" : "INSERT").foregroundStyle(TerminalInk.green) }
                     Text(UserDefaults.standard.bool(forKey: "oneComposerCommandReturn") ? "⌘↵ 发送 · ↵ 换行" : "↵ 发送 · ⇧↵ 换行").lineLimit(1)
@@ -1021,7 +1021,8 @@ struct OneMatrix: View {
                         let liveIDs = Set(owner.slots.compactMap(\.nativeID))
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 430, maximum: 680), spacing: 24)], spacing: 24) {
                             ForEach(owner.slots) { slot in
-                                MatrixChannel(slot: slot, selected: owner === workspace && slot.id == workspace.selectedID) {
+                                MatrixChannel(slot: slot, phase: slot.phase, state: slot.activityStatusText,
+                                              selected: owner === workspace && slot.id == workspace.selectedID) {
                                     shelf.activate(owner)
                                     onSelect(slot.id)
                                 }
@@ -1118,6 +1119,8 @@ private struct MatrixHistoryChannel: View {
 
 private struct MatrixChannel: View {
     let slot: WorkspaceSlot
+    let phase: SessionPhase
+    let state: String
     let selected: Bool
     let open: () -> Void
     @State private var hovered = false
@@ -1127,14 +1130,7 @@ private struct MatrixChannel: View {
         return Double(value) * 0.65
     }
 
-    private var state: String {
-        slot.terminal?.statusText ?? slot.claude?.statusText ?? (slot.session.isRestoredTab ? "历史" : slot.phase.terminalLabel)
-    }
-
-    private var tint: Color {
-        if let terminal = slot.terminal { return terminal.isRunning ? TerminalInk.green : TerminalInk.subtle }
-        return slot.phase.terminalTint
-    }
+    private var tint: Color { phase.terminalTint }
 
     private var latest: String? {
         if let tty = slot.terminal {
@@ -1161,7 +1157,7 @@ private struct MatrixChannel: View {
                 MatrixTranscriptPreview(slot: slot, tint: tint)
                 Spacer(minLength: 3)
                 HStack(spacing: 7) {
-                    Circle().fill(tint).frame(width: 5, height: 5)
+                    SessionStatusMark(phase: phase, tint: tint, dotSize: 5)
                     Text(state).font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(tint)
                     Spacer()
                     if let model = slot.claude?.model ?? slot.session.model {
@@ -1183,6 +1179,8 @@ private struct MatrixChannel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(MatrixCardPressStyle())
+        .accessibilityIdentifier("overview-session-" + slot.id.uuidString)
+        .accessibilityValue(state)
         .onAppear { slot.session.loadRestoredPreview() }
         .accessibilityLabel((presentation.map { "打开 " + $0.label + " 会话 " } ?? "打开会话 ") + slot.title)
         .onHover { hovered = $0 }
