@@ -87,7 +87,8 @@ struct OneTerminal: View {
             } else if let claude = workspace.selectedSlot?.claude {
                 ClaudeSessionView(session: claude, draft: $draft).id(workspace.selectedID)
             } else if let terminal = workspace.selectedSlot?.terminal {
-                ToolTerminalView(terminal: terminal).id(workspace.selectedID)
+                ToolTerminalView(terminal: terminal, sessionTitle: workspace.selectedSlot?.customTitle)
+                    .id(workspace.selectedID)
             } else {
                 LiveTerminal(session: session, draft: $draft, title: workspace.selectedSlot?.title ?? "Codex",
                              onNew: onNew, canOpenThread: workspace.canOpenThread)
@@ -171,14 +172,16 @@ struct OneTerminal: View {
                                 sectionHeading("本机命令行工具", symbol: "terminal")
                                 ForEach([WorkbenchTool.codex, .claude, .shell]) { tool in
                                     let url = executablePaths[tool]
+                                    let cliMode: CodexPresentation? = tool == .codex ? .cli : nil
+                                    let toolLabel = cliMode?.label ?? tool.title
                                     Button {
                                         if let onLaunchTool { onLaunchTool(tool) }
                                         else if workspace.projectURL != nil { _ = workspace.openTerminal(tool) }
                                         else { onOpen() }
                                     } label: {
                                         HStack(spacing: 8) {
-                                            OneToolGlyph(tool: tool, size: 15)
-                                            Text(tool == .codex ? "Codex CLI" : tool.title).font(.system(size: 12, weight: .medium))
+                                            OneToolGlyph(tool: tool, size: 15, tint: cliMode?.tint)
+                                            Text(toolLabel).font(.system(size: 12, weight: .medium))
                                                 .frame(minWidth: 68, alignment: .leading)
                                             if let url {
                                                 Text(verbatim: displayPath(url)).font(NWInk.mono(10)).lineLimit(1)
@@ -189,7 +192,8 @@ struct OneTerminal: View {
                                             Spacer(minLength: 0)
                                             StationKeycap(text: action(for: tool).shortcut)
                                         }.frame(height: 25).contentShape(Rectangle())
-                                    }.buttonStyle(SignalControlStyle(accent: tool == .claude ? NWInk.amber : TerminalInk.blue)).help("打开 " + (tool == .codex ? "Codex CLI" : tool.title))
+                                    }.buttonStyle(SignalControlStyle(accent: cliMode?.tint ?? (tool == .claude ? NWInk.amber : TerminalInk.blue)))
+                                        .help("打开 " + toolLabel)
                                 }
                             }
                         }
@@ -286,7 +290,8 @@ struct OneTerminal: View {
         }
         return VStack(alignment: .leading, spacing: 2) {
             HStack {
-                sectionHeading("开始 Codex 对话", symbol: "text.bubble")
+                Label(CodexPresentation.workbench.label, systemImage: CodexPresentation.workbench.symbol)
+                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(CodexPresentation.workbench.tint)
                 Spacer()
                 StationKeycap(text: Action.terminal.shortcut).help("聚焦输入框")
             }.padding(.horizontal, 12).padding(.top, 10)
@@ -350,9 +355,11 @@ private struct LiveTerminal: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SignalHeading(tool: .codex, title: title, subtitle: session.projectURL.map(displayPath)) {
-                Text(verbatim: session.cliVersion.map { "Codex / " + $0 } ?? "Codex")
-                    .lineLimit(1).foregroundStyle(TerminalInk.subtle)
+            SignalHeading(tool: .codex, title: title, subtitle: session.projectURL.map(displayPath), presentation: .workbench) {
+                if let version = session.cliVersion {
+                    Text(verbatim: version).lineLimit(1).foregroundStyle(TerminalInk.subtle)
+                        .help("Codex 版本 " + version)
+                }
                 if let id = session.threadID, let url = CodexDesktopThread.url(for: id) {
                     Button {
                         session.openInCodex { NSWorkspace.shared.open(url) }
@@ -1044,6 +1051,18 @@ struct OneMatrix: View {
     }
 }
 
+private struct MatrixModeLabel: View {
+    let presentation: CodexPresentation
+
+    var body: some View {
+        Label(presentation.label, systemImage: presentation.symbol)
+            .labelStyle(.titleAndIcon)
+            .font(NWInk.mono(10, .semibold))
+            .foregroundStyle(presentation.tint)
+            .fixedSize()
+    }
+}
+
 private struct MatrixHistoryChannel: View {
     let thread: SessionThread
     let title: String
@@ -1064,6 +1083,7 @@ private struct MatrixHistoryChannel: View {
                         .foregroundStyle(TerminalInk.subtle)
                     Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                     Spacer(minLength: 4)
+                    MatrixModeLabel(presentation: .workbench)
                     Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
                 }
                 MatrixTranscriptPreview(history: thread, title: title, tint: TerminalInk.subtle)
@@ -1091,6 +1111,7 @@ private struct MatrixHistoryChannel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(MatrixCardPressStyle())
+        .accessibilityLabel("打开 " + CodexPresentation.workbench.label + " 历史会话 " + title)
         .onHover { hovered = $0 }
     }
 }
@@ -1125,12 +1146,16 @@ private struct MatrixChannel: View {
     }
 
     var body: some View {
+        let presentation = CodexPresentation(slot: slot)
         Button(action: open) {
             VStack(alignment: .leading, spacing: 13) {
                 HStack(spacing: 9) {
-                    OneToolGlyph(tool: slot.tool, size: 22)
+                    OneToolGlyph(tool: slot.tool, size: 22, tint: presentation?.tint)
                     Text(slot.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                     Spacer(minLength: 4)
+                    if let presentation {
+                        MatrixModeLabel(presentation: presentation)
+                    }
                     Image(systemName: "arrow.up.right").font(.system(size: 10)).foregroundStyle(TerminalInk.subtle)
                 }
                 MatrixTranscriptPreview(slot: slot, tint: tint)
@@ -1159,6 +1184,7 @@ private struct MatrixChannel: View {
         }
         .buttonStyle(MatrixCardPressStyle())
         .onAppear { slot.session.loadRestoredPreview() }
+        .accessibilityLabel((presentation.map { "打开 " + $0.label + " 会话 " } ?? "打开会话 ") + slot.title)
         .onHover { hovered = $0 }
     }
 

@@ -4,6 +4,7 @@ import AppKit
 struct OneToolGlyph: View {
     let tool: WorkbenchTool
     let size: CGFloat
+    var tint: Color? = nil
 
     static func tint(for tool: WorkbenchTool) -> Color {
         switch tool {
@@ -41,7 +42,7 @@ struct OneToolGlyph: View {
             }
         }
         .frame(width: size, height: size)
-        .foregroundStyle(Self.tint(for: tool))
+        .foregroundStyle(tint ?? Self.tint(for: tool))
         .accessibilityHidden(true)
     }
 
@@ -116,7 +117,13 @@ struct OneAgentWheel: View {
     }
 
     private var active: WorkbenchTool { Self.tools[selected] }
-    private var activeTint: Color { OneToolGlyph.tint(for: active) }
+    private func title(for tool: WorkbenchTool) -> String {
+        tool == .codex ? CodexPresentation.cli.label : tool.title
+    }
+    private func tint(for tool: WorkbenchTool) -> Color {
+        tool == .codex ? CodexPresentation.cli.tint : OneToolGlyph.tint(for: tool)
+    }
+    private var hubTint: Color { onNewNative == nil ? tint(for: active) : CodexPresentation.workbench.tint }
     private var motion: Animation? { reduceMotion || still ? nil : .easeOut(duration: 0.16) }
 
     var body: some View {
@@ -184,8 +191,8 @@ struct OneAgentWheel: View {
 
     private func sector(_ index: Int, tool: WorkbenchTool) -> some View {
         let highlighted = selected == index
-        let title = tool == .codex ? "Codex CLI" : tool.title
-        let tint = OneToolGlyph.tint(for: tool)
+        let title = title(for: tool)
+        let tint = tint(for: tool)
         let segment = DialSector(index: index, inner: 55, outer: 143)
         let bearing = CGFloat(index) * .pi / 3 - .pi / 2
         return Button { onSelect(tool) } label: {
@@ -203,7 +210,12 @@ struct OneAgentWheel: View {
                 }
                 VStack(spacing: 4) {
                     HStack(spacing: 4) {
-                        OneToolGlyph(tool: tool, size: 17)
+                        OneToolGlyph(tool: tool, size: 17, tint: tint)
+                        if tool == .codex {
+                            Image(systemName: CodexPresentation.cli.symbol)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(tint).accessibilityHidden(true)
+                        }
                         Text(verbatim: "\(index + 1)").font(NWInk.mono(9,.semibold)).foregroundStyle(tint)
                             .padding(.horizontal, 3).overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(tint.opacity(0.36)))
                     }
@@ -227,23 +239,23 @@ struct OneAgentWheel: View {
                     .lineLimit(1).truncationMode(.middle).frame(width: 72)
                 if onNewNative != nil {
                     HStack(spacing: 4) {
-                        OneToolGlyph(tool: .codex, size: 13)
-                        Text("Codex 工作台").font(.system(size: 12, weight: .bold))
+                        OneToolGlyph(tool: .codex, size: 13, tint: hubTint)
+                        Text(verbatim: CodexPresentation.workbench.label).font(.system(size: 12, weight: .bold))
                     }.fixedSize(horizontal: true, vertical: false)
                     Text(verbatim: Action.new.shortcut).font(NWInk.mono(10, .semibold))
-                        .foregroundStyle(activeTint)
+                        .foregroundStyle(hubTint)
                 } else {
-                    Text(verbatim: active.title).font(.system(size: 12, weight: .bold))
-                    Text("↵ 启动").font(.system(size: 10)).foregroundStyle(activeTint)
+                    Text(verbatim: title(for: active)).font(.system(size: 12, weight: .bold))
+                    Text("↵ 启动").font(.system(size: 10)).foregroundStyle(hubTint)
                 }
             }.frame(width: 99, height: 99)
-                .background(Circle().fill(RadialGradient(colors: [activeTint.opacity(0.10), NWInk.base],
+                .background(Circle().fill(RadialGradient(colors: [hubTint.opacity(0.10), NWInk.base],
                                                          center: .center, startRadius: 0, endRadius: 49)))
-                .overlay(Circle().strokeBorder(activeTint.opacity(0.55)))
+                .overlay(Circle().strokeBorder(hubTint.opacity(0.55)))
                 .contentShape(Circle())
         }.buttonStyle(DialPressStyle(staticMode: reduceMotion || still))
-            .accessibilityLabel(onNewNative == nil ? "启动所选工具 " + active.title : "新建 Codex 工作台会话")
-            .help(onNewNative == nil ? "在 " + projectName + " 中启动 " + active.title : "在 Nullwave 工作台中与 Codex 对话，可并排打开文件和子会话")
+            .accessibilityLabel(onNewNative == nil ? "启动所选工具 " + title(for: active) : "新建 Codex 工作台会话")
+            .help(onNewNative == nil ? "在 " + projectName + " 中启动 " + title(for: active) : "在 Nullwave 工作台中与 Codex 对话，可并排打开文件和子会话")
     }
 
     private func highlight(_ index: Int) {

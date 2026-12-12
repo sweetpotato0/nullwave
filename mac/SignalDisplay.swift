@@ -109,16 +109,23 @@ struct SignalDisplay: View {
 
 struct SignalHeading<Accessory: View>: View {
     let tool: WorkbenchTool
-    let title: String
+    let title: String?
     let subtitle: String?
+    var presentation: CodexPresentation? = nil
     @ViewBuilder var accessory: () -> Accessory
 
     var body: some View {
         HStack(spacing: 10) {
-            OneToolGlyph(tool: tool, size: 18).frame(width: 28, height: 28)
+            OneToolGlyph(tool: tool, size: 18, tint: presentation?.tint).frame(width: 28, height: 28)
                 .background(RoundedRectangle(cornerRadius: 5).fill(NWInk.raised))
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: title).lineLimit(1).font(.system(size: 14, weight: .semibold))
+                HStack(spacing: 7) {
+                    if let presentation { CodexModeLabel(presentation: presentation) }
+                    if let title {
+                        Text(verbatim: title).lineLimit(1).font(.system(size: 14, weight: .semibold))
+                            .help(title)
+                    }
+                }
                 if let subtitle {
                     Text(verbatim: subtitle).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(NWInk.muted).font(NWInk.mono(10)).help(subtitle)
@@ -131,7 +138,8 @@ struct SignalHeading<Accessory: View>: View {
             .background(LinearGradient(colors: [NWInk.raised.opacity(0.66), NWInk.panel, NWInk.base],
                                        startPoint: .leading, endPoint: .trailing))
             .overlay(alignment: .bottomLeading) {
-                Rectangle().fill(LinearGradient(colors: [NWInk.green.opacity(0.78), .mint.opacity(0.27), NWInk.edge],
+                Rectangle().fill(LinearGradient(colors: [(presentation?.tint ?? NWInk.green).opacity(0.78),
+                                                        (presentation?.tint ?? .mint).opacity(0.27), NWInk.edge],
                                                 startPoint: .leading, endPoint: .trailing)).frame(height: 1)
             }
     }

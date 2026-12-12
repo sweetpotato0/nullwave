@@ -177,7 +177,7 @@ struct OneSidebar: View {
                     }
                     Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                     Button("刷新会话列表") { owner.refreshHistory(); shelf.refreshBranch(for: owner) }
-                    Button("新建 Codex 原生会话") { shelf.activate(owner); owner.newThread() }
+                    Button("新建 Codex 工作台会话") { shelf.activate(owner); owner.newThread() }
                         .disabled(!owner.canOpenThread)
                 }
             if open {
@@ -207,9 +207,11 @@ struct OneSidebar: View {
     private func session(_ entry: SidebarEntry, _ owner: Workspace) -> some View {
         let selected: Bool, selectedTool: WorkbenchTool, state: String, statusColor: Color
         let metadata = modelAndDate(entry)
+        let presentation: CodexPresentation?
         switch entry {
         case .live(let slot):
             selected = owner === shelf.current && slot.id == owner.selectedID && !filesOpen
+            presentation = CodexPresentation(slot: slot)
             selectedTool = slot.tool
             if let term = slot.terminal { state = term.statusText; statusColor = term.isRunning ? NWInk.green : NWInk.muted }
             else {
@@ -225,14 +227,16 @@ struct OneSidebar: View {
             }
         case .saved:
             selected = owner === shelf.current && !filesOpen && owner.sidebarSelectedID == entry.id
+            presentation = .workbench
             selectedTool = .codex; state = "历史"; statusColor = NWInk.muted
         }
+        let accent = presentation?.tint ?? NWInk.green
         return Button {
             shelf.activate(owner)
             switch entry { case .live(let slot): onSelect(slot.id); case .saved(let row): onResume(row.id) }
         } label: {
             HStack(spacing: 9) {
-                OneToolGlyph(tool: selectedTool, size: 15 * scale).frame(width: 18 * scale)
+                OneToolGlyph(tool: selectedTool, size: 15 * scale, tint: presentation?.tint).frame(width: 18 * scale)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 5) {
                         Text(verbatim: title(entry, owner))
@@ -246,22 +250,45 @@ struct OneSidebar: View {
                                 .lineLimit(1)
                         }
                     }
-                    HStack(spacing: 5) {
-                        Circle().fill(statusColor).frame(width: 4,height: 4)
-                        Text(verbatim: metadata.0 + " / " + state).lineLimit(1)
-                    }.font(NWInk.mono(9 * scale)).foregroundStyle(NWInk.muted)
+                    SidebarSessionDetails(presentation: presentation, model: metadata.0, state: state,
+                                          statusColor: statusColor, scale: scale)
                 }
                 Spacer(minLength: 2)
-                if selected { Image(systemName: "chevron.right").font(NWInk.mono(10)).foregroundStyle(NWInk.green) }
+                if selected { Image(systemName: "chevron.right").font(NWInk.mono(10)).foregroundStyle(accent) }
             }
             .padding(.leading, 27 * scale)
             .padding(.trailing, 8)
             .frame(height: 43 * scale)
-                .background(selected ? NWInk.green.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
-                .overlay(alignment: .leading) { if selected { Capsule().fill(NWInk.green).frame(width: 2, height: 21 * scale) } }
+                .background(selected ? accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(alignment: .leading) { if selected { Capsule().fill(accent).frame(width: 2, height: 21 * scale) } }
                 .contentShape(RoundedRectangle(cornerRadius: 7))
-        }.buttonStyle(StationInteraction(tint: NWInk.green, radius: 7)).help(title(entry,owner))
+        }.buttonStyle(StationInteraction(tint: accent, radius: 7)).help(title(entry,owner))
             .oneSecondaryAction("会话操作", in:"oneDesktop") { point in onSessionMenu(owner,entry,point) }
+    }
+}
+
+private struct SidebarSessionDetails: View {
+    let presentation: CodexPresentation?
+    let model: String
+    let state: String
+    let statusColor: Color
+    let scale: CGFloat
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if let presentation {
+                Label(presentation == .workbench ? "工作台" : "CLI", systemImage: presentation.symbol)
+                    .labelStyle(.titleAndIcon)
+                    .foregroundStyle(presentation.tint)
+                    .fixedSize()
+                    .accessibilityLabel(presentation.label)
+            }
+            Circle().fill(statusColor).frame(width: 4, height: 4)
+            Text(verbatim: presentation != nil && model == WorkbenchTool.codex.title ? state : model + " / " + state)
+                .lineLimit(1)
+        }
+        .font(NWInk.mono(9 * scale))
+        .foregroundStyle(NWInk.muted)
     }
 }
 

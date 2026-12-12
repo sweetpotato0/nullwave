@@ -11,8 +11,9 @@ case "${1:-}" in
     file-resources) tests=("$repo/tests/FileResourceTests.swift") ;;
     file-preview) tests=("$repo/tests/FileSelectionTests.swift" "$repo/tests/FileImagePreviewTests.swift") ;;
     markdown-first-frame) tests=("$repo/tests/MarkdownFirstFrameTests.swift") ;;
+    codex-presentation) tests=("$repo/tests/CodexPresentationTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
-    *) echo "Usage: $0 {conversation-inspector|child-polling|session-badge|overview-scroll|composer-images|transcript-images|file-resources|file-preview|markdown-first-frame|sidebar-launch} [arguments ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {conversation-inspector|child-polling|session-badge|overview-scroll|composer-images|transcript-images|file-resources|file-preview|markdown-first-frame|sidebar-launch|codex-presentation} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift
@@ -51,6 +52,26 @@ if [[ "$suite" == conversation-inspector ]]; then
     /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.inspector' "$contents/Info.plist"
     ln -s Nullwave "$contents/MacOS/workbench-core"
     export CODEX_HOME="$stage/codex"
+fi
+if [[ "$suite" == codex-presentation ]]; then
+    contents="$stage/PresentationTests.app/Contents"
+    executable="$contents/MacOS/Nullwave"
+    mkdir -p "$contents/MacOS" "$contents/Resources" "$stage/codex" "$stage/claude"
+    cp "$repo/mac/Info.plist" "$contents/Info.plist"
+    /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.presentation' "$contents/Info.plist"
+    /usr/bin/ditto "$repo/mac/Resources/Terminal" "$contents/Resources/Terminal"
+    cp "$repo/mac/Resources/ToolIcons-codex.svg" "$contents/Resources/"
+    xcrun clang "$repo/mac/pty-session.c" -o "$contents/MacOS/pty-session"
+    ln -s Nullwave "$contents/MacOS/workbench-core"
+    cat > "$stage/fixture-cli" <<'SH'
+#!/bin/sh
+echo 'CLI window fixture ready'
+while IFS= read -r line; do printf 'echo: %s\n' "$line"; done
+SH
+    chmod +x "$stage/fixture-cli"
+    export CODEX_HOME="$stage/codex" CLAUDE_CONFIG_DIR="$stage/claude"
+    export WORKBENCH_CODEX_BIN="$stage/fixture-cli" WORKBENCH_SHELL_BIN=/bin/sh
+    set -- "$stage" "$@"
 fi
 if [[ "$suite" == sidebar-launch ]]; then
     contents="$stage/SidebarTests.app/Contents"
