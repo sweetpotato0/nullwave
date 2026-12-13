@@ -26,6 +26,7 @@ struct OneSidebar: View {
     let onWorktreeFiles: (Workspace, URL) -> Void
     let onOpen: () -> Void
     let onNew: () -> Void
+    let onArchives: () -> Void
     let onSelect: (UUID) -> Void
     let onResume: (String) -> Void
     let onStep: (Int) -> Void
@@ -57,6 +58,7 @@ struct OneSidebar: View {
                         Text("项目索引").font(.system(size: 16, weight: .bold))
                         Spacer()
                         Text(String(shelf.projects.count)).font(NWInk.mono(11)).foregroundStyle(NWInk.muted)
+                        ChromeButton(symbol: "archivebox", label: "查看归档" + (shelf.archivedProjects.isEmpty ? "" : " · \(shelf.archivedProjects.count)"), action: onArchives)
                         Menu {
                             Picker("列表缩放", selection: $zoomPercent) {
                                 ForEach([85, 100, 115, 130], id: \.self) { value in
@@ -244,6 +246,8 @@ struct OneSidebar: View {
                     Button("刷新会话列表") { owner.refreshHistory(); shelf.refreshBranch(for: owner) }
                     Button("新建 Codex 工作台会话") { shelf.activate(owner); owner.newThread() }
                         .disabled(!owner.canOpenThread)
+                    Divider()
+                    Button("移除项目（可在归档中还原）", role: .destructive) { shelf.archive(owner) }
                 }
             if open {
                 SidebarFilesRow(branch: shelf.branch(for: owner), scale: scale, selected: current && filesOpen) {

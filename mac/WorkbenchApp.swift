@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 
 private enum StationDestination: Equatable { case terminal, matrix, dashboard, files }
-private enum Layer { case settings, palette, newProject, prompts, wheel, sessionMenu, rename, handoff }
+private enum Layer { case settings, palette, newProject, prompts, wheel, sessionMenu, rename, handoff, archive }
 
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -273,6 +273,7 @@ private struct Desktop: View {
                                            navigate(.files)
                                        },
                                        onOpen: chooseProject, onNew: { show(.newProject) },
+                                       onArchives: { layer = .archive },
                                        onSelect: select, onResume: resumeThread, onStep: stepSession,
                                        onWheel: { owner, point in wheelProject = owner; wheelCenter = point; layer = .wheel },
                                        onSessionMenu: { owner, entry, point in
@@ -503,6 +504,37 @@ private struct Desktop: View {
                                 choose: { chooseProject(starting: $0) },
                                 create: createProject, close: { layer = nil })
                     .padding(20)
+            case .archive:
+                ArchivePanel(shelf: shelf,
+                             restoreProject: { shelf.restoreArchivedProject($0); layer = nil },
+                             restoreThread: { saved, thread in
+                                 if let owner = shelf.projects.first(where: { $0.projectURL?.path == saved.path }) {
+                                     shelf.activate(owner)
+                                     owner.restoreArchivedThread(thread.id, summary: thread)
+                                 } else {
+                                     shelf.restoreArchivedProject(saved)
+                                     if let owner = shelf.projects.first(where: { $0.projectURL?.path == saved.path }) {
+                                         owner.restoreArchivedThread(thread.id, summary: thread)
+                                     }
+                                 }
+                                 layer = nil
+                                 navigate(.terminal)
+                             },
+                             restoreTerminal: { saved, terminal in
+                                 if let owner = shelf.projects.first(where: { $0.projectURL?.path == saved.path }) {
+                                     shelf.activate(owner)
+                                     owner.restoreArchivedTerminal(terminal)
+                                 } else {
+                                     shelf.restoreArchivedProject(saved)
+                                     if let owner = shelf.projects.first(where: { $0.projectURL?.path == saved.path }) {
+                                         owner.restoreArchivedTerminal(terminal)
+                                     }
+                                 }
+                                 layer = nil
+                                 navigate(.terminal)
+                             },
+                             close: { layer = nil })
+                    .padding(20)
             case .prompts, .wheel, .sessionMenu: EmptyView()
             }
         }
@@ -585,6 +617,9 @@ private struct Desktop: View {
             case .live(let slot): if let id = slot.conversationID { copy(id) }
             case .saved(let row): copy(row.id)
             }
+        case .archive:
+            shelf.activate(owner)
+            owner.archive(target.entry)
         case .close:
             owner.requestClose(target.entry)
             if case .live(let slot) = target.entry { drafts[slot.id] = nil }
@@ -1056,7 +1091,7 @@ private enum ProjectStartOption: String, CaseIterable, Identifiable {
 
     static func defaultOption(for tool: WorkbenchTool) -> ProjectStartOption {
         switch tool {
-        case .codex: return .codexWorkbench
+        case .codex: return .codexCLI
         case .shell: return .shell
         case .claude: return .claude
         case .kimi: return .kimi
@@ -1207,7 +1242,9 @@ private struct ProjectLauncher: View {
             }.value
             guard !Task.isCancelled else { return }
             installed = Set(tools)
-            if let firstInstalled = tools.first {
+            if tools.contains(.codex) {
+                selected = .codexCLI
+            } else if let firstInstalled = tools.first {
                 selected = ProjectStartOption.defaultOption(for: firstInstalled)
             }
         }

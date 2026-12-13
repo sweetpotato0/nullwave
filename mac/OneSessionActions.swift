@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum SessionMenuChoice {
-    case rename, prompts, sessionID, review(WorkbenchTool), handoff, split, close
+    case rename, prompts, sessionID, review(WorkbenchTool), handoff, split, archive, close
 }
 
 struct TargetSessionMenu {
@@ -53,6 +53,7 @@ struct SessionContextMenu: View {
                     if slot?.terminal != nil {
                         row("移至下方分屏", "rectangle.split.1x2") { select(.split) }
                     }
+                    row("归档会话", "archivebox") { select(.archive) }
                     row("关闭会话", "xmark") { select(.close) }
                 }
                 .padding(5).frame(width: width).background(menuSurface).offset(x: x, y: y)

@@ -74,6 +74,10 @@ final class Workspace: ObservableObject {
     private var historyByID: [String: SessionThread] = [:]
     private var sidebarOrder: [String] = []
     @Published private var dismissedThreads: Set<String> = []
+    @Published private var archivedThreads: Set<String> = []
+    private var archivedSessionEntries: [String: SessionThread] = [:]
+    private var pendingArchivedThreadRestore: Set<String> = []
+    private var archivedTerminals: [SavedTerminal] = []
     private var historyStamp: CodexHistoryStamp?
     private var requestedStamp: CodexHistoryStamp?
     private var isCurrentProject = true
@@ -163,7 +167,7 @@ final class Workspace: ObservableObject {
         return sidebarOrder.compactMap { id in
             if let slot = live[id] { return .live(slot) }
             guard !terminalThreadIDs.contains(id) else { return nil }
-            guard !dismissedThreads.contains(id), let row = historyByID[id] else { return nil }
+            guard !dismissedThreads.contains(id), !archivedThreads.contains(id), let row = historyByID[id] else { return nil }
             return .saved(row)
         }
     }
@@ -176,6 +180,11 @@ final class Workspace: ObservableObject {
         var known = Set(sidebarOrder)
         for row in rows where known.insert(row.id).inserted { sidebarOrder.append(row.id) }
         historyIndex = rows
+        let readyToRestore = pendingArchivedThreadRestore.intersection(historyByID.keys)
+        for id in readyToRestore {
+            pendingArchivedThreadRestore.remove(id)
+            resumeThread(id)
+        }
     }
 
     private func addSlot(_ slot: WorkspaceSlot) {
@@ -219,12 +228,19 @@ final class Workspace: ObservableObject {
                             sidebarOrder: sidebarOrder,
                             historyIndex: historyIndex,
                             historyHome: CodexHistoryStamp.home.path, historyStamp: historyStamp,
-                            dismissedThreads: dismissedThreads.isEmpty ? nil : dismissedThreads.sorted())
+                            dismissedThreads: dismissedThreads.isEmpty ? nil : dismissedThreads.sorted(),
+                            archivedThreads: archivedThreads.isEmpty ? nil : archivedThreads.sorted(),
+                            archivedSessionEntries: archivedSessionEntries.values.sorted { $0.id < $1.id },
+                            archivedTerminals: archivedTerminals.isEmpty ? nil : archivedTerminals)
     }
 
     func prepareRestoration(_ saved: SavedProject, stamp: CodexHistoryStamp?) {
         guard projectURL?.path == URL(fileURLWithPath: saved.path).standardizedFileURL.resolvingSymlinksInPath().path else { return }
         dismissedThreads = Set(saved.dismissedThreads ?? [])
+        archivedThreads = Set(saved.archivedThreads ?? [])
+        archivedSessionEntries = Dictionary((saved.archivedSessionEntries ?? []).map { ($0.id, $0) },
+                                            uniquingKeysWith: { _, newest in newest })
+        archivedTerminals = saved.archivedTerminals ?? []
         let localTools = (saved.terminals ?? []).map { $0.id.uuidString }
         var legacyOrder = saved.tabOrder ?? (localTools + saved.threads)
         if saved.sidebarOrder == nil, saved.historyHome == CodexHistoryStamp.home.path {
@@ -233,7 +249,7 @@ final class Workspace: ObservableObject {
         var known = Set<String>()
         sidebarOrder = (saved.sidebarOrder ?? legacyOrder).filter { known.insert($0).inserted }
         let codexTerminals = (saved.terminals ?? []).filter { $0.tool == .codex }
-        for spec in saved.terminals ?? [] where !slots.contains(where: { $0.id == spec.id }) {
+        for spec in (saved.terminals ?? []).filter({ !archivedTerminals.contains($0) }) where !slots.contains(where: { $0.id == spec.id }) {
             if spec.tool == .claude, spec.presentation != .console, let id = spec.sessionID, UUID(uuidString: id) != nil {
                 restoreClaudeTranscript(spec, sessionID: id)
             } else {
@@ -276,7 +292,7 @@ final class Workspace: ObservableObject {
         pendingRestore = nil
         let byID = Dictionary(history.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var opened = Set(slots.compactMap(\.nativeID))
-        for id in saved.threads where !dismissedThreads.contains(id) {
+        for id in saved.threads where !dismissedThreads.contains(id) && !archivedThreads.contains(id) {
             // Only reopen IDs returned by this project's cwd-filtered history.
             // This also verifies IDs migrated from the old global preference.
             if let row = byID[id], opened.insert(id).inserted { openSlot(target: row, select: false) }
@@ -450,6 +466,7 @@ final class Workspace: ObservableObject {
 
     func resumeThread(_ id: String) {
         if dismissedThreads.contains(id) { dismissedThreads.remove(id) }
+        archivedThreads.remove(id)
         // Reserve the target ID before connecting: repeated clicks during
         // initialization must never create two writers for the same history.
         if let existing = slots.first(where: { $0.nativeID == id }) {
@@ -557,6 +574,105 @@ final class Workspace: ObservableObject {
         pendingRestore?.tabOrder?.removeAll { $0 == id }
         if pendingRestore?.selectedThread == id { pendingRestore?.selectedThread = nil }
         if previousNativeSelection == id { previousNativeSelection = nil }
+    }
+
+    func archive(_ entry: SidebarEntry) {
+        switch entry {
+        case .saved(let row):
+            archivedSessionEntries[row.id] = row
+            archivedThreads.insert(row.id)
+            dismissedThreads.remove(row.id)
+            if !sidebarOrder.contains(row.id) { sidebarOrder.append(row.id) }
+        case .live(let slot):
+            if let nativeID = slot.nativeID {
+                let summary = historyByID[nativeID] ?? slot.threadSummary
+                    ?? SessionThread(id: nativeID, title: slot.title, updatedAt: Date(), cwd: slot.workingDirectory?.path)
+                archivedSessionEntries[nativeID] = summary
+                archivedThreads.insert(nativeID)
+                dismissedThreads.remove(nativeID)
+                requestClose(slot.id)
+                dismissedThreads.remove(nativeID)
+                if !sidebarOrder.contains(nativeID) { sidebarOrder.append(nativeID) }
+            } else if slot.isNativeCodex {
+                // A new Codex composer can exist before the app-server assigns
+                // its durable thread ID. Preserve its empty-session intent so
+                // it can still be archived and restored safely.
+                let id = slot.sidebarID
+                let summary = SessionThread(id: id, title: slot.title, updatedAt: Date(), cwd: slot.workingDirectory?.path)
+                archivedSessionEntries[id] = summary
+                archivedThreads.insert(id)
+                dismissedThreads.remove(id)
+                if !sidebarOrder.contains(id) { sidebarOrder.append(id) }
+                requestClose(slot.id)
+                dismissedThreads.remove(id)
+            } else if let terminal = savedTerminal(for: slot) {
+                if !archivedTerminals.contains(terminal) { archivedTerminals.append(terminal) }
+                requestClose(slot.id)
+            }
+        }
+        objectWillChange.send()
+    }
+
+    func closeForArchiving() {
+        for slot in slots {
+            slot.session.close(force: true)
+            slot.terminal?.close()
+            slot.claude?.close()
+        }
+        for slot in retiringSlots.values {
+            slot.session.close(force: true)
+            slot.terminal?.close()
+            slot.claude?.close()
+        }
+        slots = []
+        retiringSlots = [:]
+        closing = [:]
+        observers = [:]
+        initialActions = [:]
+        selectedID = nil
+        splitTerminalID = nil
+    }
+
+    func restoreArchivedThread(_ id: String, summary providedSummary: SessionThread? = nil) {
+        let summary = providedSummary ?? archivedSessionEntries.removeValue(forKey: id) ?? historyByID[id]
+        archivedSessionEntries.removeValue(forKey: id)
+        archivedThreads.remove(id)
+        dismissedThreads.remove(id)
+        if let summary {
+            historyByID[id] = summary
+            let isEmptyComposer = summary.title == "新会话" || summary.title.hasPrefix("新会话 ")
+            if isEmptyComposer {
+                // Empty Codex threads have no rollout to resume. Replace the
+                // stale history row with a fresh native thread so selection
+                // cannot attach to an ID that the app-server cannot load.
+                historyByID.removeValue(forKey: id)
+                sidebarOrder.removeAll { $0 == id }
+                newThread()
+            } else {
+                if !sidebarOrder.contains(id) { sidebarOrder.append(id) }
+                resumeThread(id)
+            }
+        } else {
+            if !sidebarOrder.contains(id) { sidebarOrder.append(id) }
+            pendingArchivedThreadRestore.insert(id)
+            refreshHistory()
+        }
+        objectWillChange.send()
+    }
+
+    func restoreArchivedTerminal(_ terminal: SavedTerminal) {
+        archivedTerminals.removeAll { $0 == terminal }
+        guard projectURL != nil else { return }
+        openTerminal(terminal.tool, id: terminal.id, name: terminal.name, codexSessionID: terminal.codexSessionID,
+                     select: true, restoring: terminal.tool == .codex)
+        objectWillChange.send()
+    }
+
+    private func savedTerminal(for slot: WorkspaceSlot) -> SavedTerminal? {
+        guard !slot.isNativeCodex else { return nil }
+        return SavedTerminal(id: slot.id, tool: slot.tool, name: slot.customTitle, sessionID: slot.claude?.sessionID,
+                             presentation: slot.claude != nil ? .transcript : .console,
+                             codexSessionID: slot.terminal?.codexSessionID)
     }
 
     func requestClose(_ entry: SidebarEntry) {
