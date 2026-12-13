@@ -160,10 +160,11 @@ final class Workspace: ObservableObject {
     var sidebarEntries: [SidebarEntry]? {
         guard historyIndex != nil || sidebarLoadError != nil else { return nil }
         let live = Dictionary(slots.map { ($0.orderID, $0) }, uniquingKeysWith: { first, _ in first })
-        let terminalThreadIDs = Set(slots.compactMap { slot -> String? in
+        var terminalThreadIDs = Set(slots.compactMap { slot -> String? in
             guard slot.terminal?.tool == .codex else { return nil }
             return slot.terminal?.codexSessionID
         })
+        terminalThreadIDs.formUnion(archivedTerminals.compactMap(\.codexSessionID))
         return sidebarOrder.compactMap { id in
             if let slot = live[id] { return .live(slot) }
             guard !terminalThreadIDs.contains(id) else { return nil }
@@ -707,7 +708,14 @@ final class Workspace: ObservableObject {
         let wasSelected = selectedID == id
         let neighbor = wasSelected ? neighboringEntry(to: slots[i].sidebarID) : nil
         let slot = slots.remove(at: i)
-        if let nativeID = slot.nativeID { dismissThread(nativeID) }
+        if let nativeID = slot.nativeID {
+            dismissThread(nativeID)
+        } else if let threadID = slot.terminal?.codexSessionID,
+                  !archivedTerminals.contains(where: { $0.id == slot.id }),
+                  !slots.contains(where: { $0.nativeID == threadID }) {
+            // A CLI tab has its own UUID. Keep its indexed conversation hidden after the tab closes.
+            dismissThread(threadID)
+        }
         pendingRestore?.tabOrder?.removeAll { $0 == slot.sidebarID }
         if splitTerminalID == id { splitTerminalID = nil }
         initialActions[id] = nil

@@ -1063,11 +1063,8 @@ struct OneMatrix: View {
     let onNew: () -> Void
 
     var body: some View {
-        let groups = shelf.projects.filter { !$0.slots.isEmpty || !$0.history.isEmpty }
-        let count = groups.reduce(0) { total, owner in
-            let liveIDs = Set(owner.slots.compactMap(\.nativeID))
-            return total + owner.slots.count + owner.history.filter { !liveIDs.contains($0.id) }.count
-        }
+        let groups = shelf.projects.compactMap(MatrixProject.init)
+        let count = groups.reduce(0) { $0 + $1.count }
         GeometryReader { viewport in
             let columnCount = viewport.size.width >= 760 ? 2 : 1
             ScrollView {
@@ -1081,7 +1078,8 @@ struct OneMatrix: View {
                         SignalDisplay(animate: false).frame(height: 120)
                         Text("暂无已打开的会话").font(.system(size: 15)).foregroundStyle(TerminalInk.subtle)
                     }
-                    ForEach(groups, id: \.projectURL) { owner in
+                    ForEach(groups) { group in
+                        let owner = group.owner
                         VStack(alignment: .leading, spacing: 0) {
                             HStack(spacing: 7) {
                                 Image(systemName: "folder")
@@ -1092,15 +1090,14 @@ struct OneMatrix: View {
                                 }
                             }.font(.system(size: 14, weight: .semibold)).padding(.bottom, 12)
                             Rectangle().fill(TerminalInk.line).frame(height: 1)
-                            let liveIDs = Set(owner.slots.compactMap(\.nativeID))
                             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 30), count: columnCount), spacing: 32) {
-                                ForEach(owner.slots) { slot in
-                                    MatrixChannel(slot: slot, ownerID: ObjectIdentifier(owner), selected: owner === workspace && slot.id == workspace.selectedID) {
+                                ForEach(group.slots) { slot in
+                                    MatrixChannel(slot: slot, ownerID: group.id, selected: owner === workspace && slot.id == workspace.selectedID) {
                                         onSelect(owner, .live(slot))
                                     }.equatable()
                                 }
-                                ForEach(owner.history.filter { !liveIDs.contains($0.id) }) { thread in
-                                    MatrixHistoryChannel(thread: thread, title: owner.displayTitle(for: thread), ownerID: ObjectIdentifier(owner)) {
+                                ForEach(group.history) { thread in
+                                    MatrixHistoryChannel(thread: thread, title: thread.title, ownerID: group.id) {
                                         onSelect(owner, .saved(thread))
                                     }.equatable()
                                 }
@@ -1120,6 +1117,26 @@ struct OneMatrix: View {
                 .padding(.horizontal, 26).padding(.vertical, 24)
             }.foregroundStyle(TerminalInk.text)
         }
+    }
+}
+
+struct MatrixProject: Identifiable {
+    let owner: Workspace
+    let slots: [WorkspaceSlot]
+    let history: [SessionThread]
+
+    var id: ObjectIdentifier { ObjectIdentifier(owner) }
+    var count: Int { slots.count + history.count }
+
+    @MainActor init?(_ owner: Workspace) {
+        self.owner = owner
+        // Keep live cards first, even while the initial history index is loading.
+        slots = owner.slots
+        history = (owner.sidebarEntries ?? []).compactMap { entry in
+            guard case .saved(let thread) = entry else { return nil }
+            return thread
+        }
+        guard count > 0 else { return nil }
     }
 }
 

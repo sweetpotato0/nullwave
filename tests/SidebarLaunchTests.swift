@@ -22,6 +22,12 @@ enum SidebarLaunchTests {
 
     private static func ids(_ workspace: Workspace) -> [String]? { workspace.sidebarEntries?.map(\.id) }
 
+    private static func overviewMatches(_ workspace: Workspace, _ expected: [String]) -> Bool {
+        guard let group = MatrixProject(workspace) else { return expected.isEmpty }
+        let cards = group.slots.map(\.sidebarID) + group.history.map(\.id)
+        return !expected.isEmpty && group.count == expected.count && Set(cards) == Set(expected)
+    }
+
     static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).resolvingSymlinksInPath()
         let project = root.appendingPathComponent("project", isDirectory: true)
@@ -414,6 +420,7 @@ enum SidebarLaunchTests {
         try await wait("active session disappears") { !mixed.slots.contains { $0.id == active } }
         check(ids(mixed) == visible && mixed.sidebarSelectedID == "sidebar-60",
               "closing the selected row focuses the next visible row in displayed order")
+        check(overviewMatches(mixed, visible), "overview drops closed live and history cards and updates its count immediately")
         try write("reverse-order")
         try write("count", "113")
         mixed.refreshHistory()
@@ -422,6 +429,7 @@ enum SidebarLaunchTests {
         check(ids(mixed) == refreshed && mixed.history.contains { $0.id == "sidebar-59" }
               && mixed.history.contains { $0.id == "sidebar-14" },
               "a reversed native index preserves every existing sidebar position, appends new rows and keeps closed history")
+        check(overviewMatches(mixed, refreshed), "refresh adds new cards without resurrecting closed history")
         mixedShelf.save(enabled: true, defaults: defaults)
         try await stop(mixed)
 
@@ -429,11 +437,13 @@ enum SidebarLaunchTests {
         let reopened = launch().current
         check(ids(reopened) == refreshed && reopened.sidebarSelectedID == "sidebar-60",
               "project-scoped closures, mixed order and selection survive relaunch before RPC")
+        check(overviewMatches(reopened, refreshed), "the cached overview excludes closed cards on relaunch")
         try await secondPage()
         try write("release-2")
         try await wait("relaunch reads native order") { reopened.history.first?.id == "sidebar-0" }
         check(ids(reopened) == refreshed && reopened.sidebarSelectedID == "sidebar-60",
               "full reconciliation after relaunch preserves closures and row positions")
+        check(overviewMatches(reopened, refreshed), "the reconciled overview still excludes closed cards")
         for marker in ["request-1", "request-2", "release-1", "release-2"] where present(marker) {
             try fm.removeItem(at: project.appendingPathComponent(marker))
         }
@@ -522,6 +532,7 @@ enum SidebarLaunchTests {
         check(ids(reopened) == recovered && reopened.sidebarSelectedID == "sidebar-59"
               && reopened.slots.filter { $0.nativeID == "sidebar-59" }.count == 1,
               "explicit history reopen restores both hidden rows to their original positions exactly once")
+        check(overviewMatches(reopened, recovered), "explicit reopen restores each overview card once")
         reopened.resumeThread("sidebar-112")
         try await wait("last row attached") { reopened.selectedSlot?.session.threadID == "sidebar-112" }
         if let last = reopened.selectedID { reopened.requestClose(last) }
@@ -591,6 +602,23 @@ enum SidebarLaunchTests {
               "a Codex CLI terminal and its indexed conversation share one sidebar row")
         check(worktreeHistory.savedProject?.terminals?.first(where: { $0.id == terminalID })?.codexSessionID == worktreeSessionID,
               "Codex CLI session identity is included in saved terminal state")
+        guard let terminalID, let terminal = worktreeHistory.slots.first(where: { $0.id == terminalID }),
+              let saved = worktreeHistory.sidebarEntries?.first(where: { $0.id == "sidebar-0" }) else {
+            throw Failure(description: "Expected a CLI tab and one saved conversation")
+        }
+        check(overviewMatches(worktreeHistory, terminalEntries), "the overview shows one card for the CLI and its indexed thread")
+        worktreeHistory.archive(.live(terminal))
+        worktreeHistory.archive(saved)
+        check(overviewMatches(worktreeHistory, []), "a project with only archived CLI and saved conversations has no overview group")
+        guard let archived = worktreeHistory.savedProject?.archivedTerminals?.first else {
+            throw Failure(description: "Expected an archived CLI terminal")
+        }
+        worktreeHistory.restoreArchivedTerminal(archived)
+        check(overviewMatches(worktreeHistory, [terminalID.uuidString]), "restoring a CLI tab adds exactly one card")
+        worktreeHistory.requestClose(terminalID)
+        check(overviewMatches(worktreeHistory, []) && ids(worktreeHistory) == []
+              && worktreeHistory.savedProject?.dismissedThreads?.contains(worktreeSessionID) == true,
+              "closing a CLI tab hides its indexed history in both lists and saves the thread ID")
         try await stop(worktreeHistory)
         if !failures.isEmpty { exit(1) }
     }
