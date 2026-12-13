@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum SessionMenuChoice {
-    case rename, prompts, sessionID, review(WorkbenchTool), handoff, split, archive, close
+    case rename, prompts, sessionID, review(WorkbenchTool), reviewCodexCLI, handoff, split, archive, close
 }
 
 struct TargetSessionMenu {
@@ -60,27 +60,44 @@ struct SessionContextMenu: View {
                 if reviews {
                     let subWidth: CGFloat = 190
                     let subX = x + width + subWidth < bounds.size.width - 5 ? x + width - 1 : x - subWidth + 1
-                    let subY = min(y + (hasID ? 110 : 76), bounds.size.height - 184)
+                    let otherReviewTools = [WorkbenchTool.claude, .antigravity, .kimi, .grok]
+                    let subHeight = CGFloat((otherReviewTools.count + 2) * 32 + 10)
+                    let subY = max(4, min(y + (hasID ? 110 : 76), bounds.size.height - subHeight - 4))
                     VStack(spacing: 0) {
-                        ForEach([WorkbenchTool.codex, .claude, .antigravity, .kimi, .grok]) { tool in
-                            Button { select(.review(tool)) } label: {
-                                HStack {
-                                    OneToolGlyph(tool: tool, size: 16)
-                                    Text(tool.title)
-                                    Spacer()
-                                    if !tool.isAvailable { Text("未安装").font(.caption2).foregroundStyle(.secondary) }
-                                }.font(.system(size: 13)).padding(.horizontal, 9).frame(height: 32)
-                                    .background(hovering == tool.id ? blue.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 5))
-                                    .contentShape(Rectangle())
-                            }.buttonStyle(.plain).disabled(!tool.isAvailable)
-                                .accessibilityLabel("用 " + tool.title + " 审查")
-                                .onHover { if $0 { hovering = tool.id } }
-                        }
-                    }.padding(5).frame(width: subWidth).background(menuSurface).offset(x: max(4, subX), y: max(4, subY))
+                        reviewToolButton(.codex)
+                        Button { select(.reviewCodexCLI) } label: {
+                            HStack {
+                                OneToolGlyph(tool: .codex, size: 16, tint: CodexPresentation.cli.tint)
+                                Text(CodexPresentation.cli.label)
+                                Spacer()
+                                if !WorkbenchTool.codex.isAvailable { Text("未安装").font(.caption2).foregroundStyle(.secondary) }
+                            }.font(.system(size: 13)).padding(.horizontal, 9).frame(height: 32)
+                                .background(hovering == "codexCLI" ? blue.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).disabled(!WorkbenchTool.codex.isAvailable)
+                            .accessibilityLabel("用 Codex CLI 审查")
+                            .onHover { if $0 { hovering = "codexCLI" } }
+                        ForEach(otherReviewTools) { tool in reviewToolButton(tool) }
+                    }.padding(5).frame(width: subWidth).background(menuSurface).offset(x: max(4, subX), y: subY)
                 }
             }
             .foregroundColor(ink).onExitCommand(perform: dismiss)
         }
+    }
+
+    private func reviewToolButton(_ tool: WorkbenchTool) -> some View {
+        Button { select(.review(tool)) } label: {
+            HStack {
+                OneToolGlyph(tool: tool, size: 16)
+                Text(tool.title)
+                Spacer()
+                if !tool.isAvailable { Text("未安装").font(.caption2).foregroundStyle(.secondary) }
+            }.font(.system(size: 13)).padding(.horizontal, 9).frame(height: 32)
+                .background(hovering == tool.id ? blue.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(!tool.isAvailable)
+            .accessibilityLabel("用 " + tool.title + " 审查")
+            .onHover { if $0 { hovering = tool.id } }
     }
 
     private var menuSurface: some View {

@@ -387,10 +387,12 @@ final class Workspace: ObservableObject {
 
     @discardableResult
     func openTerminal(_ tool: WorkbenchTool, id: UUID = UUID(), name: String? = nil, codexSessionID: String? = nil,
-                      select: Bool = true, initialPrompt: String? = nil, restoring: Bool = false) -> UUID? {
+                      select: Bool = true, initialPrompt: String? = nil, restoring: Bool = false,
+                      reviewsUncommittedChanges: Bool = false) -> UUID? {
         guard let projectURL else { return nil }
         sequence += 1
-        let terminal = ToolTerminal(tool: tool, projectURL: projectURL, id: id, codexSessionID: codexSessionID)
+        let terminal = ToolTerminal(tool: tool, projectURL: projectURL, id: id, codexSessionID: codexSessionID,
+                                    reviewsUncommittedChanges: reviewsUncommittedChanges)
         let slot = WorkspaceSlot(id: id, session: Session(), target: nil, sequence: sequence,
                                  terminal: terminal, customTitle: name)
         addSlot(slot)

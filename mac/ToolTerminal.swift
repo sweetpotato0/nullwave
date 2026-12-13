@@ -7,6 +7,7 @@ import WebKit
 final class ToolTerminal: ObservableObject {
     let tool: WorkbenchTool
     let projectURL: URL
+    private let reviewsUncommittedChanges: Bool
     let createdAt = Date()
     let id: UUID
     @Published private(set) var isRunning = false
@@ -302,10 +303,12 @@ final class ToolTerminal: ObservableObject {
     private var typography = TerminalTypography()
     private var recoveringScreen = false
 
-    init(tool: WorkbenchTool, projectURL: URL, id: UUID = UUID(), codexSessionID: String? = nil) {
+    init(tool: WorkbenchTool, projectURL: URL, id: UUID = UUID(), codexSessionID: String? = nil,
+         reviewsUncommittedChanges: Bool = false) {
         self.id = id
         self.tool = tool
         self.projectURL = projectURL.standardizedFileURL.resolvingSymlinksInPath()
+        self.reviewsUncommittedChanges = reviewsUncommittedChanges
         self.codexSessionID = codexSessionID.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() }
     }
 
@@ -339,7 +342,7 @@ final class ToolTerminal: ObservableObject {
         env.removeValue(forKey: "TERM_PROGRAM_VERSION")
         env["TERM_PROGRAM"] = "Nullwave"
         let prompt = initialPrompt.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-        let argumentPrompt = tool == .claude ? prompt : nil
+        let argumentPrompt = tool == .claude || reviewsUncommittedChanges ? prompt : nil
         var arguments = [helper.path, projectURL.path]
         if tool == .shell {
             arguments.append(command.path)
@@ -366,7 +369,8 @@ final class ToolTerminal: ObservableObject {
             env["NULLWAVE_COMMAND"] = tool.commandNames[0]
             env["NULLWAVE_ALT_COMMAND"] = tool.commandNames.dropFirst().first
             env["NULLWAVE_INITIAL_PROMPT"] = argumentPrompt
-            env["NULLWAVE_CODEX_RESUME_ID"] = tool == .codex ? codexSessionID : nil
+            env["NULLWAVE_CODEX_RESUME_ID"] = tool == .codex && !reviewsUncommittedChanges ? codexSessionID : nil
+            env["NULLWAVE_CODEX_REVIEW"] = tool == .codex && reviewsUncommittedChanges ? "uncommitted" : nil
             if tool == .antigravity {
                 env["NULLWAVE_AGY_TOKEN"] = sessionToken
                 env["NULLWAVE_AGY_PROJECT"] = projectURL.path

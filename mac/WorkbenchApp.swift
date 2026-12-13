@@ -638,6 +638,13 @@ private struct Desktop: View {
             } else {
                 startWithPrompt(tool, in: owner, prompt: "请审查当前项目尚未提交的修改，包括暂存、未暂存和新增的文件。请报告具体问题、文件位置及影响。")
             }
+        case .reviewCodexCLI:
+            shelf.activate(owner)
+            navigate(.terminal)
+            owner.openTerminal(.codex,
+                               name: "Codex CLI 审查",
+                               initialPrompt: "请审查当前项目尚未提交的修改，并报告具体问题、文件位置及影响。",
+                               reviewsUncommittedChanges: true)
         case .prompts, .handoff:
             shelf.activate(owner)
             switch target.entry {
