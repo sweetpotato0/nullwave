@@ -16,6 +16,9 @@ final class ToolTerminal: ObservableObject {
     @Published private(set) var prompts: [String] = []
     @Published private(set) var launchDraft: String?
     @Published private(set) var codexSessionID: String?
+    @Published private(set) var codexTUICommandHint: CodexTUICommandHint?
+    var onCodexTUIExit: (() -> Void)?
+    var onReturnToWorkbench: (() -> Void)?
 
     @Published private(set) var badgePhase: SessionPhase = .idle
     private var turnStatus: String?
@@ -302,14 +305,16 @@ final class ToolTerminal: ObservableObject {
     private var pendingInput: [(text: String, submit: Bool)] = []
     private var typography = TerminalTypography()
     private var recoveringScreen = false
+    private var didNotifyCodexTUIExit = false
 
     init(tool: WorkbenchTool, projectURL: URL, id: UUID = UUID(), codexSessionID: String? = nil,
-         reviewsUncommittedChanges: Bool = false) {
+         reviewsUncommittedChanges: Bool = false, codexTUICommandHint: CodexTUICommandHint? = nil) {
         self.id = id
         self.tool = tool
         self.projectURL = projectURL.standardizedFileURL.resolvingSymlinksInPath()
         self.reviewsUncommittedChanges = reviewsUncommittedChanges
         self.codexSessionID = codexSessionID.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() }
+        self.codexTUICommandHint = codexTUICommandHint
     }
 
     func start(initialPrompt: String? = nil, restoring: Bool = false) {
@@ -487,6 +492,7 @@ final class ToolTerminal: ObservableObject {
     func restart() {
         guard !closed, !isRunning, child == 0 else { return }
         started = false
+        didNotifyCodexTUIExit = false
         if let claudeObserver { try? FileManager.default.removeItem(at: claudeObserver); self.claudeObserver = nil }
         antigravity = nil
         claudeProgramStatus = false
@@ -541,7 +547,6 @@ final class ToolTerminal: ObservableObject {
         badgePhase = .idle
         statusText = "已关闭"
         renderer = nil
-        child = 0
     }
 
     private func exited(_ pid: pid_t, status: Int32) {
@@ -559,6 +564,10 @@ final class ToolTerminal: ObservableObject {
         // Drain buffered terminal output before closing. An exited leader can
         // leave a slave open in background jobs; an empty nonblocking read is enough.
         if !paused { readAvailable() }
+        if onCodexTUIExit != nil, !didNotifyCodexTUIExit {
+            didNotifyCodexTUIExit = true
+            onCodexTUIExit?()
+        }
     }
 
     private func stopIO() {
@@ -844,6 +853,42 @@ struct ToolTerminalView: View {
                     Spacer()
                     Button("插入终端") { terminal.insertLaunchDraft() }.disabled(!terminal.isRunning)
                 }.padding(10).background(phosphor.opacity(0.06))
+            }
+            if terminal.onReturnToWorkbench != nil {
+                HStack(spacing: 9) {
+                    Image(systemName: "command")
+                    if let command = terminal.codexTUICommandHint {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Codex CLI 就绪后，将命令放入输入框")
+                                .foregroundStyle(.secondary)
+                            Text(command.text)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                        Button("放入输入框") {
+                            if let hint = terminal.codexTUICommandHint { terminal.paste(hint.text) }
+                        }
+                            .disabled(!terminal.isRunning)
+                            .help("只填入 CLI 输入框，不会自动执行")
+                            .accessibilityIdentifier("codex-tui-command-insert")
+                        Button("复制") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(command.text, forType: .string)
+                        }
+                        .accessibilityIdentifier("codex-tui-command-copy")
+                    } else {
+                        Text("此会话已在 Codex CLI 中打开")
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Button("返回工作台") { terminal.onReturnToWorkbench?() }
+                        .controlSize(.small)
+                        .accessibilityIdentifier("codex-tui-return-workbench")
+                }
+                .font(.caption)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(phosphor.opacity(0.06))
             }
         }
         .background(surface)

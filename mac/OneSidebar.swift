@@ -121,8 +121,11 @@ struct OneSidebar: View {
         .foregroundStyle(NWInk.text)
         .background(NWInk.base.opacity(0.66))
         }
-        .task(id: worktreeScanKey) {
-            await worktreeStatus.refresh(worktreeScanRequests)
+        .task {
+            await refreshWorktreeStatus()
+        }
+        .onChange(of: worktreeScanKey) { _ in
+            Task { await refreshWorktreeStatus() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await worktreeStatus.refresh(worktreeScanRequests) }
@@ -166,6 +169,11 @@ struct OneSidebar: View {
             }
             return request.project.path + "\n" + sessions.joined(separator: "\n---\n")
         }.joined(separator: "\n---\n")
+    }
+
+    private func refreshWorktreeStatus() async {
+        let requests = worktreeScanRequests
+        await worktreeStatus.refresh(requests)
     }
 
     private func stepButton(_ action: Action, direction: Int) -> some View {
@@ -359,6 +367,7 @@ struct OneSidebar: View {
             .buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 5))
             .accessibilityLabel("打开 Worktree 文件")
             .accessibilityIdentifier("sidebar-worktree-" + session.id)
+            .accessibilityElement(children: .ignore)
             .help(worktree.help)
         }
         .frame(width: 42 * scale, height: 43 * scale, alignment: .center)

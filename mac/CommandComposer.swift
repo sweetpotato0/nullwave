@@ -52,8 +52,26 @@ struct ComposerToken: Equatable {
     }
 }
 
+enum ComposerModelScope: Equatable {
+    case session
+    case defaults
+    case plan
+    case allModesAndPlan
+}
+
+struct ComposerReasoningEffort: Equatable {
+    let id: String
+    let description: String
+}
+
 enum ComposerAction {
-    case command(String), file(String), task(String), plugin(InlineSkill), skill(InlineSkill), model(String, [String]), settings([String: Any]), feature(String, Bool), preset(String), savePreset, ideFiles, ideSelection, keymap(Bool), detail
+    case command(String), file(String), task(String), plugin(InlineSkill), skill(InlineSkill)
+    case model(String, [ComposerReasoningEffort], currentEffort: String?, canChangeDefault: Bool)
+    case modelMoreReasoning(String, [ComposerReasoningEffort], currentEffort: String?, canChangeDefault: Bool)
+    case modelEffort(String, String, canChangeDefault: Bool)
+    case modelScope(String, String, ComposerModelScope)
+    case deleteCurrentThread(String)
+    case settings([String: Any]), feature(String, Bool), preset(String), savePreset, ideFiles, ideSelection, keymap(Bool), detail
 }
 
 struct ComposerRow: Identifiable {
@@ -70,15 +88,9 @@ struct ComposerRow: Identifiable {
 
 @MainActor
 enum ComposerCatalog {
-    static let commands: [ComposerRow] = [
-        ("model", "choose what model and reasoning effort to use"), ("fast", "2x speed, increased usage"),
-        ("presets", "run or save reusable prompts and slash commands"), ("ide", "include current selection, open files, and other context from your IDE"),
-        ("permissions", "choose what Codex is allowed to do"), ("keymap", "remap composer shortcuts"),
-        ("vim", "toggle Vim mode for the composer"), ("experimental", "toggle experimental features"),
-        ("review", "review uncommitted changes"), ("compact", "summarize the conversation to save context"),
-        ("new", "start a new Codex session"), ("diff", "show files and changes in this project"),
-        ("status", "show the current model, reasoning effort and session ID"), ("feedback", "report a problem with Codex")
-    ].map { ComposerRow("/" + $0.0, $0.1, .command($0.0)) }
+    static let commands: [ComposerRow] = CodexTUICommandCatalog.commands
+        .filter { !CodexTUICommandCatalog.hidden.contains($0.name) }
+        .map { ComposerRow("/" + $0.name, $0.detail, .command($0.name)) }
 
     static func ranked(_ rows: [ComposerRow], _ query: String) -> [ComposerRow] {
         guard !query.isEmpty else { return rows }
@@ -162,6 +174,75 @@ enum ComposerCatalog {
                 let item = InlineSkill(name: name, path: "app://" + id, detail: entry["description"] as? String ?? "App")
                 return ComposerRow(name, item.detail, .plugin(item), id: item.path)
             }; publish()
+        }
+    }
+
+    static func models(_ records: [[String: Any]], currentModel: String?, currentEffort: String?, canChangeDefault: Bool) -> [ComposerRow] {
+        records.compactMap { item in
+            guard item["hidden"] as? Bool != true,
+                  let id = item["model"] as? String ?? item["id"] as? String else { return nil }
+            let displayName = item["displayName"] as? String ?? id
+            let advertised = item["supportedReasoningEfforts"] as? [[String: Any]] ?? []
+            var efforts = advertised.compactMap { item -> ComposerReasoningEffort? in
+                guard let id = item["reasoningEffort"] as? String, !id.isEmpty else { return nil }
+                return ComposerReasoningEffort(id: id, description: item["description"] as? String ?? "")
+            }
+            if efforts.isEmpty, let fallback = item["defaultReasoningEffort"] as? String, !fallback.isEmpty {
+                efforts = [ComposerReasoningEffort(id: fallback, description: "")]
+            }
+            let description = item["description"] as? String ?? ""
+            let detail = id == currentModel
+                ? (["当前模型", description].filter { !$0.isEmpty }.joined(separator: " · "))
+                : description
+            return ComposerRow(displayName, detail,
+                               .model(id, efforts, currentEffort: id == currentModel ? currentEffort : nil,
+                                      canChangeDefault: canChangeDefault), id: "model:" + id)
+        }
+    }
+
+    static func reasoningEffortChoices(model: String, efforts: [ComposerReasoningEffort], currentEffort: String?,
+                                       canChangeDefault: Bool) -> [ComposerRow] {
+        let ordinary = efforts.filter { !["max", "ultra"].contains($0.id.lowercased()) }
+        let advanced = efforts.filter { ["max", "ultra"].contains($0.id.lowercased()) }
+        var rows = ordinary.map { effort in
+            reasoningEffortRow(effort, model: model, currentEffort: currentEffort, canChangeDefault: canChangeDefault)
+        }
+        if !advanced.isEmpty {
+            rows.append(ComposerRow("More reasoning", "Advanced reasoning choices",
+                                    .modelMoreReasoning(model, advanced, currentEffort: currentEffort,
+                                                        canChangeDefault: canChangeDefault),
+                                    id: "effort:more-reasoning"))
+        }
+        return rows
+    }
+
+    static func advancedReasoningEffortChoices(model: String, efforts: [ComposerReasoningEffort], currentEffort: String?,
+                                               canChangeDefault: Bool) -> [ComposerRow] {
+        efforts.map { reasoningEffortRow($0, model: model, currentEffort: currentEffort, canChangeDefault: canChangeDefault) }
+    }
+
+    private static func reasoningEffortRow(_ effort: ComposerReasoningEffort, model: String, currentEffort: String?,
+                                           canChangeDefault: Bool) -> ComposerRow {
+        let isCurrent = effort.id.caseInsensitiveCompare(currentEffort ?? "") == .orderedSame
+        let labels = ["low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high", "max": "Max", "ultra": "Ultra"]
+        let title = labels[effort.id.lowercased()] ?? (effort.id.prefix(1).uppercased() + effort.id.dropFirst())
+        let detail = [effort.description, isCurrent ? "当前档位" : "应用到 " + model]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        return ComposerRow(title, detail, .modelEffort(model, effort.id, canChangeDefault: canChangeDefault),
+                           id: "effort:" + effort.id)
+    }
+
+    static func serviceTierCommands(_ records: [[String: Any]], currentModel: String?, currentTier: String?) -> [ComposerRow] {
+        guard let currentModel,
+              let model = records.first(where: { ($0["model"] as? String ?? $0["id"] as? String) == currentModel }) else { return [] }
+        return (model["serviceTiers"] as? [[String: Any]] ?? []).compactMap { tier in
+            guard let id = tier["id"] as? String, !id.isEmpty,
+                  let rawName = tier["name"] as? String, !rawName.isEmpty else { return nil }
+            let name = rawName.hasPrefix("/") ? rawName : "/" + rawName
+            let detail = id == currentTier
+                ? (["当前服务档位", tier["description"] as? String].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                : (tier["description"] as? String ?? "")
+            return ComposerRow(name, detail, .settings(["serviceTier": id]), id: "service-tier:" + id)
         }
     }
 

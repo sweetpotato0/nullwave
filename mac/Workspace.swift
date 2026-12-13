@@ -9,11 +9,12 @@ struct WorkspaceSlot: Identifiable {
     fileprivate let sequence: Int
     var terminal: ToolTerminal? = nil
     var claude: ClaudeSession? = nil
+    var isCodexTUI = false
     var customTitle: String? = nil
     fileprivate var createdThreadID: String? = nil
     var tool: WorkbenchTool { claude != nil ? .claude : (terminal?.tool ?? .codex) }
-    var isNativeCodex: Bool { terminal == nil && claude == nil }
-    var messages: [SessionMessage] { claude?.messages ?? session.messages }
+    var isNativeCodex: Bool { claude == nil && (terminal == nil || isCodexTUI) }
+    var messages: [SessionMessage] { isCodexTUI ? session.messages : (claude?.messages ?? session.messages) }
     var phase: SessionPhase {
         terminal?.badgePhase ?? claude?.phase ?? session.phase
     }
@@ -21,6 +22,13 @@ struct WorkspaceSlot: Identifiable {
     var title: String {
         if let customTitle { return customTitle }
         if let claude { return claude.prompts.first.map { String($0.prefix(60)) } ?? "Claude Code" }
+        if isCodexTUI {
+            if let name = threadSummary?.title, name != "新会话" { return name }
+            if let prompt = session.messages.first(where: { $0.role == "user" }) {
+                return String(prompt.text.prefix(60))
+            }
+            return "新会话 \(sequence)"
+        }
         if let terminal {
             let name = terminal.tool == .shell ? terminal.shellName : terminal.tool.title
             return sequence == 1 ? name : "\(name) · \(sequence)"
@@ -36,6 +44,9 @@ struct WorkspaceSlot: Identifiable {
     var nativeID: String? { session.threadID ?? target?.id ?? createdThreadID }
     var workingDirectory: URL? {
         if let claude { return claude.projectURL }
+        if isCodexTUI {
+            return session.workingDirectory ?? threadSummary?.workingDirectory ?? session.projectURL
+        }
         guard terminal == nil else { return nil }
         return session.workingDirectory ?? threadSummary?.workingDirectory ?? session.projectURL
     }
@@ -47,6 +58,7 @@ struct WorkspaceSlot: Identifiable {
     var canClose: Bool { claude.map { !$0.isRunning } ?? (terminal != nil || session.canNavigate) }
 
     var promptMessages: [SessionMessage] {
+        if isCodexTUI { return messages.filter { $0.role == "user" } }
         if let terminal {
             return terminal.prompts.enumerated().map { SessionMessage(id: "input-\($0.offset)", role: "user", text: $0.element) }
         }
@@ -59,12 +71,14 @@ final class Workspace: ObservableObject {
     @Published private(set) var slots: [WorkspaceSlot] = []
     @Published private(set) var selectedID: UUID?
     @Published private(set) var splitTerminalID: UUID?
+    @Published private(set) var codexTUISwitchState: CodexTUISwitchState = .idle
 
     // The directory browser never attaches to a thread. Each live tab owns its
     // own app-server connection, so its callbacks and approvals stay isolated.
     @Published private(set) var browser = Session()
     private var browserObserver: AnyCancellable?
     private var observers: [UUID: AnyCancellable] = [:]
+    private var codexTUITerminalObservers: [UUID: AnyCancellable] = [:]
     private var initialActions: [UUID: AnyCancellable] = [:]
     private var closing: [UUID: AnyCancellable] = [:]
     private var retiringSlots: [UUID: WorkspaceSlot] = [:]
@@ -83,6 +97,9 @@ final class Workspace: ObservableObject {
     private var isCurrentProject = true
     private var previousNativeSelection: String?
     private var uiUpdateScheduled = false
+    private var codexTUISwitchTask: Task<Void, Never>?
+    private var codexTUISlotID: UUID?
+    private var codexTUICommandHint: CodexTUICommandHint?
 
     // Child sessions can publish many times while a streamed response or PTY
     // output is arriving. Coalesce those notifications into one SwiftUI
@@ -198,6 +215,16 @@ final class Workspace: ObservableObject {
     }
     var selectedSlot: WorkspaceSlot? { slots.first { $0.id == selectedID } }
     var session: Session { selectedSlot?.session ?? browser }
+    var codexTUISwitchMessage: String? { codexTUISwitchState.message }
+    var shouldShowCodexTUISwitchControl: Bool {
+        guard let slot = selectedSlot, slot.isNativeCodex else { return false }
+        switch codexTUISwitchState {
+        case .idle: return true
+        case .failed: return codexTUISlotID == slot.id
+        case .waitingForTurn, .handingOff, .active, .returning, .restoringWorkbench:
+            return codexTUISlotID == slot.id && slot.terminal == nil
+        }
+    }
     var canChangeProject: Bool { browser.canNavigate && slots.allSatisfy(\.canClose) }
     var canOpenThread: Bool { projectURL != nil && browser.phase == .ready }
 
@@ -322,7 +349,9 @@ final class Workspace: ObservableObject {
             browser.openProject(url)
             return
         }
+        resetCodexTUISwitch()
         for slot in slots { slot.session.close(); slot.terminal?.close(); slot.claude?.close() }
+        codexTUITerminalObservers = [:]
         observers = [:]
         initialActions = [:]
         for slot in retiringSlots.values {
@@ -359,6 +388,241 @@ final class Workspace: ObservableObject {
         // Each tab owns its own app-server connection and can open immediately.
         guard projectURL != nil else { return }
         openSlot(target: nil)
+    }
+
+    /// Show the selected native Codex conversation in the official CLI TUI without
+    /// replacing its workspace slot or creating another sidebar row.
+    func enterCodexTUI(command: String? = nil) {
+        guard codexTUISwitchState == .idle || isFailedCodexTUISwitch else { return }
+        resetCodexTUISwitch()
+        guard let slot = selectedSlot, slot.isNativeCodex, !slot.isCodexTUI,
+              slot.terminal == nil, slot.claude == nil,
+              let id = slot.session.threadID, slot.nativeID == id,
+              UUID(uuidString: id) != nil else {
+            codexTUISwitchState = .failed("请先打开一个已有 ID 的 Codex 工作台会话，再切换到 CLI。")
+            return
+        }
+        codexTUISlotID = slot.id
+        codexTUICommandHint = CodexTUICommandHint(command)
+        codexTUISwitchState = .waitingForTurn
+        waitForCodexTurnToFinish(slotID: slot.id, session: slot.session, threadID: id)
+    }
+
+    /// Stop the embedded CLI and reacquire its writer in the same Session object.
+    func leaveCodexTUI() {
+        if codexTUISwitchState == .waitingForTurn {
+            resetCodexTUISwitch()
+            return
+        }
+        guard codexTUISwitchState == .active,
+              let slotID = codexTUISlotID,
+              let terminal = slots.first(where: { $0.id == slotID })?.terminal,
+              slots.first(where: { $0.id == slotID })?.isCodexTUI == true else { return }
+        codexTUISwitchState = .returning
+        terminal.close()
+    }
+
+    private var isFailedCodexTUISwitch: Bool {
+        if case .failed = codexTUISwitchState { return true }
+        return false
+    }
+
+    private func waitForCodexTurnToFinish(slotID: UUID, session: Session, threadID: String) {
+        codexTUISwitchTask?.cancel()
+        codexTUISwitchTask = Task { @MainActor [weak self, weak session] in
+            while !Task.isCancelled {
+                guard let self, let session,
+                      self.codexTUISlotID == slotID,
+                      self.selectedID == slotID,
+                      let slot = self.slots.first(where: { $0.id == slotID }),
+                      slot.session === session,
+                      session.threadID == threadID else {
+                    self?.failCodexTUISwitch("会话已切换，已取消 Codex CLI 交接。")
+                    return
+                }
+                guard session.canReadHistory else {
+                    if session.phase == .failed {
+                        self.failCodexTUISwitch(session.errorMessage ?? "Codex 工作台连接已断开。")
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    continue
+                }
+                if session.isReadOnly {
+                    self.failCodexTUISwitch("当前会话由其他 Codex CLI 持有，无法安全切换。")
+                    return
+                }
+                if session.canNavigate {
+                    self.beginCodexTUIHandoff(slotID: slotID, session: session, threadID: threadID)
+                    return
+                }
+                if session.phase == .failed {
+                    self.failCodexTUISwitch(session.errorMessage ?? "当前 Codex 会话无法交接。")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+    }
+
+    private func beginCodexTUIHandoff(slotID: UUID, session: Session, threadID: String) {
+        guard let slot = slots.first(where: { $0.id == slotID }),
+              slot.session === session, selectedID == slotID,
+              let project = slot.workingDirectory ?? projectURL else {
+            failCodexTUISwitch("无法确定 Codex 会话的项目目录。")
+            return
+        }
+        codexTUISwitchTask?.cancel()
+        codexTUISwitchState = .handingOff
+        let handoffStartedAt = ProcessInfo.processInfo.systemUptime
+        let openCLI = { [weak self, weak session] in
+            guard let self, let session,
+                  self.codexTUISlotID == slotID,
+                  let index = self.slots.firstIndex(where: { $0.id == slotID }),
+                  self.slots[index].session === session,
+                  self.selectedID == slotID else { return }
+            session.openInCodex { [weak self, weak session] in
+                guard let self, let session,
+                      self.codexTUISlotID == slotID,
+                      let index = self.slots.firstIndex(where: { $0.id == slotID }),
+                      self.slots[index].session === session,
+                      self.selectedID == slotID else { return false }
+                let terminal = ToolTerminal(tool: .codex, projectURL: project, id: slotID,
+                                            codexSessionID: threadID, codexTUICommandHint: self.codexTUICommandHint)
+                terminal.onReturnToWorkbench = { [weak self] in self?.leaveCodexTUI() }
+                terminal.onCodexTUIExit = { [weak self, weak terminal] in
+                    guard let self, let terminal else { return }
+                    self.codexTUIProcessExited(slotID: slotID, session: session, terminal: terminal,
+                                               threadID: threadID)
+                }
+                self.slots[index].terminal = terminal
+                self.slots[index].isCodexTUI = true
+                self.codexTUITerminalObservers[slotID] = terminal.objectWillChange.sink { [weak self] _ in
+                    self?.scheduleUIUpdate()
+                }
+                terminal.start()
+                guard terminal.isRunning else {
+                    self.codexTUITerminalObservers[slotID] = nil
+                    self.slots[index].terminal = nil
+                    self.slots[index].isCodexTUI = false
+                    self.failCodexTUISwitch("Codex CLI 启动失败：" + terminal.statusText)
+                    return false
+                }
+                self.codexTUISwitchState = .active
+                self.objectWillChange.send()
+                return true
+            }
+            self.monitorCodexTUIHandoff(slotID: slotID, session: session, startedAt: handoffStartedAt)
+        }
+
+        if session.messages.isEmpty, slot.threadSummary?.rolloutPath == nil {
+            session.composerRequest("thread/name/set", ["threadId": threadID, "name": slot.title]) { [weak self] _, problem in
+                guard let self, self.codexTUISlotID == slotID, self.selectedID == slotID else { return }
+                if let problem {
+                    self.failCodexTUISwitch("无法保存空会话，尚未切换到 Codex CLI：" + problem)
+                    return
+                }
+                openCLI()
+            }
+        } else {
+            openCLI()
+        }
+    }
+
+    private func monitorCodexTUIHandoff(slotID: UUID, session: Session, startedAt: TimeInterval) {
+        codexTUISwitchTask?.cancel()
+        codexTUISwitchTask = Task { @MainActor [weak self, weak session] in
+            var sawConnecting = false
+            while !Task.isCancelled {
+                guard let self, let session, self.codexTUISlotID == slotID else { return }
+                if self.slots.first(where: { $0.id == slotID })?.terminal != nil { return }
+                if session.phase == .connecting { sawConnecting = true }
+                if sawConnecting, session.phase != .connecting {
+                    self.failCodexTUISwitch(session.errorMessage ?? "Codex 未确认释放工作台 writer。")
+                    return
+                }
+                if ProcessInfo.processInfo.systemUptime - startedAt > 30 {
+                    self.failCodexTUISwitch("等待 Codex 工作台释放 writer 超时。")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+    }
+
+    private func codexTUIProcessExited(slotID: UUID, session: Session, terminal: ToolTerminal,
+                                       threadID: String) {
+        guard let index = slots.firstIndex(where: { $0.id == slotID }),
+              slots[index].session === session, slots[index].terminal === terminal,
+              slots[index].isCodexTUI, codexTUISlotID == slotID else { return }
+        codexTUITerminalObservers[slotID] = nil
+        slots[index].terminal = nil
+        slots[index].isCodexTUI = false
+        codexTUISwitchState = .restoringWorkbench
+        restoreCodexWorkbenchWriter(slotID: slotID, session: session, threadID: threadID)
+    }
+
+    private func restoreCodexWorkbenchWriter(slotID: UUID, session: Session, threadID: String) {
+        codexTUISwitchTask?.cancel()
+        codexTUISwitchTask = Task { @MainActor [weak self, weak session] in
+            var retryCount = 0
+            var firstRetryAt: TimeInterval?
+            while !Task.isCancelled {
+                guard let self, let session, self.codexTUISlotID == slotID,
+                      self.slots.first(where: { $0.id == slotID })?.session === session else { return }
+                guard session.threadID == threadID else {
+                    if session.phase == .failed {
+                        self.failCodexTUISwitch(session.errorMessage ?? "无法恢复原 Codex 会话。")
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    continue
+                }
+                if session.canSend {
+                    self.resetCodexTUISwitch()
+                    self.objectWillChange.send()
+                    return
+                }
+                if session.phase == .failed {
+                    self.failCodexTUISwitch(session.errorMessage ?? "无法重新获取 Codex 会话 writer。")
+                    return
+                }
+                if session.isReadOnly, session.canNavigate, session.canReadHistory {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if firstRetryAt == nil { firstRetryAt = now }
+                    guard now - (firstRetryAt ?? now) < 30 else {
+                        self.failCodexTUISwitch("会话仍由另一个 Codex writer 持有，工作台暂时保持只读。")
+                        return
+                    }
+                    if retryCount == 0 || now - (firstRetryAt ?? now) >= Double(retryCount) * 1.5 {
+                        retryCount += 1
+                        session.retryWriting()
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
+    }
+
+    private func failCodexTUISwitch(_ message: String) {
+        codexTUISwitchTask?.cancel()
+        codexTUISwitchTask = nil
+        codexTUISwitchState = .failed(message)
+        objectWillChange.send()
+    }
+
+    private func resetCodexTUISwitch() {
+        codexTUISwitchTask?.cancel()
+        codexTUISwitchTask = nil
+        codexTUISlotID = nil
+        codexTUICommandHint = nil
+        codexTUISwitchState = .idle
+    }
+
+    private func cancelCodexTUISwitch(for slotID: UUID) {
+        guard codexTUISlotID == slotID else { return }
+        resetCodexTUISwitch()
+        codexTUITerminalObservers[slotID] = nil
     }
 
     enum FileReferenceTarget {
@@ -518,6 +782,10 @@ final class Workspace: ObservableObject {
         sequence += 1
         let slot = WorkspaceSlot(id: UUID(), session: client, target: target, sequence: sequence)
         addSlot(slot)
+        client.onOpenCodexTUI = { [weak self, weak client] command in
+            guard let self, let client, self.selectedSlot?.session === client else { return }
+            self.enterCodexTUI(command: command)
+        }
         if target == nil {
             let slotID = slot.id
             client.threadDidStart = { [weak self] id in
@@ -579,6 +847,32 @@ final class Workspace: ObservableObject {
         if previousNativeSelection == id { previousNativeSelection = nil }
     }
 
+    func archiveThread(_ id: String) {
+        if let slot = slots.first(where: { $0.nativeID == id }) {
+            archive(.live(slot))
+            return
+        }
+        guard let summary = historyByID[id] else { return }
+        archive(.saved(summary))
+    }
+
+    func deleteThread(_ id: String) {
+        archivedSessionEntries.removeValue(forKey: id)
+        archivedThreads.remove(id)
+        dismissedThreads.remove(id)
+        historyByID.removeValue(forKey: id)
+        sidebarOrder.removeAll { $0 == id }
+        pendingRestore?.threads.removeAll { $0 == id }
+        pendingRestore?.tabOrder?.removeAll { $0 == id }
+        if pendingRestore?.selectedThread == id { pendingRestore?.selectedThread = nil }
+        if let slot = slots.first(where: { $0.nativeID == id }) {
+            requestClose(slot.id)
+        } else {
+            if previousNativeSelection == id { previousNativeSelection = nil }
+            objectWillChange.send()
+        }
+    }
+
     func archive(_ entry: SidebarEntry) {
         switch entry {
         case .saved(let row):
@@ -617,6 +911,8 @@ final class Workspace: ObservableObject {
     }
 
     func closeForArchiving() {
+        resetCodexTUISwitch()
+        codexTUITerminalObservers = [:]
         for slot in slots {
             slot.session.close(force: true)
             slot.terminal?.close()
@@ -705,6 +1001,7 @@ final class Workspace: ObservableObject {
 
     func requestClose(_ id: UUID) {
         guard let i = slots.firstIndex(where: { $0.id == id }) else { return }
+        cancelCodexTUISwitch(for: id)
         let wasSelected = selectedID == id
         let neighbor = wasSelected ? neighboringEntry(to: slots[i].sidebarID) : nil
         let slot = slots.remove(at: i)
@@ -755,6 +1052,7 @@ final class Workspace: ObservableObject {
         closing[slot.id] = nil
         retiringSlots[slot.id] = nil
         observers[slot.id] = nil
+        codexTUITerminalObservers[slot.id] = nil
         slot.session.close(force: true)
         slot.terminal?.close()
         slot.claude?.close()

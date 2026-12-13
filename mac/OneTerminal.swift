@@ -100,6 +100,13 @@ struct OneTerminal: View {
         .environment(\.transcriptImageDirectory, workspace.projectURL)
         .lineSpacing(typography.lineSpacing(size: pointSize))
         .tracking(typography.tracking)
+        .overlay(alignment: .topTrailing) {
+            if workspace.shouldShowCodexTUISwitchControl {
+                CodexTUISwitchControl(workspace: workspace)
+                    .padding(.top, 8)
+                    .padding(.trailing, 16)
+            }
+        }
     }
 
     private var pointSize: CGFloat { typography.pointSize }
@@ -339,6 +346,44 @@ private struct SignalLaunchStyle: ButtonStyle {
     }
 }
 
+
+private struct CodexTUISwitchControl: View {
+    @ObservedObject var workspace: Workspace
+
+    var body: some View {
+        Group {
+            switch workspace.codexTUISwitchState {
+            case .idle:
+                Button("在 CLI 中打开") { workspace.enterCodexTUI() }
+                    .accessibilityIdentifier("codex-tui-open")
+            case .waitingForTurn:
+                Button("取消切换") { workspace.leaveCodexTUI() }
+                    .accessibilityIdentifier("codex-tui-cancel")
+            case .handingOff, .returning, .restoringWorkbench:
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.small)
+                    Text(workspace.codexTUISwitchMessage ?? "正在切换")
+                }
+            case .active:
+                Button("返回工作台") { workspace.leaveCodexTUI() }
+                    .accessibilityIdentifier("codex-tui-return")
+            case .failed(let message):
+                HStack(spacing: 8) {
+                    Text(message).lineLimit(2).frame(maxWidth: 260, alignment: .leading)
+                    Button("重试") { workspace.enterCodexTUI() }
+                        .accessibilityIdentifier("codex-tui-retry")
+                }
+            }
+        }
+        .font(.caption)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(TerminalInk.panel.opacity(0.95), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(TerminalInk.line))
+        .foregroundStyle(TerminalInk.text)
+    }
+}
+
 private struct LiveTerminal: View {
     @Environment(\.nativeTerminalType) private var typography
     private var pointSize: CGFloat { typography.pointSize }
@@ -431,6 +476,75 @@ private struct LiveTerminal: View {
                 }
                 .padding(10).background(TerminalInk.amber.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             }
+            if let prompt = session.userInputPrompt {
+                VStack(alignment: .leading, spacing: 9) {
+                    Label("Codex 正在等待回答", systemImage: "bubble.left.and.bubble.right")
+                        .foregroundStyle(TerminalInk.cyan).fontWeight(.semibold)
+                    VStack(alignment: .leading, spacing: 11) {
+                            ForEach(prompt.questions) { question in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    if !question.header.isEmpty {
+                                        Text(verbatim: question.header.uppercased())
+                                            .font(typography.font(size: max(9, pointSize * 0.68), weight: .semibold))
+                                            .foregroundStyle(TerminalInk.subtle)
+                                    }
+                                    Text(verbatim: question.question)
+                                        .font(typography.font(size: pointSize * 0.82, weight: .medium))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    ForEach(Array(question.options.enumerated()), id: \.element.id) { index, option in
+                                        let selected = session.userInputAnswers[question.id]?.selectedOptions.contains(option.label) == true
+                                        Button { session.toggleUserInputOption(questionID: question.id, option: option.label) } label: {
+                                            HStack(alignment: .top, spacing: 7) {
+                                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                                    .foregroundStyle(selected ? TerminalInk.green : TerminalInk.subtle)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(verbatim: option.label).foregroundStyle(TerminalInk.text)
+                                                    if !option.description.isEmpty {
+                                                        Text(verbatim: option.description).font(.caption).foregroundStyle(TerminalInk.subtle)
+                                                    }
+                                                }
+                                                Spacer(minLength: 0)
+                                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(option.label)
+                                        .accessibilityValue(selected ? "已选择" : "未选择")
+                                        .accessibilityIdentifier("codex-user-input-option-\(question.id)-\(index)")
+                                    }
+                                    if question.options.isEmpty || question.isOther {
+                                        let binding = Binding(
+                                            get: { session.userInputAnswers[question.id]?.text ?? "" },
+                                            set: { session.setUserInputText(questionID: question.id, value: $0) }
+                                        )
+                                        Group {
+                                            if question.isSecret {
+                                                SecureField("输入回答", text: binding)
+                                            } else {
+                                                TextField("输入回答", text: binding)
+                                            }
+                                        }
+                                        .textFieldStyle(.roundedBorder)
+                                        .accessibilityIdentifier("codex-user-input-text-\(question.id)")
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                    }.frame(maxHeight: 210, alignment: .top)
+                    HStack {
+                        Spacer()
+                        Button("提交回答") { session.submitUserInput() }
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(!session.canSubmitUserInput)
+                            .accessibilityIdentifier("codex-user-input-submit")
+                    }
+                }
+                .font(typography.font(size: pointSize * 0.78))
+                .padding(10)
+                .background(TerminalInk.cyan.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(TerminalInk.cyan.opacity(0.22)))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("codex-user-input-prompt")
+            }
             if session.isReadOnly {
                 VStack(alignment: .leading, spacing: 8) {
                     Label("其他 Codex 客户端正在使用此会话，正在跟随已保存的记录。", systemImage: "lock")
@@ -446,6 +560,9 @@ private struct LiveTerminal: View {
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 .background(TerminalInk.input, in: RoundedRectangle(cornerRadius: 10))
             } else {
+                if !session.queuedSubmissions.isEmpty {
+                    queuedPromptTray
+                }
                 if skillCompletion.mention != nil && enabled {
                     TerminalSkillPicker(completion: skillCompletion, pointSize: pointSize) { skill in
                         skillCompletion.choose(skill, session: session)
@@ -497,6 +614,15 @@ private struct LiveTerminal: View {
             .buttonStyle(.plain).font(typography.font(size: max(10, pointSize * 0.65)))
             .foregroundStyle(TerminalInk.subtle).padding(.horizontal, 20).frame(minHeight: 30)
         }
+        .overlay(alignment: .bottom) {
+            if let prompt = session.mcpElicitationPrompt {
+                CodexMCPElicitationView(session: session, prompt: prompt, pointSize: pointSize)
+                    .frame(maxWidth: 700)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 68)
+                    .zIndex(3)
+            }
+        }
         .sheet(isPresented: $skillCompletion.feedbackOpen) {
             ComposerFeedbackView(session: session) { skillCompletion.feedbackOpen = false }
         }
@@ -534,7 +660,52 @@ private struct LiveTerminal: View {
             }.padding(.horizontal, 8).frame(height: 25)
                 .background(TerminalInk.input, in: RoundedRectangle(cornerRadius: 4))
                 .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(TerminalInk.line))
-        }.buttonStyle(SignalControlStyle(accent: TerminalInk.blue)).disabled(!session.canSend)
+        }.buttonStyle(SignalControlStyle(accent: TerminalInk.blue)).disabled(!session.canSubmit)
+    }
+
+    private var queuedPromptTray: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Label("等待队列 · \(session.queuedSubmissions.count)", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    .font(typography.font(size: max(10, pointSize * 0.72), weight: .semibold))
+                    .foregroundStyle(TerminalInk.amber)
+                Spacer()
+                if session.canSend {
+                    Button("运行下一条") { session.startQueuedSubmission() }
+                        .font(typography.font(size: max(9, pointSize * 0.68)))
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("codex-queue-start-next")
+                }
+            }
+            ForEach(session.queuedSubmissions) { queued in
+                let index = session.queuedSubmissions.firstIndex(where: { $0.id == queued.id }) ?? 0
+                HStack(spacing: 7) {
+                    Text("\(index + 1)").font(NWInk.mono(9)).foregroundStyle(TerminalInk.subtle)
+                    Text(verbatim: queued.preview).font(typography.font(size: max(9, pointSize * 0.68)))
+                        .lineLimit(1).truncationMode(.tail).foregroundStyle(TerminalInk.text)
+                    if queued.imageCount > 0 {
+                        Text("+\(queued.imageCount) 图").font(typography.font(size: max(8, pointSize * 0.62)))
+                            .foregroundStyle(TerminalInk.subtle)
+                    }
+                    Spacer(minLength: 2)
+                    Button { session.moveQueuedSubmission(queued.id, by: -1) } label: {
+                        Image(systemName: "arrow.up").frame(width: 20, height: 18)
+                    }.disabled(index == 0).help("提前")
+                    Button { session.moveQueuedSubmission(queued.id, by: 1) } label: {
+                        Image(systemName: "arrow.down").frame(width: 20, height: 18)
+                    }.disabled(index == session.queuedSubmissions.count - 1).help("延后")
+                    Button { session.deleteQueuedSubmission(queued.id) } label: {
+                        Image(systemName: "xmark").frame(width: 20, height: 18)
+                    }.help("移出队列").accessibilityIdentifier("codex-queue-delete-\(queued.id)")
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(TerminalInk.input.opacity(0.84), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(TerminalInk.amber.opacity(0.25)))
+        .padding(.horizontal, 14).padding(.bottom, 5)
+        .accessibilityIdentifier("codex-queue-tray")
     }
 
     private var composer: some View {
@@ -555,10 +726,14 @@ private struct LiveTerminal: View {
                 if session.phase == .running || session.phase == .waiting {
                     Button { session.stop() } label: { Label("停止", systemImage: "stop.fill") }
                         .help("中断当前回复").controlSize(.small)
-                } else if !draft.isEmpty || !session.imageDraft.images.isEmpty {
-                    Button(action: send) { Image(systemName: "arrow.turn.down.left") }
-                        .accessibilityLabel("发送消息").help("发送消息")
-                        .disabled(!session.canSend || session.imageDraft.preparing > 0 || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.imageDraft.images.isEmpty))
+                }
+                if !draft.isEmpty || !session.imageDraft.images.isEmpty {
+                    Button(action: send) {
+                        Image(systemName: session.canQueue ? "text.badge.plus" : "arrow.turn.down.left")
+                    }
+                    .accessibilityLabel(session.canQueue ? "加入等待队列" : "发送消息")
+                    .help(session.canQueue ? "加入等待队列" : "发送消息")
+                    .disabled(!session.canSubmit || session.imageDraft.preparing > 0 || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.imageDraft.images.isEmpty))
                 }
             }
         }
@@ -573,13 +748,26 @@ private struct LiveTerminal: View {
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = session.imageDraft.images
         guard session.imageDraft.preparing == 0, !prompt.isEmpty || !images.isEmpty else { return }
+        if images.isEmpty, skillCompletion.submitCommand(prompt, session: session) { return }
+        if session.canQueue {
+            session.queue(prompt, skills: SkillMention.referencedSkills(in: prompt, chosen: session.draftSkillSelections),
+                          mentions: ComposerFileReference.mentions(in: prompt, selected: session.draftAppSelections), images: images) { problem in
+                guard problem == nil else { skillCompletion.notice = problem; return }
+                session.imageDraft.remove(Set(images.map(\.id)))
+                session.draftAppSelections.removeAll()
+                skillCompletion.notice = nil
+                session.draftSkillSelections.removeAll()
+                skillCompletion.dismiss()
+                draft = ""
+            }
+            return
+        }
         guard session.canSend else {
             if session.threadID == nil && (session.phase == .idle || session.phase == .connecting) {
                 pendingSubmit = draft
             }
             return
         }
-        if images.isEmpty, skillCompletion.submitCommand(prompt, session: session) { return }
         session.send(prompt, skills: SkillMention.referencedSkills(in: prompt, chosen: session.draftSkillSelections),
                      mentions: ComposerFileReference.mentions(in: prompt, selected: session.draftAppSelections), images: images)
         session.imageDraft.remove(Set(images.map(\.id)))
@@ -674,7 +862,33 @@ struct TerminalItem: View {
     @State private var expanded = false
 
     var body: some View {
-        if message.role == "user" {
+        if message.role == "warning" || message.role == "notice" {
+            let lines = message.text.split(separator: "\n", omittingEmptySubsequences: false)
+            let tint = message.role == "warning" ? TerminalInk.amber : TerminalInk.cyan
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: message.role == "warning" ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    .font(.system(size: pointSize * 0.82, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    if let title = lines.first {
+                        Text(verbatim: String(title)).fontWeight(.semibold).foregroundStyle(tint)
+                    }
+                    let detail = lines.dropFirst().joined(separator: "\n")
+                    if !detail.isEmpty {
+                        Text(verbatim: detail).foregroundStyle(TerminalInk.text.opacity(0.92))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+            }
+            .font(typography.font(size: pointSize))
+            .lineSpacing(typography.lineSpacing(size: pointSize))
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(tint.opacity(0.18)))
+        } else if message.role == "user" {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "chevron.right").font(.system(size: pointSize * 0.69, weight: .semibold)).foregroundStyle(TerminalInk.blue)
                 VStack(alignment: .leading, spacing: 6) {
@@ -884,6 +1098,12 @@ class NativeComposerInput: NSTextView {
     }
 }
 
+@MainActor
+protocol CodexComposerInputBehavior: AnyObject {
+    var send: (() -> Void)? { get set }
+    var commandKey: ((UInt16) -> Bool)? { get set }
+}
+
 private struct TerminalEditor: NSViewRepresentable {
     @Environment(\.nativeTerminalType) private var typography
     private var pointSize: CGFloat { typography.pointSize }
@@ -895,7 +1115,7 @@ private struct TerminalEditor: NSViewRepresentable {
     var enableSuggestions = true
     let submit: () -> Void
 
-    final class Input: NativeComposerInput {
+    final class Input: NativeComposerInput, CodexComposerInputBehavior {
         var send: (() -> Void)?
         weak var imageDraft: ComposerImageDraft?
 
@@ -921,6 +1141,10 @@ private struct TerminalEditor: NSViewRepresentable {
                commandKey?(event.keyCode) == true { return }
             if !isReturn, flags.intersection([.command, .option, .control]).isEmpty,
                modalKey?(event, self) == true { return }
+            if event.keyCode == 48, flags.isEmpty {
+                send?()
+                return
+            }
             if isReturn {
                 if !flags.contains(.shift) && !flags.contains(.option) && !flags.contains(.control) {
                     if UserDefaults.standard.bool(forKey: "oneComposerCommandReturn") && !flags.contains(.command) { insertNewline(nil) }
@@ -1056,6 +1280,26 @@ private struct TerminalEditor: NSViewRepresentable {
     }
 }
 
+struct MatrixProject: Identifiable {
+    let owner: Workspace
+    let slots: [WorkspaceSlot]
+    let history: [SessionThread]
+
+    var id: ObjectIdentifier { ObjectIdentifier(owner) }
+    var count: Int { slots.count + history.count }
+
+    @MainActor init?(_ owner: Workspace) {
+        self.owner = owner
+        // Keep live cards first, even while the initial history index is loading.
+        slots = owner.slots
+        history = (owner.sidebarEntries ?? []).compactMap { entry in
+            guard case .saved(let thread) = entry else { return nil }
+            return thread
+        }
+        guard count > 0 else { return nil }
+    }
+}
+
 struct OneMatrix: View {
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var workspace: Workspace
@@ -1117,26 +1361,6 @@ struct OneMatrix: View {
                 .padding(.horizontal, 26).padding(.vertical, 24)
             }.foregroundStyle(TerminalInk.text)
         }
-    }
-}
-
-struct MatrixProject: Identifiable {
-    let owner: Workspace
-    let slots: [WorkspaceSlot]
-    let history: [SessionThread]
-
-    var id: ObjectIdentifier { ObjectIdentifier(owner) }
-    var count: Int { slots.count + history.count }
-
-    @MainActor init?(_ owner: Workspace) {
-        self.owner = owner
-        // Keep live cards first, even while the initial history index is loading.
-        slots = owner.slots
-        history = (owner.sidebarEntries ?? []).compactMap { entry in
-            guard case .saved(let thread) = entry else { return nil }
-            return thread
-        }
-        guard count > 0 else { return nil }
     }
 }
 

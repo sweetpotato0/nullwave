@@ -361,6 +361,14 @@ private struct Desktop: View {
             guard let raw = note.object as? String, let tool = WorkbenchTool(rawValue: raw) else { return }
             launchTool(tool)
         }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("local.codexworkbench.archiveThread"))) { note in
+            guard let id = note.object as? String else { return }
+            shelf.projects.first { $0.slots.contains(where: { $0.nativeID == id }) || $0.history.contains(where: { $0.id == id }) }?.archiveThread(id)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("local.codexworkbench.deleteThread"))) { note in
+            guard let id = note.object as? String else { return }
+            shelf.projects.first { $0.slots.contains(where: { $0.nativeID == id }) || $0.history.contains(where: { $0.id == id }) }?.deleteThread(id)
+        }
         .onExitCommand {
             if layer != nil { layer = nil }
             else if detail != nil { closeDetail() }

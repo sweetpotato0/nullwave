@@ -12,8 +12,9 @@ case "${1:-}" in
     composer-images) tests=("$repo/tests/ComposerImageTests.swift") ;;
     markdown-first-frame) tests=("$repo/tests/MarkdownFirstFrameTests.swift") ;;
     codex-presentation) tests=("$repo/tests/CodexPresentationTests.swift") ;;
+    codex-tui-events) tests=("$repo/tests/CodexTUIEventPresentationTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
-    *) echo "Usage: $0 {conversation-inspector|child-polling|overview-scroll|session-badge|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation} [arguments ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {conversation-inspector|child-polling|overview-scroll|session-badge|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift

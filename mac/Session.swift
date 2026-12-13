@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CoreFoundation
 
 enum SessionDestination {
     case history, newThread, resume(SessionThread), follow(SessionThread)
@@ -69,6 +70,13 @@ struct SessionMessage: Identifiable, Equatable {
     var text: String
     var activity: SessionActivity? = nil
     var images: [TranscriptImage] = []
+}
+
+struct SessionQueuedSubmission: Identifiable, Equatable {
+    let id: String
+    let clientUserMessageID: String
+    let preview: String
+    let imageCount: Int
 }
 
 /// Prepare only the newest substantial replies while their history is being restored.
@@ -223,6 +231,75 @@ struct SessionApproval: Identifiable {
     let detail: String
 }
 
+struct SessionUserInputOption: Identifiable, Equatable {
+    let label: String
+    let description: String
+    var id: String { label }
+}
+
+struct SessionUserInputQuestion: Identifiable, Equatable {
+    let id: String
+    let header: String
+    let question: String
+    let isOther: Bool
+    let isSecret: Bool
+    let options: [SessionUserInputOption]
+}
+
+struct SessionUserInputPrompt: Identifiable, Equatable {
+    let id: String
+    let questions: [SessionUserInputQuestion]
+}
+
+struct SessionUserInputAnswer: Equatable {
+    var selectedOptions: [String] = []
+    var text = ""
+}
+
+enum SessionMcpElicitationFieldType: Equatable {
+    case text, number, integer, boolean, singleChoice, multipleChoice
+}
+
+struct SessionMcpElicitationOption: Identifiable, Equatable {
+    let value: String
+    let title: String
+    var id: String { value }
+}
+
+struct SessionMcpElicitationField: Identifiable, Equatable {
+    let name: String
+    let title: String
+    let description: String
+    let type: SessionMcpElicitationFieldType
+    let required: Bool
+    let options: [SessionMcpElicitationOption]
+    let defaultValue: String?
+    let defaultSelections: [String]
+    let minimum: Double?
+    let maximum: Double?
+    let minimumLength: Int?
+    let maximumLength: Int?
+    let minimumItems: Int?
+    let maximumItems: Int?
+    var id: String { name }
+}
+
+struct SessionMcpElicitationPrompt: Identifiable, Equatable {
+    let id: String
+    let serverName: String
+    let message: String
+    let mode: String
+    let url: URL?
+    let fields: [SessionMcpElicitationField]
+}
+
+struct SessionMcpElicitationAnswer: Equatable {
+    var text = ""
+    var selectedOptions: [String] = []
+    var booleanValue = false
+    var isSet = false
+}
+
 struct CodexReconnectStatus: Identifiable, Equatable {
     let id: UUID
     let attempt: Int?
@@ -237,6 +314,21 @@ private struct PendingApproval {
     let rpcID: Any
     let method: String
     let params: Object
+}
+
+private struct PendingUserInput {
+    let display: SessionUserInputPrompt
+    let rpcID: Any
+    var answers: [String: SessionUserInputAnswer]
+}
+
+private struct PendingMcpElicitation {
+    let display: SessionMcpElicitationPrompt
+    let rpcID: Any
+    let turnID: String?
+    var answers: [String: SessionMcpElicitationAnswer]
+    let verificationParams: Object?
+    var verificationID: Int?
 }
 
 @MainActor
@@ -261,10 +353,18 @@ final class Session: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var tokens: Int?
     @Published private(set) var model: String?
+    @Published private(set) var modelProviderID: String?
     @Published private(set) var effort: String?
+    @Published private(set) var serviceTier: String?
+    @Published private(set) var permissions: String?
+    @Published private(set) var approvalPolicy: Any?
+    @Published private(set) var sandboxMode: String?
+    @Published private(set) var sandboxPolicy: [String: Any]?
+    @Published private(set) var collaborationMode: [String: Any]?
     @Published private(set) var cliVersion: String?
     @Published private(set) var usage: SessionUsage?
     @Published private(set) var lastUsage: SessionUsage?
+    @Published private(set) var queuedSubmissions: [SessionQueuedSubmission] = []
     @Published private(set) var contextWindow: Int?
     @Published private(set) var runningSince: Date?
     @Published private(set) var currentOperation: String?
@@ -283,11 +383,65 @@ final class Session: ObservableObject {
     var draftAppSelections: [String: InlineSkill] = [:]
     private(set) var liveUsage: [LiveUsageSample] = []
     @Published private(set) var approval: SessionApproval?
+    @Published private(set) var userInputPrompt: SessionUserInputPrompt?
+    @Published private(set) var userInputAnswers: [String: SessionUserInputAnswer] = [:]
+    @Published private(set) var mcpElicitationPrompt: SessionMcpElicitationPrompt?
+    @Published private(set) var mcpElicitationAnswers: [String: SessionMcpElicitationAnswer] = [:]
+
+    var verifyingMcpRequest: Bool { pendingMcpElicitations.first?.verificationID != nil }
+
+    var canSubmitMcpElicitation: Bool {
+        guard let prompt = mcpElicitationPrompt else { return false }
+        if prompt.mode == "openai/userVerification" { return !verifyingMcpRequest }
+        if prompt.mode == "form" {
+            return prompt.fields.allSatisfy { field in
+                let answer = mcpElicitationAnswers[field.name] ?? SessionMcpElicitationAnswer()
+                let hasText = !answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let hasSelection = !answer.selectedOptions.isEmpty
+                if field.type == .boolean { return !field.required || answer.isSet }
+                if !hasText && !hasSelection { return !field.required }
+                switch field.type {
+                case .number:
+                    guard let value = Double(answer.text), value.isFinite else { return false }
+                    return (field.minimum.map { value >= $0 } ?? true) && (field.maximum.map { value <= $0 } ?? true)
+                case .integer:
+                    guard let value = Int(answer.text) else { return false }
+                    return (field.minimum.map { Double(value) >= $0 } ?? true) && (field.maximum.map { Double(value) <= $0 } ?? true)
+                case .text:
+                    let count = answer.text.unicodeScalars.count
+                    return (field.minimumLength.map { count >= $0 } ?? true) && (field.maximumLength.map { count <= $0 } ?? true)
+                case .multipleChoice:
+                    return (field.minimumItems.map { answer.selectedOptions.count >= $0 } ?? true)
+                        && (field.maximumItems.map { answer.selectedOptions.count <= $0 } ?? true)
+                default:
+                    return true
+                }
+            }
+        }
+        return prompt.url != nil
+    }
+
+    var canSubmitUserInput: Bool {
+        guard let prompt = userInputPrompt else { return false }
+        return prompt.questions.allSatisfy { question in
+            let answer = userInputAnswers[question.id]
+            return !(answer?.selectedOptions.isEmpty ?? true)
+                || (question.isOther || question.options.isEmpty)
+                    && !(answer?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+    }
 
     var canSend: Bool {
         connected && ownsWriter && threadID != nil && activeTurn == nil && !startingTurn
             && (phase == .ready || phase == .failed)
     }
+
+    var canQueue: Bool {
+        connected && ownsWriter && threadID != nil && activeTurn != nil
+            && (phase == .running || phase == .waiting)
+    }
+
+    var canSubmit: Bool { canSend || canQueue }
 
     var isReadOnly: Bool { threadID != nil && !ownsWriter }
 
@@ -298,6 +452,7 @@ final class Session: ObservableObject {
 
     private var process: Process?
     private var input: FileHandle?
+    private var codexTUIToolRuntime: CodexTUIToolRuntime?
     private var generation = UUID()
     private var connected = false
     private var ownsWriter = false
@@ -343,6 +498,8 @@ final class Session: ObservableObject {
     private var fileProposals: [String: String] = [:]
     private var finishedTurns = Set<String>()
     private var pendingApprovals: [PendingApproval] = []
+    private var pendingUserInputs: [PendingUserInput] = []
+    private var pendingMcpElicitations: [PendingMcpElicitation] = []
     private var approvalItems = Set<String>()
     private var messageIndex: [String: Int] = [:]
     private var listRevision = 0
@@ -351,6 +508,7 @@ final class Session: ObservableObject {
     var historyWillLoad: (() -> Void)?
     var historyDidLoad: (([SessionThread]) -> Void)?
     var threadDidStart: ((String) -> Void)?
+    var onOpenCodexTUI: ((String) -> Void)?
 
     private func markTranscriptChanged(from index: Int) {
         transcriptDirtyFrom = min(transcriptDirtyFrom ?? index, index)
@@ -419,6 +577,12 @@ final class Session: ObservableObject {
         threads = []
         historyLoadError = nil
         clearThread()
+        let runtime = CodexTUIToolRuntime(project: directory)
+        runtime.onWorktreeCreated = { [weak self] threadID, url in
+            guard let self, self.threadID == threadID else { return }
+            self.recordWorktreeDirectory(url)
+        }
+        codexTUIToolRuntime = runtime
         if case .resume(let thread) = destination { openingHistoryID = thread.id }
         phase = .connecting
         errorMessage = nil
@@ -643,9 +807,12 @@ final class Session: ObservableObject {
         followReady = false
         phase = .connecting
         errorMessage = nil
-        let threadDirectory = workingDirectory ?? projectURL
-        var params: Object = ["cwd": threadDirectory.path, "approvalPolicy": "on-request",
-                              "approvalsReviewer": "user", "sandbox": "workspace-write"]
+        let threadDirectory = id.flatMap { id in threads.first(where: { $0.id == id })?.workingDirectory }
+            ?? workingDirectory ?? projectURL
+        var params: Object = ["cwd": threadDirectory.path]
+        if id == nil, codexTUIToolRuntime != nil {
+            params["dynamicTools"] = CodexTUIToolRuntime.dynamicTools
+        }
         if let id {
             params["threadId"] = id
             if threadID == nil {
@@ -717,9 +884,13 @@ final class Session: ObservableObject {
         clearThread(keepingTranscript: resuming)
         ownsWriter = true
         applySummary(summary)
+        if let codexTUIToolRuntime {
+            codexTUIToolRuntime.existingWorktreeDirectories(threadID: summary.id).forEach(recordWorktreeDirectory)
+        }
         if !resuming { threadDidStart?(summary.id) }
         model = result["model"] as? String ?? summary.model
-        effort = result["reasoningEffort"] as? String
+        applySessionSettings(result, effortKey: "reasoningEffort")
+        refreshQueuedSubmissions()
         if historyError == nil || messages.isEmpty {
             replaceHistory(turns, startingAt: 0)
         } else if turns.allSatisfy({ ($0["itemsView"] as? String ?? "full") == "full" }),
@@ -742,6 +913,35 @@ final class Session: ObservableObject {
         }
         applyStatus(status)
         events.forEach(receive)
+    }
+
+    private func applySessionSettings(_ values: Object, effortKey: String) {
+        if values.keys.contains("model") { model = values["model"] as? String }
+        if values.keys.contains("modelProvider") { modelProviderID = values["modelProvider"] as? String }
+        if values.keys.contains(effortKey) { effort = values[effortKey] as? String }
+        if values.keys.contains("serviceTier") { serviceTier = values["serviceTier"] as? String }
+        if values.keys.contains("permissions") {
+            permissions = values["permissions"] as? String
+        } else if let profile = values["activePermissionProfile"] as? Object,
+                  profile.keys.contains("id") {
+            permissions = profile["id"] as? String
+        }
+        if values.keys.contains("approvalPolicy") {
+            let policy = values["approvalPolicy"]
+            approvalPolicy = policy is NSNull ? nil : policy
+        }
+        if values.keys.contains("sandbox") {
+            let sandbox = values["sandbox"] as? Object
+            let type = sandbox?["type"] as? String ?? values["sandbox"] as? String
+            switch type {
+            case "workspaceWrite": sandboxMode = "workspace-write"
+            case "dangerFullAccess": sandboxMode = "danger-full-access"
+            case "readOnly": sandboxMode = "read-only"
+            default: sandboxMode = type
+            }
+        }
+        if values.keys.contains("sandboxPolicy") { sandboxPolicy = values["sandboxPolicy"] as? Object }
+        if values.keys.contains("collaborationMode") { collaborationMode = values["collaborationMode"] as? Object }
     }
 
     private func applySummary(_ summary: SessionThread) {
@@ -965,11 +1165,143 @@ final class Session: ObservableObject {
         params["threadId"] = id
         request("thread/settings/update", params) { [weak self] _, problem in
             if let self, self.threadID == id, problem == nil {
-                if let model = settings["model"] as? String { self.model = model }
-                if let effort = settings["effort"] as? String { self.effort = effort }
+                self.applySessionSettings(settings, effortKey: "effort")
             }
             completion(problem)
         }
+    }
+
+    func updateGlobalModelDefaults(_ model: String, effort: String, planEffort: String? = nil,
+                                   completion: @escaping (String?) -> Void) {
+        var edits: [[String: Any]] = [
+            ["keyPath": "model", "mergeStrategy": "replace", "value": model],
+            ["keyPath": "model_reasoning_effort", "mergeStrategy": "replace", "value": effort]
+        ]
+        if let planEffort {
+            edits.append(["keyPath": "plan_mode_reasoning_effort", "mergeStrategy": "replace", "value": planEffort])
+        }
+        composerRequest("config/batchWrite", ["edits": edits, "reloadUserConfig": true]) { _, problem in
+            completion(problem)
+        }
+    }
+
+    func updateGlobalPlanEffort(_ effort: String, completion: @escaping (String?) -> Void) {
+        let edit: [[String: Any]] = [[
+            "keyPath": "plan_mode_reasoning_effort", "mergeStrategy": "replace", "value": effort
+        ]]
+        composerRequest("config/batchWrite", ["edits": edit, "reloadUserConfig": true]) { _, problem in
+            completion(problem)
+        }
+    }
+
+    func queue(_ text: String, skills: [InlineSkill] = [], mentions: [InlineSkill] = [],
+               images: [ComposerImage] = [], completion: @escaping (String?) -> Void) {
+        guard canQueue, let threadID else { completion("当前会话无法排队消息"); return }
+        let clientMessageID = UUID().uuidString.lowercased()
+        let input = makeTurnInput(text, skills: skills, mentions: mentions, images: images)
+        guard !input.isEmpty else { completion("消息内容为空"); return }
+        request("thread/queue/add", [
+            "threadId": threadID,
+            "clientUserMessageId": clientMessageID,
+            "input": input
+        ]) { [weak self] result, problem in
+            guard let self, self.threadID == threadID else { completion("会话已切换"); return }
+            if let problem { completion(problem); return }
+            if let queued = result?["queuedSubmission"] as? Object {
+                self.storeQueuedSubmission(queued)
+            } else {
+                self.refreshQueuedSubmissions()
+            }
+            completion(nil)
+        }
+    }
+
+    func deleteQueuedSubmission(_ id: String) {
+        guard let threadID else { return }
+        request("thread/queue/delete", ["threadId": threadID, "queuedSubmissionId": id]) { [weak self] _, problem in
+            guard let self, self.threadID == threadID else { return }
+            if let problem { self.errorMessage = problem }
+            self.refreshQueuedSubmissions()
+        }
+    }
+
+    func moveQueuedSubmission(_ id: String, by offset: Int) {
+        guard let threadID, let source = queuedSubmissions.firstIndex(where: { $0.id == id }) else { return }
+        let destination = min(max(source + offset, 0), queuedSubmissions.count - 1)
+        guard destination != source else { return }
+        var reordered = queuedSubmissions
+        let item = reordered.remove(at: source)
+        reordered.insert(item, at: destination)
+        queuedSubmissions = reordered
+        request("thread/queue/reorder", [
+            "threadId": threadID,
+            "queuedSubmissionIds": reordered.map(\.id)
+        ]) { [weak self] _, problem in
+            guard let self, self.threadID == threadID else { return }
+            if let problem { self.errorMessage = problem }
+            self.refreshQueuedSubmissions()
+        }
+    }
+
+    func startQueuedSubmission(_ id: String? = nil) {
+        guard canSend, let threadID else { return }
+        var params: Object = ["threadId": threadID]
+        if let id { params["queuedSubmissionId"] = id }
+        start("thread/queue/start", params: params, thread: threadID)
+    }
+
+    private func refreshQueuedSubmissions() {
+        guard connected, let threadID else {
+            queuedSubmissions = []
+            return
+        }
+        request("thread/queue/list", ["threadId": threadID, "limit": 100]) { [weak self] result, _ in
+            guard let self, self.threadID == threadID else { return }
+            let submissions = result?["data"] as? [Object] ?? []
+            self.queuedSubmissions = submissions.compactMap { self.makeQueuedSubmission($0) }
+        }
+    }
+
+    private func storeQueuedSubmission(_ value: Object) {
+        guard let submission = makeQueuedSubmission(value) else { return }
+        if let index = queuedSubmissions.firstIndex(where: { $0.id == submission.id }) {
+            queuedSubmissions[index] = submission
+        } else {
+            queuedSubmissions.append(submission)
+        }
+    }
+
+    private func makeQueuedSubmission(_ value: Object) -> SessionQueuedSubmission? {
+        guard let id = value["id"] as? String,
+              let clientID = value["clientUserMessageId"] as? String else { return nil }
+        let inputs = value["input"] as? [Object] ?? []
+        let text = inputs.compactMap { item -> String? in
+            guard let type = item["type"] as? String, type == "text" || type == "input_text" else { return nil }
+            return item["text"] as? String
+        }.joined()
+        let images = inputs.filter { $0["type"] as? String == "image" }.count
+        let references = inputs.compactMap { item -> String? in
+            guard let type = item["type"] as? String, type == "skill" || type == "mention",
+                  let name = item["name"] as? String else { return nil }
+            return (type == "skill" ? "$" : "@") + name
+        }
+        let preview = ([text] + references).filter { !$0.isEmpty }.joined(separator: " ")
+        return SessionQueuedSubmission(id: id, clientUserMessageID: clientID,
+                                       preview: preview.isEmpty ? "图片消息" : preview, imageCount: images)
+    }
+
+    private func makeTurnInput(_ text: String, skills: [InlineSkill], mentions: [InlineSkill],
+                               images: [ComposerImage]) -> [Object] {
+        var input: [Object] = images.map { ["type": "image", "url": $0.dataURL] }
+        if !text.isEmpty { input.append(["type": "text", "text": text, "text_elements": []]) }
+        var seen = Set<String>()
+        for skill in skills where seen.insert(skill.path).inserted {
+            input.append(["type": "skill", "name": skill.name, "path": skill.path])
+        }
+        for mention in mentions where seen.insert(mention.path).inserted {
+            input.append(["type": "mention", "name": mention.name, "path": mention.path])
+        }
+        return input
     }
 
     func send(_ text: String, skills: [InlineSkill] = [], mentions: [InlineSkill] = [], images: [ComposerImage] = []) {
@@ -979,15 +1311,7 @@ final class Session: ObservableObject {
         let message = SessionMessage(id: userID, role: "user", text: prompt, images: images.map { .url($0.dataURL) })
         outgoingMessage = message
         upsert(message)
-        var input: [Object] = images.map { ["type": "image", "url": $0.dataURL] }
-        if !prompt.isEmpty { input.append(["type": "text", "text": prompt, "text_elements": []]) }
-        var seen = Set<String>()
-        for skill in skills where seen.insert(skill.path).inserted {
-            input.append(["type": "skill", "name": skill.name, "path": skill.path])
-        }
-        for mention in mentions where seen.insert(mention.path).inserted {
-            input.append(["type": "mention", "name": mention.name, "path": mention.path])
-        }
+        let input = makeTurnInput(prompt, skills: skills, mentions: mentions, images: images)
         let params: Object = ["threadId": threadID, "clientUserMessageId": userID, "input": input]
         start("turn/start", params: params, thread: threadID) { [weak self] in
             self?.imageDraft.restore(images)
@@ -998,6 +1322,26 @@ final class Session: ObservableObject {
         guard canSend, let threadID else { return }
         let params: Object = ["threadId": threadID, "target": ["type": "uncommittedChanges"], "delivery": "inline"]
         start("review/start", params: params, thread: threadID)
+    }
+
+    func archiveCurrentThread(completion: @escaping (String?) -> Void) {
+        guard canNavigate, let threadID else { completion("当前会话正在运行"); return }
+        request("thread/archive", ["threadId": threadID]) { [weak self] _, problem in
+            guard let self else { completion(problem ?? "会话已关闭"); return }
+            if let problem { completion(problem); return }
+            self.backToList()
+            completion(nil)
+        }
+    }
+
+    func deleteCurrentThread(completion: @escaping (String?) -> Void) {
+        guard canNavigate, let threadID else { completion("当前会话正在运行"); return }
+        request("thread/delete", ["threadId": threadID]) { [weak self] _, problem in
+            guard let self else { completion(problem ?? "会话已删除"); return }
+            if let problem { completion(problem); return }
+            self.backToList()
+            completion(nil)
+        }
     }
 
     func renameThread(_ id: String, to name: String, completion: @escaping (String?) -> Void) {
@@ -1062,6 +1406,157 @@ final class Session: ObservableObject {
         }
     }
 
+    func toggleUserInputOption(questionID: String, option: String) {
+        guard var pending = pendingUserInputs.first,
+              let index = pending.display.questions.firstIndex(where: { $0.id == questionID }),
+              pending.display.questions[index].options.contains(where: { $0.label == option }) else { return }
+        var answer = pending.answers[questionID] ?? SessionUserInputAnswer()
+        answer.selectedOptions = answer.selectedOptions.contains(option) ? [] : [option]
+        answer.text = ""
+        pending.answers[questionID] = answer
+        pendingUserInputs[0] = pending
+        userInputAnswers = pending.answers
+    }
+
+    func setUserInputText(questionID: String, value: String) {
+        guard var pending = pendingUserInputs.first,
+              pending.display.questions.contains(where: { $0.id == questionID && ($0.options.isEmpty || $0.isOther) }) else { return }
+        var answer = pending.answers[questionID] ?? SessionUserInputAnswer()
+        answer.text = String(value.prefix(16_384))
+        pending.answers[questionID] = answer
+        pendingUserInputs[0] = pending
+        userInputAnswers = pending.answers
+    }
+
+    func submitUserInput() {
+        guard canSubmitUserInput, let pending = pendingUserInputs.first else { return }
+        var answers: Object = [:]
+        for question in pending.display.questions {
+            let answer = pending.answers[question.id] ?? SessionUserInputAnswer()
+            let text = answer.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let values = text.isEmpty ? answer.selectedOptions : [text]
+            answers[question.id] = ["answers": values]
+        }
+        write(["id": pending.rpcID, "result": ["answers": answers]])
+        pendingUserInputs.removeFirst()
+        showPendingApproval()
+    }
+
+    func setMcpElicitationText(field: String, value: String) {
+        guard var pending = pendingMcpElicitations.first,
+              pending.display.fields.contains(where: { $0.name == field }) else { return }
+        var answer = pending.answers[field] ?? SessionMcpElicitationAnswer()
+        answer.text = String(value.prefix(16_384))
+        answer.isSet = true
+        pending.answers[field] = answer
+        pendingMcpElicitations[0] = pending
+        mcpElicitationAnswers = pending.answers
+    }
+
+    func setMcpElicitationBoolean(field: String, value: Bool) {
+        guard var pending = pendingMcpElicitations.first,
+              pending.display.fields.contains(where: { $0.name == field }) else { return }
+        var answer = pending.answers[field] ?? SessionMcpElicitationAnswer()
+        answer.booleanValue = value
+        answer.isSet = true
+        pending.answers[field] = answer
+        pendingMcpElicitations[0] = pending
+        mcpElicitationAnswers = pending.answers
+    }
+
+    func toggleMcpElicitationOption(field: String, value: String) {
+        guard var pending = pendingMcpElicitations.first,
+              let definition = pending.display.fields.first(where: { $0.name == field }),
+              definition.options.contains(where: { $0.value == value }) else { return }
+        var answer = pending.answers[field] ?? SessionMcpElicitationAnswer()
+        if definition.type == .singleChoice {
+            answer.selectedOptions = answer.selectedOptions == [value] ? [] : [value]
+        } else {
+            answer.selectedOptions = answer.selectedOptions.contains(value)
+                ? answer.selectedOptions.filter { $0 != value }
+                : answer.selectedOptions + [value]
+        }
+        answer.isSet = true
+        pending.answers[field] = answer
+        pendingMcpElicitations[0] = pending
+        mcpElicitationAnswers = pending.answers
+    }
+
+    func respondToMcpElicitation(action: String, for displayedID: String) {
+        guard let pending = pendingMcpElicitations.first, pending.display.id == displayedID,
+              ["accept", "decline", "cancel"].contains(action),
+              action != "accept" || canSubmitMcpElicitation else { return }
+        var result: Object = ["action": action, "content": NSNull()]
+        if let params = pending.verificationParams {
+            if action == "accept" {
+                // Only the local app-server can produce a proof, after the user approves this exact request.
+                let id = nextID
+                nextID += 1
+                pendingMcpElicitations[0].verificationID = id
+                objectWillChange.send()
+                write(["id": id, "method": "userVerification/verify", "params": params])
+                return
+            }
+            cancelMcpVerification(pending)
+            result["action"] = "cancel"
+            result["_meta"] = ["openai/userVerificationReason": "userCancelled"]
+        }
+        if action == "accept", pending.display.mode == "form" {
+            var content: Object = [:]
+            for field in pending.display.fields {
+                let answer = pending.answers[field.name] ?? SessionMcpElicitationAnswer()
+                switch field.type {
+                case .text:
+                    if !answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { content[field.name] = answer.text }
+                case .number:
+                    if let number = Double(answer.text), number.isFinite { content[field.name] = number }
+                case .integer:
+                    if let integer = Int(answer.text) { content[field.name] = integer }
+                case .boolean:
+                    if answer.isSet { content[field.name] = answer.booleanValue }
+                case .singleChoice:
+                    if let selected = answer.selectedOptions.first { content[field.name] = selected }
+                case .multipleChoice:
+                    if !answer.selectedOptions.isEmpty { content[field.name] = answer.selectedOptions }
+                }
+            }
+            result["content"] = content
+        }
+        write(["id": pending.rpcID, "result": result])
+        pendingMcpElicitations.removeFirst()
+        showPendingApproval()
+    }
+
+    private func cancelMcpVerification(_ pending: PendingMcpElicitation) {
+        guard let id = pending.verificationID else { return }
+        request("userVerification/cancel", ["requestId": id]) { _, _ in }
+    }
+
+    private func finishMcpVerification(_ packet: Object) {
+        guard let pending = pendingMcpElicitations.first else { return }
+        let result: Object
+        if packet["error"] == nil, let response = packet["result"] as? Object,
+           let proof = response["proof"] as? Object,
+           let credential = proof["credentialId"] as? String, !credential.isEmpty,
+           let signature = proof["signature"] as? String, !signature.isEmpty {
+            result = ["action": "accept", "content": ["credentialId": credential, "signature": signature]]
+        } else {
+            let details = (packet["error"] as? Object)?["data"] as? Object
+            let reasons = ["invalidRequest": ["invalidParams"],
+                           "unavailable": ["credentialMissing", "biometricsUnavailable", "providerUnavailable"],
+                           "cancelled": ["userCancelled", "interrupted"],
+                           "failed": ["authenticationFailed", "timeout", "providerError", "serviceError"]]
+            let type = details?["type"] as? String ?? ""
+            let reason = details?["reason"] as? String ?? ""
+            let safeReason = reasons[type]?.contains(reason) == true ? reason : "serviceError"
+            result = ["action": "cancel", "content": NSNull(), "_meta": ["openai/userVerificationReason": safeReason]]
+            errorMessage = "本地 Codex 未完成设备验证，已取消本次请求。"
+        }
+        write(["id": pending.rpcID, "result": result])
+        pendingMcpElicitations.removeFirst()
+        showPendingApproval()
+    }
+
     func respondToApproval(allow: Bool) {
         guard let approval else { return }
         respondToApproval(allow: allow, for: approval.id)
@@ -1106,12 +1601,16 @@ final class Session: ObservableObject {
         case "active":
             if runningSince == nil { runningSince = Date() }
             let flags = status?["activeFlags"] as? [String] ?? []
-            phase = (!pendingApprovals.isEmpty || flags.contains("waitingOnApproval") || flags.contains("waitingOnUserInput"))
+            phase = (!pendingApprovals.isEmpty || !pendingUserInputs.isEmpty || !pendingMcpElicitations.isEmpty
+                     || flags.contains("waitingOnApproval") || flags.contains("waitingOnUserInput"))
                 ? .waiting : .running
         case "systemError":
             if activeTurn == nil { fail("Codex 报告会话错误。") }
         case "idle", "notLoaded":
-            if activeTurn == nil && !startingTurn && phase != .failed { runningSince = nil; phase = .ready }
+            if activeTurn == nil && !startingTurn && phase != .failed {
+                runningSince = nil
+                phase = pendingMcpElicitations.isEmpty ? .ready : .waiting
+            }
         default: break
         }
     }
@@ -1124,8 +1623,15 @@ final class Session: ObservableObject {
                 return
             }
             if let id = packet["id"] { serverRequest(id, method, params); return }
-            guard ownsWriter, let thread = params["threadId"] as? String, thread == threadID else { return }
+            guard ownsWriter else { return }
+            if let thread = params["threadId"] as? String {
+                guard thread == threadID else { return }
+            } else {
+                guard CodexTUIEventPresentation.isSessionGlobalNotification(method) else { return }
+            }
             notify(method, params)
+        } else if let id = packet["id"] as? Int, pendingMcpElicitations.first?.verificationID == id {
+            finishMcpVerification(packet)
         } else if let id = packet["id"] as? Int, let callback = callbacks.removeValue(forKey: id) {
             let error = packet["error"] as? Object
             callback(packet["result"] as? Object, error.map { $0["message"] as? String ?? "Codex 请求失败。" })
@@ -1229,13 +1735,55 @@ final class Session: ObservableObject {
         worktreeScanRevision += 1
     }
 
+    private func handleDynamicToolCall(_ rpcID: Any, params: Object, threadID: String, turnID: String) {
+        let namespace = params["namespace"] as? String
+        guard (namespace == nil || namespace == "codex_tui"),
+              let tool = params["tool"] as? String,
+              let runtime = codexTUIToolRuntime else {
+            write(["id": rpcID, "result": ["success": false, "errorMessage": "Unknown Codex TUI tool."]])
+            return
+        }
+        beginTurn(turnID)
+        let arguments: Object
+        if let object = params["arguments"] as? Object {
+            arguments = object
+        } else if let encoded = params["arguments"] as? String,
+                  let data = encoded.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? Object {
+            arguments = object
+        } else {
+            arguments = [:]
+        }
+        runtime.call(tool: tool, arguments: arguments, threadID: threadID) { [weak self] result in
+            guard let self, self.threadID == threadID, self.activeTurn == turnID else { return }
+            self.write(["id": rpcID, "result": result])
+        }
+    }
+
+    private func recordWorktreeDirectory(_ directory: URL) {
+        let canonical = directory.standardizedFileURL.resolvingSymlinksInPath()
+        guard !relatedWorktreeDirectories.contains(where: {
+            $0.standardizedFileURL.resolvingSymlinksInPath().path == canonical.path
+        }) else { return }
+        relatedWorktreeDirectories.append(canonical)
+        worktreeScanRevision += 1
+    }
+
     private func notify(_ method: String, _ params: Object) {
+        if let event = CodexTUIEventPresentation.event(method: method, params: params) {
+            upsert(SessionMessage(id: event.id, role: event.role, text: event.text))
+            if method == "model/rerouted", let model = params["toModel"] as? String { self.model = model }
+            return
+        }
         if method == "thread/settings/updated", let settings = params["threadSettings"] as? Object {
-            model = settings["model"] as? String ?? model
-            effort = settings["effort"] as? String
+            applySessionSettings(settings, effortKey: "effort")
             if let cwd = settings["cwd"] as? String, !cwd.isEmpty {
                 workingDirectory = URL(fileURLWithPath: cwd, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
             }
+            return
+        }
+        if method == "thread/queue/changed" {
+            refreshQueuedSubmissions()
             return
         }
         if method == "thread/status/changed" { applyStatus(params["status"] as? Object); return }
@@ -1248,10 +1796,15 @@ final class Session: ObservableObject {
         }
         if method == "serverRequest/resolved", let id = params["requestId"] {
             let key = Self.rpcKey(id)
-            if pendingApprovals.contains(where: { $0.display.id == key }) {
-                pendingApprovals.removeAll { $0.display.id == key }
-                showPendingApproval()
+            let hadApproval = pendingApprovals.contains { $0.display.id == key }
+            let hadUserInput = pendingUserInputs.contains { $0.display.id == key }
+            let hadMcpElicitation = pendingMcpElicitations.contains { $0.display.id == key }
+            if hadApproval { pendingApprovals.removeAll { $0.display.id == key } }
+            if hadUserInput { pendingUserInputs.removeAll { $0.display.id == key } }
+            if let index = pendingMcpElicitations.firstIndex(where: { $0.display.id == key }) {
+                cancelMcpVerification(pendingMcpElicitations.remove(at: index))
             }
+            if hadApproval || hadUserInput || hadMcpElicitation { showPendingApproval() }
             return
         }
         let turn = params["turn"] as? Object
@@ -1293,13 +1846,20 @@ final class Session: ObservableObject {
             confirmedTurn = nil
             fileProposals = [:]
             pendingApprovals = []
+            pendingUserInputs = []
+            if let first = pendingMcpElicitations.first, first.turnID == turnID { cancelMcpVerification(first) }
+            pendingMcpElicitations.removeAll { $0.turnID == turnID }
             approval = nil
+            userInputPrompt = nil
+            userInputAnswers = [:]
+            showPendingApproval()
             for item in turn?["items"] as? [Object] ?? [] { render(item, turn: turnID) }
             if turn?["status"] as? String == "failed" {
                 fail((turn?["error"] as? Object)?["message"] as? String ?? "本次运行失败。")
             } else {
                 readyStatusText = Self.readyLabel(after: turn)
-                phase = .ready
+                phase = pendingApprovals.isEmpty && pendingUserInputs.isEmpty && pendingMcpElicitations.isEmpty
+                    ? .ready : .waiting
                 if turn?["status"] as? String == "interrupted" { showInterruption(turnID) }
             }
         case "item/agentMessage/delta", "item/plan/delta":
@@ -1386,10 +1946,52 @@ final class Session: ObservableObject {
     }
 
     private func serverRequest(_ rpcID: Any, _ method: String, _ params: Object) {
+        if method == "mcpServer/elicitation/request" {
+            guard ownsWriter, let target = params["threadId"] as? String, target == threadID else {
+                write(["id": rpcID, "error": ["code": -32601, "message": "MCP elicitation is outside the active thread."]])
+                return
+            }
+            let turnID = params["turnId"] as? String
+            if let turnID, (finishedTurns.contains(turnID) || activeTurn != turnID) {
+                write(["id": rpcID, "error": ["code": -32601, "message": "MCP elicitation is outside the active turn."]])
+                return
+            }
+            handleMcpElicitationRequest(rpcID, params: params, turnID: turnID)
+            return
+        }
+
+        // These three methods are explicitly rejected by the TUI, including requests without a turn ID.
+        let unsupported: String?
+        switch method {
+        case "applyPatchApproval": unsupported = "Legacy patch approval requests are not available in TUI yet."
+        case "execCommandApproval": unsupported = "Legacy command approval requests are not available in TUI yet."
+        case "attestation/generate": unsupported = "Attestation generation is not available in TUI."
+        default: unsupported = nil
+        }
+        if let unsupported {
+            errorMessage = unsupported
+            write(["id": rpcID, "error": ["code": -32000, "message": unsupported]])
+            return
+        }
+        if method == "account/chatgptAuthTokens/refresh" {
+            let detail = "Codex requested an account-token refresh. Reconnect or sign in through the local Codex CLI, then retry."
+            errorMessage = detail
+            write(["id": rpcID, "error": ["code": -32601, "message": detail]])
+            return
+        }
+
         guard ownsWriter, let target = params["threadId"] as? String, target == threadID,
               let turn = params["turnId"] as? String, !finishedTurns.contains(turn),
               activeTurn == nil || activeTurn == turn else {
             write(["id": rpcID, "error": ["code": -32601, "message": "Request outside the active session."]])
+            return
+        }
+        if method == "item/tool/call" {
+            handleDynamicToolCall(rpcID, params: params, threadID: target, turnID: turn)
+            return
+        }
+        if method == "item/tool/requestUserInput" {
+            handleUserInputRequest(rpcID, params: params, turnID: turn)
             return
         }
         let title: String
@@ -1403,6 +2005,11 @@ final class Session: ObservableObject {
             write(["id": rpcID, "error": ["code": -32601, "message": "Unsupported client request: " + method]])
             return
         }
+        enqueueApproval(rpcID, method: method, params: params, threadID: target, turnID: turn, title: title)
+    }
+
+    private func enqueueApproval(_ rpcID: Any, method: String, params: Object,
+                                 threadID target: String, turnID turn: String, title: String) {
         var boundaries = [String]()
         if let item = params["itemId"] as? String { boundaries.append(turn + ":" + item) }
         // A standalone permission request can occur between commands without a visible row.
@@ -1443,10 +2050,166 @@ final class Session: ObservableObject {
         showPendingApproval()
     }
 
+    private func handleMcpElicitationRequest(_ rpcID: Any, params: Object, turnID: String?) {
+        let identifier = Self.rpcKey(rpcID)
+        guard !pendingMcpElicitations.contains(where: { $0.display.id == identifier }) else { return }
+        guard let serverName = params["serverName"] as? String, !serverName.isEmpty,
+              let mode = params["mode"] as? String else {
+            write(["id": rpcID, "error": ["code": -32602, "message": "MCP elicitation request is missing its server or mode."]])
+            return
+        }
+        var message = params["message"] as? String ?? ""
+        var verification: Object?
+        let isForm = ["form", "openai/form", "openaiForm"].contains(mode)
+        var url: URL?
+        var fields = [SessionMcpElicitationField]()
+        if mode == "openai/userVerification" {
+            guard let title = params["title"] as? String, !title.isEmpty,
+                  let description = params["description"] as? String,
+                  let challenge = params["challenge"] as? String, !challenge.isEmpty else {
+                write(["id": rpcID, "error": ["code": -32602, "message": "Invalid verification request."]])
+                return
+            }
+            verification = ["title": title, "description": description, "challenge": challenge]
+            message = description.isEmpty ? title : title + "\n" + description
+        } else if isForm {
+            guard let schema = params["requestedSchema"] as? Object,
+                  let properties = schema["properties"] as? Object else {
+                write(["id": rpcID, "result": ["action": "decline", "content": NSNull()]])
+                return
+            }
+            let required = Set(schema["required"] as? [String] ?? [])
+            fields = properties.keys.sorted().compactMap { key in
+                guard let definition = properties[key] as? Object else { return nil }
+                return Self.mcpElicitationField(key, schema: definition, required: required.contains(key))
+            }
+            guard fields.count == properties.count, required.isSubset(of: properties.keys) else {
+                write(["id": rpcID, "result": ["action": "decline", "content": NSNull()]])
+                return
+            }
+        } else if mode == "url" {
+            guard let rawURL = params["url"] as? String,
+                  let components = URLComponents(string: rawURL),
+                  ["https", "http"].contains(components.scheme?.lowercased() ?? ""),
+                  let host = components.host, !host.isEmpty,
+                  let parsedURL = components.url else {
+                write(["id": rpcID, "result": ["action": "decline", "content": NSNull()]])
+                return
+            }
+            url = parsedURL
+        } else {
+            write(["id": rpcID, "error": ["code": -32602, "message": "Unsupported MCP elicitation mode: " + mode]])
+            return
+        }
+        let prompt = SessionMcpElicitationPrompt(id: identifier, serverName: serverName, message: message,
+                                                mode: isForm ? "form" : mode, url: url, fields: fields)
+        var answers = [String: SessionMcpElicitationAnswer]()
+        for field in fields {
+            var answer = SessionMcpElicitationAnswer()
+            if let first = field.options.first(where: { $0.value == field.defaultValue }), field.type == .singleChoice {
+                answer.selectedOptions = [first.value]
+                answer.isSet = true
+            } else if field.type == .multipleChoice {
+                answer.selectedOptions = field.defaultSelections
+                answer.isSet = !answer.selectedOptions.isEmpty
+            } else if field.type == .boolean, let value = field.defaultValue {
+                answer.booleanValue = value == "true"
+                answer.isSet = true
+            } else if field.type != .singleChoice, let value = field.defaultValue {
+                answer.text = value
+                answer.isSet = true
+            }
+            answers[field.name] = answer
+        }
+        pendingMcpElicitations.append(PendingMcpElicitation(display: prompt, rpcID: rpcID, turnID: turnID,
+                                                            answers: answers, verificationParams: verification))
+        if turnID != nil, runningSince == nil { runningSince = Date() }
+        showPendingApproval()
+    }
+
+    private static func mcpElicitationField(_ name: String, schema: Object, required: Bool) -> SessionMcpElicitationField? {
+        let itemSchema = schema["items"] as? Object
+        let multiple = schema["type"] as? String == "array"
+        let optionSchema = multiple ? itemSchema ?? [:] : schema
+        let titledOptions = optionSchema[multiple ? "anyOf" : "oneOf"] as? [Object] ?? []
+        let rawOptions = optionSchema["enum"] as? [String] ?? titledOptions.compactMap { $0["const"] as? String }
+        guard Set(rawOptions).count == rawOptions.count else { return nil }
+        let options = rawOptions.enumerated().map { index, value in
+            let title = titledOptions.first(where: { $0["const"] as? String == value })?["title"] as? String
+                ?? (optionSchema["enumNames"] as? [String]).flatMap { $0.indices.contains(index) ? $0[index] : nil }
+                ?? value
+            return SessionMcpElicitationOption(value: value, title: title)
+        }
+        let rawType = (schema["type"] as? String) ?? (itemSchema?["type"] as? String) ?? "string"
+        let type: SessionMcpElicitationFieldType
+        if multiple, !options.isEmpty { type = .multipleChoice }
+        else if !options.isEmpty { type = .singleChoice }
+        else {
+            switch rawType {
+            case "number": type = .number
+            case "integer": type = .integer
+            case "boolean": type = .boolean
+            case "string": type = .text
+            default: return nil
+            }
+        }
+        let title = schema["title"] as? String ?? name
+        let description = schema["description"] as? String ?? ""
+        let defaultValue: String?
+        if let value = schema["default"] as? String { defaultValue = value }
+        else if let value = schema["default"] as? NSNumber {
+            defaultValue = CFGetTypeID(value) == CFBooleanGetTypeID() ? (value.boolValue ? "true" : "false") : value.stringValue
+        } else { defaultValue = nil }
+        let defaults = schema["default"] as? [String] ?? []
+        return SessionMcpElicitationField(name: name, title: title, description: description, type: type,
+                                          required: required, options: options, defaultValue: defaultValue,
+                                          defaultSelections: rawOptions.filter(defaults.contains),
+                                          minimum: schema["minimum"] as? Double ?? itemSchema?["minimum"] as? Double,
+                                          maximum: schema["maximum"] as? Double ?? itemSchema?["maximum"] as? Double,
+                                          minimumLength: schema["minLength"] as? Int,
+                                          maximumLength: schema["maxLength"] as? Int,
+                                          minimumItems: schema["minItems"] as? Int,
+                                          maximumItems: schema["maxItems"] as? Int)
+    }
+
     private func showPendingApproval() {
         approval = pendingApprovals.first?.display
-        phase = approval == nil ? (activeTurn == nil ? .ready : .running) : .waiting
+        let pendingInput = pendingUserInputs.first
+        userInputPrompt = pendingInput?.display
+        userInputAnswers = pendingInput?.answers ?? [:]
+        let pendingMcp = pendingMcpElicitations.first
+        mcpElicitationPrompt = pendingMcp?.display
+        mcpElicitationAnswers = pendingMcp?.answers ?? [:]
+        phase = approval == nil && pendingInput == nil && pendingMcp == nil
+            ? (activeTurn == nil ? .ready : .running) : .waiting
     }
+
+    private func handleUserInputRequest(_ rpcID: Any, params: Object, turnID: String) {
+        let questions = (params["questions"] as? [Object] ?? []).compactMap { value -> SessionUserInputQuestion? in
+            guard let id = value["id"] as? String, !id.isEmpty,
+                  let question = value["question"] as? String, !question.isEmpty else { return nil }
+            let options = (value["options"] as? [Object] ?? []).compactMap { option -> SessionUserInputOption? in
+                guard let label = option["label"] as? String, !label.isEmpty else { return nil }
+                return SessionUserInputOption(label: label, description: option["description"] as? String ?? "")
+            }
+            return SessionUserInputQuestion(id: id, header: value["header"] as? String ?? "", question: question,
+                                            isOther: value["isOther"] as? Bool ?? false,
+                                            isSecret: value["isSecret"] as? Bool ?? false, options: options)
+        }
+        guard !questions.isEmpty else {
+            write(["id": rpcID, "error": ["code": -32602, "message": "Invalid request_user_input questions."]])
+            return
+        }
+        let identifier = Self.rpcKey(rpcID)
+        pendingUserInputs.removeAll { $0.display.id == identifier }
+        pendingUserInputs.append(PendingUserInput(display: SessionUserInputPrompt(id: identifier, questions: questions),
+                                                  rpcID: rpcID, answers: [:]))
+        if runningSince == nil { runningSince = Date() }
+        activeTurn = turnID
+        confirmedTurn = turnID
+        showPendingApproval()
+    }
+
 
     private func prepareHistoryMarkdown(_ turns: [Object]) {
         guard transcriptVisible else { return }
@@ -1640,6 +2403,7 @@ final class Session: ObservableObject {
         threadID = nil
         workingDirectory = nil
         relatedWorktreeDirectories = []
+        queuedSubmissions = []
         worktreeScanRevision += 1
         draftSkillSelections = [:]
         draftAppSelections = [:]
@@ -1656,12 +2420,25 @@ final class Session: ObservableObject {
         runningSince = nil
         liveUsage = []
         model = nil
+        modelProviderID = nil
         effort = nil
+        serviceTier = nil
+        permissions = nil
+        approvalPolicy = nil
+        sandboxMode = nil
+        sandboxPolicy = nil
+        collaborationMode = nil
         cliVersion = nil
         activeTurn = nil
         finishedTurns = []
         pendingApprovals = []
+        pendingUserInputs = []
+        pendingMcpElicitations = []
         approval = nil
+        userInputPrompt = nil
+        userInputAnswers = [:]
+        mcpElicitationPrompt = nil
+        mcpElicitationAnswers = [:]
         startingTurn = false
         stopRequested = false
         interruptInFlight = false
@@ -1674,6 +2451,7 @@ final class Session: ObservableObject {
         disconnect()
         clearThread()
         projectURL = nil
+        codexTUIToolRuntime = nil
         threads = []
         phase = .idle
         errorMessage = nil
@@ -1700,7 +2478,13 @@ final class Session: ObservableObject {
         confirmedTurn = nil
         fileProposals = [:]
         pendingApprovals = []
+        pendingUserInputs = []
+        pendingMcpElicitations = []
         approval = nil
+        userInputPrompt = nil
+        userInputAnswers = [:]
+        mcpElicitationPrompt = nil
+        mcpElicitationAnswers = [:]
         let old = input
         writer.async { try? old?.close() }
         input = nil

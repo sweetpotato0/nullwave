@@ -101,10 +101,17 @@ final class TerminalSkillCompletion: ObservableObject {
     private let fuzzyID = UUID().uuidString
     private var delayedFileSearch: Task<Void, Never>?
     private var dismissed: ComposerToken?
+    private var menuDraftSnapshot: String?
     private var userMovedSelection = false
+    private var commandModel: String?
+    private var commandServiceTier: String?
+    private var modelRecords: [String: [[String: Any]]] = [:]
+    private var modelRequests = Set<String>()
 
     func update(editor: NSTextView, session: Session) {
         self.editor = editor
+        if menu != nil, menuDraftSnapshot == editor.string { return }
+        if menu != nil { menu = nil; menuDraftSnapshot = nil }
         guard !editor.hasMarkedText(), editor.isEditable, let token = ComposerToken.atCaret(editor.string, editor.selectedRange()) else {
             if mention != nil { dismiss() }; dismissed = nil; return
         }
@@ -112,6 +119,10 @@ final class TerminalSkillCompletion: ObservableObject {
         let previous = mention?.kind
         mention = token; menu = nil; menuRevision = UUID(); selected = 0; userMovedSelection = false; notice = nil
         if previous != token.kind { filter = 0 }
+        if token.kind == .command {
+            commandModel = session.model
+            commandServiceTier = session.serviceTier
+        }
         if token.kind == .mention {
             let revision = UUID(); fileRevision = revision; files = []
             delayedFileSearch?.cancel()
@@ -124,6 +135,7 @@ final class TerminalSkillCompletion: ObservableObject {
             }
         }
         refresh()
+        if token.kind == .command { loadServiceTierCommands(session) }
         let version = lifetime
         if token.kind != .command, skills == nil, !skillRequest {
             skillRequest = true; loading = true
@@ -147,7 +159,14 @@ final class TerminalSkillCompletion: ObservableObject {
         guard let mention, menu == nil else { return }
         let previous = userMovedSelection && matches.indices.contains(selected) ? matches[selected].id : nil
         switch mention.kind {
-        case .command: matches = ComposerCatalog.ranked(ComposerCatalog.commands, mention.query); loading = false
+        case .command:
+            let serviceTierCommands = commandModel.flatMap { modelRecords[$0] }.map {
+                ComposerCatalog.serviceTierCommands($0, currentModel: commandModel, currentTier: commandServiceTier)
+            } ?? []
+            let commands = ComposerCatalog.commands + serviceTierCommands
+            var seen = Set<String>()
+            matches = ComposerCatalog.ranked(commands, mention.query).filter { seen.insert($0.id).inserted }
+            loading = commandModel.map(modelRequests.contains) ?? false
         case .skill: matches = ComposerCatalog.ranked(skills ?? [], mention.query); loading = skillRequest
         case .mention:
             let resources = ComposerCatalog.ranked(plugins ?? [], mention.query)
@@ -156,9 +175,23 @@ final class TerminalSkillCompletion: ObservableObject {
         }
         selected = previous.flatMap { id in matches.firstIndex { $0.id == id } } ?? min(selected, max(0, matches.count - 1))
     }
+
+    private func loadServiceTierCommands(_ session: Session) {
+        guard let model = session.model else { return }
+        if modelRecords[model] != nil { refresh(); return }
+        guard modelRequests.insert(model).inserted else { return }
+        session.composerRequest("model/list", ["limit": 100]) { [weak self] result, _ in
+            guard let self else { return }
+            self.modelRequests.remove(model)
+            guard session.model == model else { return }
+            self.modelRecords[model] = result?["data"] as? [[String: Any]] ?? []
+            if self.commandModel == model { self.refresh() }
+        }
+    }
     func selectFilter(_ index: Int) { filter = (index + 3) % 3; selected = 0; userMovedSelection = false; refresh() }
     func dismiss() {
-        dismissed = mention; mention = nil; menu = nil; menuRevision = UUID(); delayedFileSearch?.cancel(); matches = []; loading = false
+        dismissed = mention; mention = nil; menu = nil; menuDraftSnapshot = nil
+        menuRevision = UUID(); delayedFileSearch?.cancel(); matches = []; loading = false
     }
     func invalidate() { dismiss(); lifetime = UUID(); skills = nil; plugins = nil; skillRequest = false; pluginRequest = false; editor = nil }
 
@@ -181,14 +214,41 @@ final class TerminalSkillCompletion: ObservableObject {
         dismiss(); editor.insertText(text, replacementRange: mention.range); editor.window?.makeFirstResponder(editor)
     }
     func submitCommand(_ text: String, session: Session) -> Bool {
-        guard text.first == "/", !text.contains(where: \.isWhitespace), let editor else { return false }
-        editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0)); dismissed = nil
+        guard let command = CodexTUICommandCatalog.parse(text), let editor else { return false }
+        editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+        dismissed = nil
         update(editor: editor, session: session)
-        guard let entry = ComposerCatalog.commands.first(where: { $0.name == text }) else { notice = "找不到此命令"; return true }
-        choose(entry, session: session); return true
+
+        if !command.isKnown || !command.arguments.isEmpty {
+            openCodexTUI(text, session: session)
+            return true
+        }
+        let entry = matches.first { $0.name.caseInsensitiveCompare("/" + command.normalizedName) == .orderedSame }
+        if let entry {
+            choose(entry, session: session)
+        } else {
+            openCodexTUI(text, session: session)
+        }
+        return true
+    }
+
+    private func openCodexTUI(_ command: String, session: Session) {
+        guard let editor else { return }
+        editor.insertText("", replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+        editor.window?.makeFirstResponder(editor)
+        guard let openCodexTUI = session.onOpenCodexTUI else {
+            notice = "此工作台视图暂时无法切换到 Codex CLI。"
+            return
+        }
+        openCodexTUI(command)
     }
     func choose(_ row: ComposerRow, session: Session) {
-        guard let editor, let mention, editor.isEditable, !editor.hasMarkedText(), ComposerToken.atCaret(editor.string, editor.selectedRange()) == mention else { return }
+        guard let editor, editor.isEditable, !editor.hasMarkedText() else { return }
+        if menu != nil {
+            guard menuDraftSnapshot == editor.string, matches.contains(where: { $0.id == row.id }) else { return }
+        } else {
+            guard let mention, ComposerToken.atCaret(editor.string, editor.selectedRange()) == mention else { return }
+        }
         switch row.action {
         case .task(let reference): replace(reference + " ")
         case .file(let path): replace(ComposerFileReference.text(path) + " ")
@@ -196,9 +256,32 @@ final class TerminalSkillCompletion: ObservableObject {
         case .plugin(let reference):
             let token = ComposerFileReference.text(row.name); session.draftAppSelections[token] = reference; replace(token + " ")
         case .command(let name): run(name, session: session)
-        case .model(let id, let efforts):
-            if efforts.isEmpty { set(["model": id], session: session) }
-            else { choices("Reasoning effort · " + id, efforts.map { ComposerRow($0, id, .settings(["model": id, "effort": $0])) }) }
+        case .model(let id, let efforts, let currentEffort, let canChangeDefault):
+            if efforts.isEmpty {
+                set(["model": id], session: session)
+            } else {
+                choices("Reasoning effort · " + row.name,
+                        ComposerCatalog.reasoningEffortChoices(model: id, efforts: efforts,
+                                                               currentEffort: currentEffort,
+                                                               canChangeDefault: canChangeDefault))
+            }
+        case .modelMoreReasoning(let id, let efforts, let currentEffort, let canChangeDefault):
+            choices("More reasoning",
+                    ComposerCatalog.advancedReasoningEffortChoices(model: id, efforts: efforts,
+                                                                  currentEffort: currentEffort,
+                                                                  canChangeDefault: canChangeDefault))
+        case .modelEffort(let id, let effort, let canChangeDefault):
+            chooseModelScope(model: id, effort: effort, canChangeDefault: canChangeDefault, session: session)
+        case .modelScope(let id, let effort, let scope):
+            applyModelSelection(model: id, effort: effort, scope: scope, session: session)
+        case .deleteCurrentThread(let threadID):
+            replace("")
+            session.deleteCurrentThread { [weak self] error in
+                if error == nil {
+                    NotificationCenter.default.post(name: Notification.Name("local.codexworkbench.deleteThread"), object: threadID)
+                }
+                self?.notice = error ?? "会话已删除"
+            }
         case .settings(let params): set(params, session: session)
         case .feature(let name, let value):
             replace(""); session.composerRequest("experimentalFeature/enablement/set", ["enablement": [name: value]]) { [weak self] _, problem in self?.notice = problem ?? (name + (value ? " · enabled" : " · disabled")) }
@@ -213,9 +296,91 @@ final class TerminalSkillCompletion: ObservableObject {
         case .detail: replace(""); notice = row.detail
         }
     }
-    private func choices(_ title: String, _ items: [ComposerRow]) { menu = title; matches = items; selected = 0; loading = false }
-    private func set(_ params: [String: Any], session: Session) {
-        replace(""); session.updateComposerSettings(params) { [weak self] error in self?.notice = error ?? "已更新当前会话设置" }
+    private func chooseModelScope(model: String, effort: String, canChangeDefault: Bool, session: Session) {
+        guard canChangeDefault else {
+            applyModelSelection(model: model, effort: effort, scope: .session, session: session)
+            return
+        }
+        let isPlanMode = session.collaborationMode?["mode"] as? String == "plan" && session.model == model
+        if isPlanMode {
+            choices("Choose where to apply " + effort + " reasoning", [
+                ComposerRow("仅应用到 Plan 模式", "更新当前 Plan 模式并保存 Plan 档位", .modelScope(model, effort, .plan), id: "model-scope:plan"),
+                ComposerRow("应用到所有模式和 Plan", "更新当前会话、全局默认和 Plan 档位", .modelScope(model, effort, .allModesAndPlan), id: "model-scope:all"),
+                ComposerRow("仅当前会话", "不更改全局默认", .modelScope(model, effort, .session), id: "model-scope:session")
+            ])
+        } else {
+            choices("Apply reasoning change", [
+                ComposerRow("默认模型和档位", "应用到当前会话并更新全局默认", .modelScope(model, effort, .defaults), id: "model-scope:defaults"),
+                ComposerRow("仅当前会话", "不更改全局默认", .modelScope(model, effort, .session), id: "model-scope:session")
+            ])
+        }
+    }
+
+    private func applyModelSelection(model: String, effort: String, scope: ComposerModelScope, session: Session) {
+        var settings: [String: Any] = ["model": model, "effort": effort]
+        if scope == .plan || scope == .allModesAndPlan {
+            var collaborationMode = session.collaborationMode ?? [:]
+            collaborationMode["mode"] = "plan"
+            var modeSettings = collaborationMode["settings"] as? [String: Any] ?? [:]
+            modeSettings["model"] = model
+            modeSettings["reasoning_effort"] = effort
+            collaborationMode["settings"] = modeSettings
+            settings["collaborationMode"] = collaborationMode
+        }
+        replace("")
+        session.updateComposerSettings(settings) { [weak self] error in
+            guard let self else { return }
+            if let error { self.notice = error; return }
+            switch scope {
+            case .session:
+                self.notice = "已更新当前会话的模型和推理档位"
+            case .defaults:
+                session.updateGlobalModelDefaults(model, effort: effort) { problem in
+                    self.notice = problem.map { "当前会话已更新，全局默认保存失败：" + $0 }
+                        ?? "已更新当前会话和全局模型默认设置"
+                }
+            case .plan:
+                session.updateGlobalPlanEffort(effort) { problem in
+                    self.notice = problem.map { "当前会话已更新，Plan 档位保存失败：" + $0 }
+                        ?? "已更新 Plan 模式推理档位"
+                }
+            case .allModesAndPlan:
+                session.updateGlobalModelDefaults(model, effort: effort, planEffort: effort) { problem in
+                    self.notice = problem.map { "当前会话已更新，全局和 Plan 默认保存失败：" + $0 }
+                        ?? "已更新当前会话、全局默认和 Plan 档位"
+                }
+            }
+        }
+    }
+
+    private func choices(_ title: String, _ items: [ComposerRow]) {
+        menu = title
+        menuDraftSnapshot = editor?.string
+        matches = items
+        selected = 0
+        loading = false
+    }
+    private func set(_ values: [String: Any], session: Session) {
+        var params = values
+        if var collaborationMode = params["collaborationMode"] as? [String: Any] {
+            var settings = collaborationMode["settings"] as? [String: Any] ?? [:]
+            if settings["model"] == nil {
+                guard let model = session.model else {
+                    notice = "Codex 尚未返回当前模型，暂时无法切换协作模式。"
+                    return
+                }
+                settings["model"] = model
+            }
+            if settings["reasoning_effort"] == nil, let effort = session.effort {
+                settings["reasoning_effort"] = effort
+            }
+            collaborationMode["settings"] = settings
+            params["collaborationMode"] = collaborationMode
+        }
+        replace("")
+        session.updateComposerSettings(params) { [weak self] error in
+            self?.notice = error ?? "已更新当前会话设置"
+        }
     }
     private func run(_ name: String, session: Session) {
         let revision = UUID(); menuRevision = revision
@@ -227,25 +392,51 @@ final class TerminalSkillCompletion: ObservableObject {
             }
         }
         switch name {
-        case "model": list("model/list", params: ["limit": 100]) { records in
-            records.compactMap { item in
-                guard let id = item["model"] as? String, item["hidden"] as? Bool != true else { return nil }
-                let efforts = (item["supportedReasoningEfforts"] as? [[String: Any]] ?? []).compactMap { $0["reasoningEffort"] as? String }
-                return ComposerRow(id, item["description"] as? String ?? "", .model(id, efforts))
+        case "model":
+            choices("/model", [])
+            loading = true
+            session.composerRequest("modelProvider/list", [:]) { [weak self] providers, providerError in
+                guard let self, self.menuRevision == revision else { return }
+                let defaultProviderID = providers?["defaultProviderId"] as? String
+                let canChangeDefault = providers?["canChangeDefault"] as? Bool == true
+                    && session.modelProviderID != nil
+                    && session.modelProviderID == defaultProviderID
+                var params: [String: Any] = ["limit": 100]
+                if let providerID = session.modelProviderID { params["modelProvider"] = providerID }
+                ComposerCatalog.pages(session, "model/list", params) { [weak self] records, modelError in
+                    guard let self, self.menuRevision == revision else { return }
+                    self.choices("/model", ComposerCatalog.models(records, currentModel: session.model,
+                                                                      currentEffort: session.effort,
+                                                                      canChangeDefault: canChangeDefault))
+                    self.notice = modelError ?? providerError.map {
+                        "无法确认默认模型提供方，仅显示当前会话范围：" + $0
+                    }
+                }
             }
-        }
-        case "fast": list("model/list", params: ["limit": 100]) { records in
-            let model = records.first { $0["model"] as? String == session.model }
-            let tiers = model?["serviceTiers"] as? [[String: Any]] ?? []
-            let available = tiers.compactMap { tier -> ComposerRow? in
-                guard let id = tier["id"] as? String else { return nil }; return ComposerRow(tier["name"] as? String ?? id, tier["description"] as? String ?? "", .settings(["serviceTier": id]))
+        case "plan":
+            list("collaborationMode/list", params: [:]) { records in
+                let current = session.collaborationMode?["mode"] as? String ?? "default"
+                let rows = records.compactMap { item -> ComposerRow? in
+                    guard let mode = item["mode"] as? String ?? item["id"] as? String else { return nil }
+                    let title = item["name"] as? String ?? (mode == "plan" ? "Plan" : "Default")
+                    let description = item["description"] as? String ?? ""
+                    let detail = mode == current ? (["当前模式", description].filter { !$0.isEmpty }.joined(separator: " · ")) : description
+                    return ComposerRow(title, detail, .settings(["collaborationMode": ["mode": mode]]), id: "collaboration-mode:" + mode)
+                }
+                if rows.isEmpty {
+                    return [ComposerRow("Default", current == "default" ? "当前模式" : "", .settings(["collaborationMode": ["mode": "default"]]), id: "collaboration-mode:default"),
+                            ComposerRow("Plan", current == "plan" ? "当前模式" : "", .settings(["collaborationMode": ["mode": "plan"]]), id: "collaboration-mode:plan")]
+                }
+                return rows
             }
-            return [ComposerRow("Default", "Use the default processing tier", .settings(["serviceTier": NSNull()]))] + available
-        }
         case "permissions": list("permissionProfile/list", params: ["cwd": session.projectURL?.path ?? "", "limit": 100]) { records in
             records.compactMap { item in
                 guard let id = item["id"] as? String, item["allowed"] as? Bool != false else { return nil }
-                return ComposerRow(id, item["description"] as? String ?? "", .settings(["permissions": id]))
+                let description = item["description"] as? String ?? ""
+                let detail = id == session.permissions
+                    ? (["当前权限配置", description].filter { !$0.isEmpty }.joined(separator: " · "))
+                    : description
+                return ComposerRow(id, detail, .settings(["permissions": id]))
             }
         }
         case "experimental":
@@ -266,9 +457,48 @@ final class TerminalSkillCompletion: ObservableObject {
         case "new", "diff": replace(""); NotificationCenter.default.post(name: Notification.Name("local.codexworkbench.performAction"), object: name == "new" ? "new" : "files")
         case "review": guard session.canSend else { notice = "当前会话正在运行"; return }; replace(""); session.startReviewOfWorkingTree()
         case "compact": guard let id = session.threadID, session.canSend else { notice = "当前会话正在运行"; return }; replace(""); session.composerRequest("thread/compact/start", ["threadId": id]) { [weak self] _, error in self?.notice = error ?? "开始压缩会话上下文" }
+        case "archive":
+            guard let threadID = session.threadID else { notice = "当前会话尚未保存"; return }
+            session.archiveCurrentThread { [weak self] error in
+                if error == nil {
+                    NotificationCenter.default.post(name: Notification.Name("local.codexworkbench.archiveThread"), object: threadID)
+                }
+                self?.notice = error ?? "会话已归档"
+            }
+            replace("")
+        case "delete":
+            guard let threadID = session.threadID else { notice = "当前会话尚未保存"; return }
+            choices("删除当前会话？", [
+                ComposerRow("永久删除会话", "此操作无法撤销", .deleteCurrentThread(threadID), id: "delete-current-thread"),
+                ComposerRow("取消", "保留当前会话", .detail, id: "cancel-delete-current-thread")
+            ])
+        case "pwd":
+            replace(""); notice = session.workingDirectory?.path ?? session.projectURL?.path ?? "当前项目目录未知"
+        case "usage":
+            replace(""); NotificationCenter.default.post(name: Notification.Name("local.codexworkbench.performAction"), object: "dashboard")
+        case "stop":
+            replace("")
+            guard let threadID = session.threadID else { notice = "当前会话尚未保存"; return }
+            session.composerRequest("thread/backgroundTerminals/clean", ["threadId": threadID]) { [weak self] _, error in
+                self?.notice = error ?? "已停止后台终端"
+            }
+        case "ps":
+            guard let threadID = session.threadID else { replace(""); notice = "当前会话尚未保存"; return }
+            session.composerRequest("thread/backgroundTerminals/list", ["threadId": threadID, "limit": 100]) { [weak self] response, error in
+                guard let self else { return }
+                let records = response?["data"] as? [[String: Any]] ?? []
+                let rows = records.map { item in
+                    ComposerRow(item["command"] as? String ?? "Background terminal",
+                                item["cwd"] as? String ?? "",
+                                .detail, id: item["processId"] as? String ?? UUID().uuidString)
+                }
+                self.choices("/ps", rows.isEmpty ? [ComposerRow("No background terminals", "", .detail)] : rows)
+                self.notice = error
+            }
         case "feedback": replace(""); feedbackOpen = true
         case "status": replace(""); notice = [session.model, session.effort, session.threadID].compactMap { $0 }.joined(separator: " · ")
-        default: break
+        default:
+            openCodexTUI("/" + name, session: session)
         }
     }
     private func savePreset() {
@@ -340,16 +570,23 @@ struct TerminalSkillPicker: View {
                                             Text(verbatim: row.detail).foregroundStyle(chosen ? Color.black : quiet).lineLimit(1).truncationMode(.tail)
                                             Spacer(minLength: 0)
                                         }.frame(height: lineHeight).foregroundColor(chosen ? .black : quiet).background(chosen ? blue : .clear).contentShape(Rectangle())
-                                    }.buttonStyle(.plain).help(row.detail).id(index)
+                                    }.buttonStyle(.plain).help(row.detail)
+                                        .accessibilityIdentifier("composer-choice-" + row.id)
+                                        .id(row.id)
                                 }
                             }
                         }
                     }.frame(height: CGFloat(min(8, completion.matches.count)) * lineHeight)
-                    .onChange(of: completion.selected) { index in scroll.scrollTo(index) }
+                    .onChange(of: completion.selected) { index in
+                        guard completion.matches.indices.contains(index) else { return }
+                        scroll.scrollTo(completion.matches[index].id)
+                    }
                 }
             }
             if isMention { Text("enter/tab insert · esc close · ↑/↓ select · ←/→ filter").foregroundStyle(quiet).padding(.horizontal, 14).padding(.vertical, 3) }
         }.font(typography.font(size: menuSize)).lineSpacing(typography.lineSpacing(size: menuSize)).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(red: 0.154, green: 0.159, blue: 0.204)).accessibilityElement(children: .contain)
+        .background(Color(red: 0.154, green: 0.159, blue: 0.204))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("composer-suggestion-picker")
     }
 }

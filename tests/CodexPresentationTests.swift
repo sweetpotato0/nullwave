@@ -14,6 +14,7 @@ import WebKit
             OneSidebar(shelf: shelf, workspace: workspace, filesOpen: false, overviewOpen: false, usageOpen: false,
                        onOverview: { _ in }, onUsage: { _ in }, onFiles: {},
                        onWorktreeFiles: { _, root in worktreeRoot = root }, onOpen: {}, onNew: {},
+                       onArchives: {},
                        onSelect: { workspace.selectSlot($0) }, onResume: { workspace.resumeThread($0) }, onStep: { _ in },
                        onWheel: { _, _ in }, onSessionMenu: { _, _, _ in }).frame(width: 258)
             if let worktreeRoot {
@@ -55,6 +56,11 @@ import WebKit
                 NSApp.postEvent(event, atStart: false)
             }
         }
+        @MainActor func press(_ window: NSWindow) {
+            let action = NSSelectorFromString("accessibilityPerformPress")
+            guard node.responds(to: action) else { click(window); return }
+            _ = node.perform(action)
+        }
     }
     static func wait(_ reason: String, _ condition: () -> Bool) async throws {
         let limit = ProcessInfo.processInfo.systemUptime + 10
@@ -69,6 +75,10 @@ import WebKit
         ])
         let stage = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let project = stage.appendingPathComponent("demo-project", isDirectory: true)
+        let userInputTriggerURL = project.appendingPathComponent("trigger-user-input")
+        let userInputResponseURL = project.appendingPathComponent("user-input-response.json")
+        let userInputTurnRequestURL = project.appendingPathComponent("user-input-turn-request.json")
+        let threadLifecycleRequestsURL = project.appendingPathComponent("thread-lifecycle-requests.jsonl")
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
         try git(project, "init", "--initial-branch=main")
         try git(project, "config", "user.name", "Nullwave test")
@@ -100,7 +110,12 @@ import WebKit
             work.browser.close()
             win.close()
         }
-        func tree() -> [Element] { Element(node: host).tree }
+        func tree() -> [Element] {
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            NSApp.updateWindows()
+            return Element(node: host).tree
+        }
         let title = "同名验证"
         // SwiftUI virtualizes the project list. Hit-test the scroll area to retrieve each actual row button.
         func row(_ expected: String) -> Element? {
@@ -131,23 +146,6 @@ import WebKit
         func worktreeCard() -> Element? {
             sidebarButton(containing: "Fixture Worktree")
         }
-        func worktreeFolderButton() -> Element? {
-            let identifier = "sidebar-worktree-11234567-89ab-4cde-8fab-0123456789ab"
-            if let button = tree().first(where: { $0.identifier == identifier }) { return button }
-            guard let card = worktreeCard(),
-                  let area = tree().first(where: { $0.role == "AXScrollArea" && $0.rect.midX < win.frame.minX + 258 }) else { return nil }
-            for x in stride(from: card.rect.maxX + 2, through: min(area.rect.maxX - 2, card.rect.maxX + 48), by: 2) {
-                for y in stride(from: card.rect.maxY - 2, through: card.rect.minY + 2, by: -2) {
-                    var item = (host.accessibilityHitTest(CGPoint(x: x, y: y)) as? NSObject).map { Element(node: $0) }
-                    while let current = item {
-                        if current.role == "AXButton", current.identifier == identifier { return current }
-                        guard let parent: NSObject = current.attribute("accessibilityParent"), parent !== current.node else { break }
-                        item = Element(node: parent)
-                    }
-                }
-            }
-            return nil
-        }
         func scrollSidebarToTop() {
             func scroll(_ view: NSView) {
                 if let area = view as? NSScrollView, area.frame.width < 258,
@@ -158,10 +156,6 @@ import WebKit
                 view.subviews.forEach(scroll)
             }
             scroll(host)
-        }
-        func worktreeFolderPoint() -> CGPoint? {
-            guard let folder = worktreeFolderButton(), !folder.rect.isEmpty else { return nil }
-            return CGPoint(x: folder.rect.midX, y: folder.rect.midY)
         }
         func click(atScreenPoint point: CGPoint) {
             let location = win.convertPoint(fromScreen: point)
@@ -230,6 +224,58 @@ import WebKit
         print("PASS history restoration stays in a stable loading state without flashing the new conversation hero")
         work.newThread()
         try await wait("Native app-server did not start") { work.session.canSend }
+        guard work.session.model == "fixture-model", work.session.effort == "medium",
+              work.session.serviceTier == "priority", work.session.permissions == "fixture-profile",
+              work.session.approvalPolicy as? String == "on-request", work.session.sandboxMode == "workspace-write",
+              work.session.sandboxPolicy != nil, work.session.collaborationMode?["mode"] as? String == "default",
+              work.session.modelProviderID == "fixture-provider" else {
+            throw Failure(description: "New thread did not restore the full Codex settings from app-server")
+        }
+        print("PASS new thread reads model, effort, service tier, permissions, approval, sandbox and collaboration mode")
+        var routedTUICommand: String?
+        work.session.onOpenCodexTUI = { routedTUICommand = $0 }
+        let argumentEditor = NativeComposerInput()
+        argumentEditor.isEditable = true
+        argumentEditor.string = "/model --reasoning=high"
+        argumentEditor.setSelectedRange(NSRange(location: (argumentEditor.string as NSString).length, length: 0))
+        let argumentCompletion = TerminalSkillCompletion()
+        argumentCompletion.update(editor: argumentEditor, session: work.session)
+        guard argumentCompletion.submitCommand(argumentEditor.string, session: work.session),
+              routedTUICommand == "/model --reasoning=high", argumentEditor.string.isEmpty else {
+            throw Failure(description: "Parameterized slash command handoff failed: parsed=\(String(describing: CodexTUICommandCatalog.parse(argumentEditor.string))), routed=\(String(describing: routedTUICommand)), editor=\(argumentEditor.string.debugDescription)")
+        }
+        let nativeOnlyEditor = NativeComposerInput()
+        nativeOnlyEditor.isEditable = true
+        nativeOnlyEditor.string = "/theme"
+        nativeOnlyEditor.setSelectedRange(NSRange(location: (nativeOnlyEditor.string as NSString).length, length: 0))
+        let nativeOnlyCompletion = TerminalSkillCompletion()
+        nativeOnlyCompletion.update(editor: nativeOnlyEditor, session: work.session)
+        guard nativeOnlyCompletion.submitCommand(nativeOnlyEditor.string, session: work.session),
+              routedTUICommand == "/theme", nativeOnlyEditor.string.isEmpty else {
+            throw Failure(description: "Known slash commands without a native workbench flow should hand off unchanged")
+        }
+        print("PASS slash arguments and commands without a workbench flow route to the same-thread Codex CLI")
+        work.session.onOpenCodexTUI = nil
+        let settingsRequestsURL = project.appendingPathComponent("settings-requests.jsonl")
+        let configRequestURL = project.appendingPathComponent("config-requests.jsonl")
+        func recordedSettingsRequests() throws -> [[String: Any]] {
+            guard let contents = try? String(contentsOf: settingsRequestsURL, encoding: .utf8) else { return [] }
+            return try contents.split(whereSeparator: { $0.isNewline }).map { line in
+                guard let record = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else {
+                    throw Failure(description: "Invalid recorded thread/settings/update request")
+                }
+                return record
+            }
+        }
+        func assertLastSettingsRequest(_ expected: [String: Any], _ description: String) throws {
+            guard let request = try recordedSettingsRequests().last,
+                  request["method"] as? String == "thread/settings/update",
+                  let params = request["params"] as? [String: Any],
+                  NSDictionary(dictionary: params).isEqual(to: expected) else {
+                let actual = try recordedSettingsRequests().last?["params"] as? [String: Any] ?? [:]
+                throw Failure(description: "app-server request parameters did not match schema for \(description): expected=\(expected), actual=\(actual)")
+            }
+        }
         guard let native = work.selectedID else { throw Failure(description: "Native selection missing") }
         try await rename(native)
         try await wait("Native transcript must reach the top of the conversation") {
@@ -259,6 +305,28 @@ import WebKit
         input.insertText("1111111111", replacementRange: input.selectedRange())
         try await wait("Expected a send button after typing") { tree().contains { $0.label == "发送消息" } }
         try checkAlignment("digits")
+        guard let tabHooks = input as? CodexComposerInputBehavior else {
+            throw Failure(description: "Codex composer input did not expose its keyboard behavior")
+        }
+        var tabSubmitted = false
+        var suggestionSelected = false
+        tabHooks.send = { tabSubmitted = true }
+        tabHooks.commandKey = { code in
+            guard code == 48 else { return false }
+            suggestionSelected = true
+            return true
+        }
+        let tab = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                   windowNumber: win.windowNumber, context: nil, characters: "\t",
+                                   charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48)!
+        input.keyDown(with: tab)
+        guard suggestionSelected, !tabSubmitted else {
+            throw Failure(description: "Tab should select an open completion before it can submit the draft")
+        }
+        tabHooks.commandKey = { _ in false }
+        input.keyDown(with: tab)
+        guard tabSubmitted else { throw Failure(description: "Tab should submit when no completion menu handles it") }
+        print("PASS Tab preserves completion selection and submits through the shared send flow")
         let singleLineHeight = scroll.bounds.height
         let newline = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0,
                                        windowNumber: win.windowNumber, context: nil, characters: "\r",
@@ -286,6 +354,371 @@ import WebKit
         input.deleteBackward(nil)
         try await wait("Expected the empty composer") { tree().contains { $0.label.hasPrefix("输入消息，") } }
         try checkAlignment("empty caret")
+        let modelCompletion = TerminalSkillCompletion()
+        let modelEditor = NativeComposerInput()
+        modelEditor.isEditable = true
+        modelEditor.string = "/model"
+        modelEditor.setSelectedRange(NSRange(location: (modelEditor.string as NSString).length, length: 0))
+        modelCompletion.update(editor: modelEditor, session: work.session)
+        guard let modelCommand = modelCompletion.matches.first(where: { $0.id == "/model" }) else {
+            throw Failure(description: "Missing /model command entry")
+        }
+        modelCompletion.choose(modelCommand, session: work.session)
+        try await wait("/model should load models with advertised reasoning options") {
+            modelCompletion.matches.contains { $0.id == "model:fixture-model-2" }
+        }
+        guard let modelChoice = modelCompletion.matches.first(where: { $0.id == "model:fixture-model-2" }) else {
+            throw Failure(description: "Missing model choice")
+        }
+        modelCompletion.choose(modelChoice, session: work.session)
+        guard modelCompletion.menu == "Reasoning effort · Fixture Model",
+              modelCompletion.matches.contains(where: { $0.id == "effort:high" }),
+              modelCompletion.matches.first(where: { $0.id == "effort:xhigh" })?.name == "Extra high",
+              !modelCompletion.matches.contains(where: { $0.id == "effort:max" || $0.id == "effort:ultra" }),
+              let moreReasoning = modelCompletion.matches.first(where: { $0.id == "effort:more-reasoning" }) else {
+            throw Failure(description: "Choosing a model should show standard reasoning choices and a More reasoning entry for Max and Ultra")
+        }
+        modelCompletion.choose(moreReasoning, session: work.session)
+        guard modelCompletion.menu == "More reasoning",
+              Set(modelCompletion.matches.map(\.id)) == Set(["effort:max", "effort:ultra"]),
+              Set(modelCompletion.matches.map(\.name)) == Set(["Max", "Ultra"]) else {
+            throw Failure(description: "More reasoning should expose only the advertised Max and Ultra choices")
+        }
+        let standardCompletion = TerminalSkillCompletion()
+        standardCompletion.update(editor: modelEditor, session: work.session)
+        guard let standardModelCommand = standardCompletion.matches.first(where: { $0.id == "/model" }) else {
+            throw Failure(description: "The /model command should remain available after closing More reasoning")
+        }
+        standardCompletion.choose(standardModelCommand, session: work.session)
+        try await wait("A fresh /model command should reload models after the advanced menu closes") {
+            standardCompletion.matches.contains { $0.id == "model:fixture-model-2" }
+        }
+        guard let modelChoiceAgain = standardCompletion.matches.first(where: { $0.id == "model:fixture-model-2" }) else {
+            throw Failure(description: "Running /model again should restore model choices after the advanced menu")
+        }
+        standardCompletion.choose(modelChoiceAgain, session: work.session)
+        guard standardCompletion.menu == "Reasoning effort · Fixture Model",
+              standardCompletion.matches.contains(where: { $0.id == "effort:high" }) else {
+            throw Failure(description: "Choosing a model did not open its reasoning-effort choices")
+        }
+        modelEditor.setSelectedRange(NSRange(location: 0, length: 0))
+        standardCompletion.update(editor: modelEditor, session: work.session)
+        guard standardCompletion.menu == "Reasoning effort · Fixture Model",
+              let effortChoice = standardCompletion.matches.first(where: { $0.id == "effort:high" }) else {
+            throw Failure(description: "Moving the editor focus closed the reasoning-effort choices")
+        }
+        standardCompletion.choose(effortChoice, session: work.session)
+        guard standardCompletion.menu == "Apply reasoning change",
+              standardCompletion.matches.contains(where: { $0.id == "model-scope:defaults" }),
+              standardCompletion.matches.contains(where: { $0.id == "model-scope:session" }) else {
+            throw Failure(description: "Model reasoning choice must offer default and session scopes")
+        }
+        guard let sessionScope = standardCompletion.matches.first(where: { $0.id == "model-scope:session" }) else {
+            throw Failure(description: "Missing session-only model scope")
+        }
+        standardCompletion.choose(sessionScope, session: work.session)
+        try await wait("The selected model and reasoning effort should reach app-server") {
+            work.session.model == "fixture-model-2" && work.session.effort == "high"
+                && ((try? recordedSettingsRequests().count) ?? 0) == 1
+        }
+        try assertLastSettingsRequest(["threadId": work.session.threadID!, "model": "fixture-model-2", "effort": "high"], "model and reasoning effort")
+        print("PASS /model preserves its effort menu through focus changes and applies the selection")
+        guard let visibleComposer = composer(in: host) else {
+            throw Failure(description: "Missing visible composer after applying model settings")
+        }
+        win.makeFirstResponder(visibleComposer)
+        visibleComposer.insertText("/model", replacementRange: visibleComposer.selectedRange())
+        visibleComposer.didChangeText()
+        func completion(for editor: NSTextView) -> TerminalSkillCompletion? {
+            guard let delegate = editor.delegate else { return nil }
+            let coordinator = Mirror(reflecting: delegate)
+            guard let owner = coordinator.children.first(where: { $0.label == "owner" })?.value else { return nil }
+            return Mirror(reflecting: owner).children.first(where: { $0.label == "completion" })?.value as? TerminalSkillCompletion
+        }
+        guard let visibleCompletion = completion(for: visibleComposer) else {
+            throw Failure(description: "Visible composer is missing its Codex suggestions controller")
+        }
+        try await wait("The visible composer should populate the model command") {
+            visibleCompletion.mention?.kind == .command
+                && visibleCompletion.matches.contains { $0.id == "/model" }
+        }
+        guard let visibleModelCommand = visibleCompletion.matches.first(where: { $0.id == "/model" }) else {
+            throw Failure(description: "Missing visible /model command")
+        }
+        visibleCompletion.choose(visibleModelCommand, session: work.session)
+        try await wait("The visible composer should load model options") {
+            visibleCompletion.matches.contains { $0.id == "model:fixture-model-2" }
+        }
+        guard let visibleModel = visibleCompletion.matches.first(where: { $0.id == "model:fixture-model-2" }) else {
+            throw Failure(description: "Missing visible model option")
+        }
+        visibleCompletion.choose(visibleModel, session: work.session)
+        try await wait("The visible model menu should replace models with reasoning-effort choices") {
+            visibleCompletion.menu == "Reasoning effort · Fixture Model"
+                && visibleCompletion.matches.contains { $0.id == "effort:high" }
+        }
+        guard let visibleMoreReasoning = visibleCompletion.matches.first(where: { $0.id == "effort:more-reasoning" }) else {
+            throw Failure(description: "The visible reasoning menu should expose the More reasoning entry")
+        }
+        visibleCompletion.choose(visibleMoreReasoning, session: work.session)
+        try await wait("The visible More reasoning menu should expose Max and Ultra") {
+            visibleCompletion.menu == "More reasoning"
+                && visibleCompletion.matches.contains { $0.id == "effort:max" }
+                && visibleCompletion.matches.contains { $0.id == "effort:ultra" }
+        }
+        guard let visibleMaxEffort = visibleCompletion.matches.first(where: { $0.id == "effort:max" }) else {
+            throw Failure(description: "The visible More reasoning menu should allow selecting Max")
+        }
+        visibleCompletion.choose(visibleMaxEffort, session: work.session)
+        try await wait("Selecting visible Max should offer its application scope") {
+            visibleCompletion.menu == "Apply reasoning change"
+                && visibleCompletion.matches.contains { $0.id == "model-scope:defaults" }
+        }
+        guard !visibleCompletion.matches.contains(where: { $0.id == "model:fixture-model-2" }) else {
+            throw Failure(description: "The visible reasoning-effort menu still contains stale model rows")
+        }
+        input.selectAll(nil)
+        input.deleteBackward(nil)
+        try await wait("The visible model menu should close after clearing the draft") {
+            !tree().contains { $0.identifier.hasPrefix("composer-choice-") }
+        }
+        print("PASS visible /model picker replaces model rows with reasoning-effort rows")
+        let serviceTierCompletion = TerminalSkillCompletion()
+        let serviceTierEditor = NativeComposerInput()
+        serviceTierEditor.isEditable = true
+        serviceTierEditor.string = "/"
+        serviceTierEditor.setSelectedRange(NSRange(location: (serviceTierEditor.string as NSString).length, length: 0))
+        serviceTierCompletion.update(editor: serviceTierEditor, session: work.session)
+        try await wait("Slash menu should load service tier commands from the selected model") {
+            serviceTierCompletion.matches.contains { $0.id == "service-tier:priority" }
+        }
+        guard let serviceTierChoice = serviceTierCompletion.matches.first(where: { $0.id == "service-tier:priority" }) else {
+            throw Failure(description: "Missing dynamic model service tier command")
+        }
+        serviceTierCompletion.choose(serviceTierChoice, session: work.session)
+        try await wait("Dynamic service tier command should update the selected tier") {
+            work.session.serviceTier == "priority"
+                && ((try? recordedSettingsRequests().count) ?? 0) == 2
+        }
+        try assertLastSettingsRequest(["threadId": work.session.threadID!, "serviceTier": "priority"], "service tier")
+        print("PASS slash menu loads and applies the selected model service tier")
+        let permissionsCompletion = TerminalSkillCompletion()
+        let permissionsEditor = NativeComposerInput()
+        permissionsEditor.isEditable = true
+        permissionsEditor.string = "/permissions"
+        permissionsEditor.setSelectedRange(NSRange(location: (permissionsEditor.string as NSString).length, length: 0))
+        permissionsCompletion.update(editor: permissionsEditor, session: work.session)
+        guard let permissionsCommand = permissionsCompletion.matches.first(where: { $0.id == "/permissions" }) else {
+            throw Failure(description: "Missing /permissions command entry")
+        }
+        permissionsCompletion.choose(permissionsCommand, session: work.session)
+        try await wait("/permissions should load available profiles") {
+            permissionsCompletion.matches.contains { $0.name == "fixture-profile" }
+        }
+        guard let permissionsChoice = permissionsCompletion.matches.first(where: { $0.name == "fixture-profile" }) else {
+            throw Failure(description: "Missing permissions profile choice")
+        }
+        permissionsCompletion.choose(permissionsChoice, session: work.session)
+        try await wait("/permissions should apply the selected profile") {
+            work.session.permissions == "fixture-profile"
+                && ((try? recordedSettingsRequests().count) ?? 0) == 3
+        }
+        try assertLastSettingsRequest(["threadId": work.session.threadID!, "permissions": "fixture-profile"], "permissions profile")
+        print("PASS /permissions loads and applies an app-server permission profile")
+        let planPicker = TerminalSkillCompletion()
+        let planPickerEditor = NativeComposerInput()
+        planPickerEditor.isEditable = true
+        planPickerEditor.string = "/plan"
+        planPickerEditor.setSelectedRange(NSRange(location: (planPickerEditor.string as NSString).length, length: 0))
+        planPicker.update(editor: planPickerEditor, session: work.session)
+        guard let planCommand = planPicker.matches.first(where: { $0.id == "/plan" }) else {
+            throw Failure(description: "Missing /plan command entry")
+        }
+        planPicker.choose(planCommand, session: work.session)
+        try await wait("/plan should load collaboration modes") {
+            planPicker.matches.contains { $0.id == "collaboration-mode:plan" }
+        }
+        guard let planChoice = planPicker.matches.first(where: { $0.id == "collaboration-mode:plan" }) else {
+            throw Failure(description: "Missing Plan collaboration mode choice")
+        }
+        planPicker.choose(planChoice, session: work.session)
+        try await wait("/plan should apply Plan collaboration mode") {
+            work.session.collaborationMode?["mode"] as? String == "plan"
+        }
+        try assertLastSettingsRequest(["threadId": work.session.threadID!, "collaborationMode": [
+            "mode": "plan", "settings": [
+                "model": work.session.model ?? "fixture-model",
+                "reasoning_effort": work.session.effort ?? "medium"
+            ]
+        ]], "Plan collaboration mode")
+        print("PASS /plan loads and applies collaboration mode with its required model and effort")
+        let planModeSettings: [String: Any] = [
+            "mode": "plan",
+            "settings": ["model": work.session.model ?? "fixture-model-2", "reasoning_effort": "high"]
+        ]
+        await withCheckedContinuation { continuation in
+            work.session.updateComposerSettings(["collaborationMode": planModeSettings]) { error in
+                if let error { print("FAIL could not prepare Plan mode scope verification: \(error)") }
+                continuation.resume()
+            }
+        }
+        try await wait("Fixture session should enter Plan mode for model scope verification") {
+            work.session.collaborationMode?["mode"] as? String == "plan"
+        }
+        let planCompletion = TerminalSkillCompletion()
+        let planEditor = NativeComposerInput()
+        planEditor.isEditable = true
+        planEditor.string = "/model"
+        planEditor.setSelectedRange(NSRange(location: (planEditor.string as NSString).length, length: 0))
+        planCompletion.update(editor: planEditor, session: work.session)
+        guard let planCommand = planCompletion.matches.first(where: { $0.id == "/model" }) else {
+            throw Failure(description: "Missing model command for Plan mode scope verification")
+        }
+        planCompletion.choose(planCommand, session: work.session)
+        try await wait("Plan mode model catalog should load") {
+            planCompletion.matches.contains { $0.id == "model:" + (work.session.model ?? "") }
+        }
+        guard let planModel = planCompletion.matches.first(where: { $0.id == "model:" + (work.session.model ?? "") }) else {
+            throw Failure(description: "Missing current model for Plan mode scope verification")
+        }
+        planCompletion.choose(planModel, session: work.session)
+        guard let planEffort = planCompletion.matches.first(where: { $0.id == "effort:low" }) else {
+            throw Failure(description: "Missing Plan mode effort option")
+        }
+        planCompletion.choose(planEffort, session: work.session)
+        guard planCompletion.matches.contains(where: { $0.id == "model-scope:plan" }),
+              planCompletion.matches.contains(where: { $0.id == "model-scope:all" }) else {
+            throw Failure(description: "Plan mode must offer Plan-only and all-modes application scopes")
+        }
+        guard let planScope = planCompletion.matches.first(where: { $0.id == "model-scope:plan" }) else {
+            throw Failure(description: "Missing Plan-only application scope")
+        }
+        planCompletion.choose(planScope, session: work.session)
+        try await wait("Plan-only selection should persist its override") {
+            work.session.collaborationMode?["mode"] as? String == "plan"
+                && ((try? recordedSettingsRequests().count) ?? 0) == 6
+                && FileManager.default.fileExists(atPath: configRequestURL.path)
+        }
+        let planConfigRequests = try String(contentsOf: configRequestURL, encoding: .utf8)
+            .split(whereSeparator: { $0.isNewline })
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        guard let planRequest = planConfigRequests.last,
+              let params = planRequest["params"] as? [String: Any],
+              let edits = params["edits"] as? [[String: Any]],
+              edits.count == 1, edits.first?["keyPath"] as? String == "plan_mode_reasoning_effort" else {
+            throw Failure(description: "Plan-only scope must only persist the Plan reasoning override")
+        }
+        print("PASS /model Plan mode scope supports Plan-only and persists its override")
+        await withCheckedContinuation { continuation in
+            work.session.updateComposerSettings(["collaborationMode": ["mode": "default", "settings": ["model": work.session.model ?? "fixture-model-2"]]]) { _ in
+                continuation.resume()
+            }
+        }
+
+        let defaultCompletion = TerminalSkillCompletion()
+        let defaultEditor = NativeComposerInput()
+        defaultEditor.isEditable = true
+        defaultEditor.string = "/model"
+        defaultEditor.setSelectedRange(NSRange(location: (defaultEditor.string as NSString).length, length: 0))
+        defaultCompletion.update(editor: defaultEditor, session: work.session)
+        guard let defaultCommand = defaultCompletion.matches.first(where: { $0.id == "/model" }) else {
+            throw Failure(description: "Missing model command for default scope verification")
+        }
+        defaultCompletion.choose(defaultCommand, session: work.session)
+        try await wait("Default model catalog should load") {
+            defaultCompletion.matches.contains { $0.id == "model:fixture-model-2" }
+        }
+        guard let defaultModel = defaultCompletion.matches.first(where: { $0.id == "model:fixture-model-2" }) else {
+            throw Failure(description: "Missing model for default scope verification")
+        }
+        defaultCompletion.choose(defaultModel, session: work.session)
+        guard let defaultEffort = defaultCompletion.matches.first(where: { $0.id == "effort:high" }) else {
+            throw Failure(description: "Missing reasoning effort for default scope verification")
+        }
+        defaultCompletion.choose(defaultEffort, session: work.session)
+        guard let globalScope = defaultCompletion.matches.first(where: { $0.id == "model-scope:defaults" }) else {
+            throw Failure(description: "Missing global default scope")
+        }
+        defaultCompletion.choose(globalScope, session: work.session)
+        try await wait("Default model selection should update the session and config") {
+            work.session.model == "fixture-model-2" && work.session.effort == "high"
+                && ((try? recordedSettingsRequests().count) ?? 0) == 8
+                && FileManager.default.fileExists(atPath: configRequestURL.path)
+        }
+        let configRequests = try String(contentsOf: configRequestURL, encoding: .utf8)
+            .split(whereSeparator: { $0.isNewline })
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        guard let defaultRequest = configRequests.last,
+              defaultRequest["method"] as? String == "config/batchWrite",
+              let defaultParams = defaultRequest["params"] as? [String: Any],
+              let edits = defaultParams["edits"] as? [[String: Any]],
+              defaultParams["reloadUserConfig"] as? Bool == true,
+              Set(edits.compactMap { $0["keyPath"] as? String }) == ["model", "model_reasoning_effort"] else {
+            throw Failure(description: "Default model scope must persist the model and reasoning effort")
+        }
+        print("PASS /model applies global defaults and current-session settings with app-server config writes")
+        func appServerError(_ method: String, _ params: [String: Any]) async -> String? {
+            await withCheckedContinuation { continuation in
+                work.session.composerRequest(method, params) { _, problem in continuation.resume(returning: problem) }
+            }
+        }
+        guard await appServerError("thread/settings/update", ["model": "invalid-without-thread-id"]) == "Invalid params",
+              await appServerError("thread/settings/update", ["threadId": work.session.threadID!, "unknown": true]) == "Invalid params",
+              await appServerError("unrecognized/test-method", [:]) == "Method not found" else {
+            throw Failure(description: "The fixture app-server must reject missing threadId, unknown settings fields and unknown methods")
+        }
+        let recordedErrors = try String(contentsOf: project.appendingPathComponent("rpc-errors.jsonl"), encoding: .utf8)
+            .split(whereSeparator: { $0.isNewline }).compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        let errorCodes = recordedErrors.compactMap { $0["code"] as? Int }
+        guard errorCodes.suffix(3).elementsEqual([-32602, -32602, -32601]),
+              try recordedSettingsRequests().count == 8 else {
+            throw Failure(description: "The fixture app-server returned incorrect JSON-RPC error codes or recorded rejected settings")
+        }
+        print("PASS app-server fixture enforces experimental thread settings schema and JSON-RPC errors")
+        try Data().write(to: userInputTriggerURL)
+        work.session.send("request fixture input")
+        do {
+            try await wait("Codex user-input request should appear in the composer panel") {
+                work.session.userInputPrompt?.questions.count == 2
+                    && tree().contains { $0.identifier == "codex-user-input-submit" }
+            }
+        } catch {
+            print("User-input fixture diagnostics", work.session.phase, work.session.errorMessage ?? "",
+                  work.session.threadID ?? "", work.session.userInputPrompt?.questions.count ?? -1,
+                  tree().filter { $0.identifier.contains("user-input") || $0.label.localizedCaseInsensitiveContains("回答") }
+                      .map { "\($0.identifier) \($0.label)" },
+                  work.session.messages.map(\.text), FileManager.default.fileExists(atPath: userInputTurnRequestURL.path))
+            throw error
+        }
+        guard let previewOption = tree().first(where: { $0.identifier == "codex-user-input-option-environment-0" }) else {
+            throw Failure(description: "The app-server question option is missing from the interactive prompt")
+        }
+        previewOption.click(win)
+        try await wait("Selecting an app-server answer should update the prompt") {
+            work.session.userInputAnswers["environment"]?.selectedOptions == ["Preview"]
+        }
+        work.session.setUserInputText(questionID: "token", value: "fixture-secret-value")
+        guard work.session.canSubmitUserInput else {
+            throw Failure(description: "A selected option and secret answer should enable user-input submission")
+        }
+        work.session.submitUserInput()
+        try await wait("Codex user-input answer should return to app-server") {
+            FileManager.default.fileExists(atPath: userInputResponseURL.path)
+        }
+        let responseRecords = try String(contentsOf: userInputResponseURL, encoding: .utf8)
+            .split(whereSeparator: { $0.isNewline })
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        guard let userInputResult = responseRecords.last?["result"] as? [String: Any],
+              let answers = userInputResult["answers"] as? [String: [String: [String]]],
+              answers["environment"]?["answers"] == ["Preview"],
+              answers["token"]?["answers"] == ["fixture-secret-value"],
+              !work.session.messages.contains(where: { $0.text.contains("fixture-secret-value") }) else {
+            throw Failure(description: "User-input answers must follow the Codex schema and secret text must stay out of the transcript")
+        }
+        try await wait("Fixture turn should complete after accepting answers") { work.session.canSend }
+        print("PASS item/tool/requestUserInput renders selectable and secret fields and returns schema-compatible answers")
+        try FileManager.default.removeItem(at: userInputTriggerURL)
+        try await checkMcpRequests(work.session, project: project, window: win, tree: tree)
         if CodexDesktopThread.url(for: work.session.threadID ?? "") != nil {
             try await wait("Native Codex action missing from the footer") {
                 tree().contains { $0.role == "AXButton" && $0.label.contains("在 Codex 中打开此会话") && $0.rect.midY < win.frame.midY }
@@ -341,20 +774,17 @@ import WebKit
         scrollSidebarToTop()
         let previousSelection = work.selectedID
         try await wait("Worktree session did not appear") { worktreeCard() != nil }
-        try await wait("Worktree folder action did not appear") { worktreeFolderButton() != nil }
-        guard let folder = worktreeFolderButton(),
-              folder.rect.width >= 28, folder.rect.width <= 36,
-              folder.rect.height >= 17, folder.rect.height <= 23,
-              let card = worktreeCard(), folder.rect.minX >= card.rect.maxX - 2 else {
-            throw Failure(description: "Worktree folder should be a compact target beside the session content")
-        }
-        if let point = worktreeFolderPoint() {
-            click(atScreenPoint: point)
-        }
+        guard let card = worktreeCard() else { throw Failure(description: "Missing Worktree session row") }
+        click(atScreenPoint: CGPoint(x: card.rect.maxX + 8, y: card.rect.midY))
         do {
-            try await wait("Worktree file view did not open") { tree().contains { $0.identifier == "worktree-files-read-only" } }
+            try await wait("Worktree folder click did not open its file view") {
+                tree().contains { $0.identifier == "worktree-files-read-only" }
+            }
         } catch {
-            throw error
+            click(atScreenPoint: CGPoint(x: card.rect.maxX - 8, y: card.rect.midY))
+            try await wait("Worktree folder click did not open its file view") {
+                tree().contains { $0.identifier == "worktree-files-read-only" }
+            }
         }
         try await wait("Worktree file tree did not load") { fileRowButton("worktree-file.txt") != nil }
         guard work.selectedID == previousSelection,
@@ -362,7 +792,166 @@ import WebKit
             throw Failure(description: "Worktree browsing switched conversations or enabled editing")
         }
         print("PASS worktree folder opens a read-only file tree and preserves the selected conversation")
+
+        let archiveObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name("local.codexworkbench.archiveThread"), object: nil, queue: .main
+        ) { note in
+            guard let id = note.object as? String else { return }
+            Task { @MainActor in work.archiveThread(id) }
+        }
+        defer { NotificationCenter.default.removeObserver(archiveObserver) }
+        work.selectSlot(native)
+        try await wait("The Codex transcript must be active before archive verification") {
+            work.selectedID == native && work.session.canSend && work.session.threadID != nil
+        }
+        guard let archivedThreadID = work.session.threadID else {
+            throw Failure(description: "The active Codex thread is missing before archive")
+        }
+        let archiveCompletion = TerminalSkillCompletion()
+        let archiveEditor = NativeComposerInput()
+        archiveEditor.isEditable = true
+        archiveEditor.string = "/archive"
+        archiveEditor.setSelectedRange(NSRange(location: (archiveEditor.string as NSString).length, length: 0))
+        archiveCompletion.update(editor: archiveEditor, session: work.session)
+        guard let archiveCommand = archiveCompletion.matches.first(where: { $0.id == "/archive" }) else {
+            throw Failure(description: "Missing /archive command entry")
+        }
+        archiveCompletion.choose(archiveCommand, session: work.session)
+        try await wait("/archive did not call app-server or remove the thread") {
+            work.sidebarEntries?.contains(where: { $0.id == archivedThreadID }) == false
+                && FileManager.default.fileExists(atPath: threadLifecycleRequestsURL.path)
+        }
+        let lifecycleRecords = try String(contentsOf: threadLifecycleRequestsURL, encoding: .utf8)
+            .split(whereSeparator: { $0.isNewline })
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        guard let archiveRequest = lifecycleRecords.first,
+              archiveRequest["method"] as? String == "thread/archive",
+              NSDictionary(dictionary: archiveRequest["params"] as? [String: Any] ?? [:])
+                .isEqual(to: ["threadId": archivedThreadID]) else {
+            throw Failure(description: "/archive must send the selected thread ID to app-server")
+        }
+        print("PASS /archive sends the selected thread ID and removes the session from the active sidebar")
+
+        let deleteObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name("local.codexworkbench.deleteThread"), object: nil, queue: .main
+        ) { note in
+            guard let id = note.object as? String else { return }
+            Task { @MainActor in work.deleteThread(id) }
+        }
+        defer { NotificationCenter.default.removeObserver(deleteObserver) }
+        work.newThread()
+        try await wait("A second Codex thread did not start for delete verification") {
+            work.session.canSend && work.session.threadID != archivedThreadID
+        }
+        guard let deletedThreadID = work.session.threadID else {
+            throw Failure(description: "The active Codex thread is missing before delete")
+        }
+        let deleteCompletion = TerminalSkillCompletion()
+        let deleteEditor = NativeComposerInput()
+        deleteEditor.isEditable = true
+        deleteEditor.string = "/delete"
+        deleteEditor.setSelectedRange(NSRange(location: (deleteEditor.string as NSString).length, length: 0))
+        deleteCompletion.update(editor: deleteEditor, session: work.session)
+        guard let deleteCommand = deleteCompletion.matches.first(where: { $0.id == "/delete" }) else {
+            throw Failure(description: "Missing /delete command entry")
+        }
+        deleteCompletion.choose(deleteCommand, session: work.session)
+        guard let confirmDelete = deleteCompletion.matches.first(where: { $0.id == "delete-current-thread" }) else {
+            throw Failure(description: "/delete must require an explicit confirmation action")
+        }
+        deleteCompletion.choose(confirmDelete, session: work.session)
+        try await wait("/delete did not call app-server or remove the thread") {
+            work.sidebarEntries?.contains(where: { $0.id == deletedThreadID }) == false
+                && ((try? String(contentsOf: threadLifecycleRequestsURL, encoding: .utf8))?
+                    .split(whereSeparator: { $0.isNewline }).count ?? 0) >= 2
+        }
+        let deleteRecords = try String(contentsOf: threadLifecycleRequestsURL, encoding: .utf8)
+            .split(whereSeparator: { $0.isNewline })
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        guard let deleteRequest = deleteRecords.last,
+              deleteRequest["method"] as? String == "thread/delete",
+              NSDictionary(dictionary: deleteRequest["params"] as? [String: Any] ?? [:])
+                .isEqual(to: ["threadId": deletedThreadID]) else {
+            throw Failure(description: "/delete must send the confirmed thread ID to app-server")
+        }
+        print("PASS /delete confirms before sending the selected thread ID and removes the session from the sidebar")
     }
+    private static func checkMcpRequests(_ session: Session, project: URL, window: NSWindow,
+                                         tree: () -> [Element]) async throws {
+        let trigger = project.appendingPathComponent("trigger-mcp")
+        let records = project.appendingPathComponent("mcp-replies.jsonl")
+        try Data().write(to: trigger)
+        defer { try? FileManager.default.removeItem(at: trigger) }
+        session.send("request MCP fixture")
+        try await wait("A standalone MCP form must appear even without turnId") {
+            session.mcpElicitationPrompt?.id == "s:fixture-mcp-form"
+                && tree().contains { $0.identifier == "codex-mcp-elicitation-boolean-confirm-false" }
+        }
+        guard let form = session.mcpElicitationPrompt,
+              form.fields.first(where: { $0.name == "tags" })?.options.first?.title == "United States",
+              session.mcpElicitationAnswers["tags"]?.selectedOptions == ["US,CA"],
+              !session.canSubmitMcpElicitation,
+              let no = tree().first(where: { $0.identifier == "codex-mcp-elicitation-boolean-confirm-false" }) else {
+            throw Failure(description: "MCP form must preserve titled array defaults and require an explicit boolean answer")
+        }
+        no.press(window)
+        try await wait("A required boolean must allow an explicit false") { session.canSubmitMcpElicitation }
+        session.setMcpElicitationText(field: "count", value: "9")
+        session.respondToMcpElicitation(action: "accept", for: form.id)
+        guard !session.canSubmitMcpElicitation, session.mcpElicitationPrompt?.id == form.id else {
+            throw Failure(description: "Invalid MCP integer must block submission even when invoked directly")
+        }
+        session.setMcpElicitationText(field: "count", value: "3")
+        session.toggleMcpElicitationOption(field: "tags", value: "EU")
+        session.respondToMcpElicitation(action: "accept", for: form.id)
+        try await wait("The next unresolved MCP URL request should display its browser action") {
+            session.mcpElicitationPrompt?.url?.host == "example.test"
+                && tree().contains { $0.identifier == "codex-mcp-elicitation-url" }
+        }
+        session.respondToMcpElicitation(action: "accept", for: form.id)
+        guard session.mcpElicitationPrompt?.id == "s:fixture-mcp-url",
+              let decline = tree().first(where: { $0.identifier == "codex-mcp-elicitation-decline" }) else {
+            throw Failure(description: "A stale MCP action must never accept the next request")
+        }
+        decline.click(window)
+        try await wait("A queued MCP request should remain actionable after URL rejection") {
+            session.mcpElicitationPrompt?.id == "s:fixture-mcp-cancel"
+        }
+        session.respondToMcpElicitation(action: "cancel", for: "s:fixture-mcp-cancel")
+        try await wait("User verification should present a dedicated confirmation") {
+            session.mcpElicitationPrompt?.mode == "openai/userVerification"
+        }
+        session.respondToMcpElicitation(action: "accept", for: "s:fixture-mcp-verification")
+        try await wait("MCP interactions must finish with an empty queue and a writable session") {
+            session.canSend && session.mcpElicitationPrompt == nil && session.approval == nil
+        }
+        let packets = try String(contentsOf: records, encoding: .utf8).split(whereSeparator: { $0.isNewline })
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        let replies = Dictionary(grouping: packets) { $0["id"] as? String ?? "" }
+        func result(_ id: String) -> [String: Any]? { replies["fixture-mcp-" + id]?.first?["result"] as? [String: Any] }
+        guard packets.count == 7, replies.count == 7, result("form")?["action"] as? String == "accept",
+              let content = result("form")?["content"] as? [String: Any],
+              let flag = content["confirm"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), !flag.boolValue,
+              content["count"] as? Int == 3, content["region"] as? String == "west",
+              content["tags"] as? [String] == ["US,CA", "EU"],
+              result("url")?["action"] as? String == "decline", result("url")?["content"] is NSNull,
+              result("cancel")?["action"] as? String == "cancel", result("cancel")?["content"] is NSNull,
+              result("verification")?["action"] as? String == "accept",
+              (result("verification")?["content"] as? [String: String])?["signature"] == "fixture-signature",
+              !session.messages.contains(where: { $0.text.contains("fixture-signature") }) else {
+            throw Failure(description: "MCP answers must be typed, correctly routed and sent exactly once")
+        }
+        for (id, message) in ["patch": "Legacy patch approval requests are not available in TUI yet.",
+                              "exec": "Legacy command approval requests are not available in TUI yet.",
+                              "attestation": "Attestation generation is not available in TUI."] {
+            guard let error = replies["fixture-mcp-" + id]?.first?["error"] as? [String: Any],
+                  error["code"] as? Int == -32000, error["message"] as? String == message else {
+                throw Failure(description: "Unsupported request \(id) must return the exact CLI error without modern thread/turn fields")
+            }
+        }
+        print("PASS MCP standalone form, typed defaults, URL decline, cancellation, resolution, verification and legacy errors")
+    }
+
     // The test bundle invokes itself as workbench-core. No personal history or provider credentials are used.
     nonisolated private static func serveProject() throws {
         typealias Packet = [String: Any]
@@ -375,16 +964,236 @@ import WebKit
                                       "updatedAt": Date().timeIntervalSince1970, "turns": [], "status": ["type": "idle"]]
         let newThread: Packet = ["id": "21234567-89ab-4cde-8fab-0123456789ab", "name": "New fixture", "cwd": path, "model": "fixture-model",
                                  "turns": [], "status": ["type": "idle"]]
-        while let line = readLine(), let packet = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Packet {
-            guard let id = packet["id"], let method = packet["method"] as? String else { continue }
-            var result: Packet = [:]
-            switch method {
-            case "thread/list": result["data"] = [thread, worktreeThread]
-            case "thread/start": result = ["thread": newThread, "model": "fixture-model"]
-            case "thread/read", "thread/resume": result = ["thread": thread, "model": "fixture-model"]
-            default: break
+        let secondNewThread: Packet = ["id": "31234567-89ab-4cde-8fab-0123456789ab", "name": "Second fixture", "cwd": path, "model": "fixture-model",
+                                       "turns": [], "status": ["type": "idle"]]
+        let settingsRequestURL = project.appendingPathComponent("settings-requests.jsonl")
+        let configRequestURL = project.appendingPathComponent("config-requests.jsonl")
+        let rpcErrorsURL = project.appendingPathComponent("rpc-errors.jsonl")
+        let userInputTriggerURL = project.appendingPathComponent("trigger-user-input")
+        let userInputResponseURL = project.appendingPathComponent("user-input-response.json")
+        let userInputTurnRequestURL = project.appendingPathComponent("user-input-turn-request.json")
+        let threadLifecycleRequestsURL = project.appendingPathComponent("thread-lifecycle-requests.jsonl")
+        let threadStartCountURL = project.appendingPathComponent("thread-start-count.txt")
+        let mcpTriggerURL = project.appendingPathComponent("trigger-mcp")
+        let mcpRepliesURL = project.appendingPathComponent("mcp-replies.jsonl")
+        let mcpTurn = "fixture-turn-mcp"
+        func emit(_ packet: Packet) throws {
+            var encoded = try JSONSerialization.data(withJSONObject: packet)
+            encoded.append(10)
+            FileHandle.standardOutput.write(encoded)
+        }
+        func emitMcpRequests(_ threadID: String) throws {
+            func request(_ id: String, _ fields: Packet) throws {
+                var params = fields
+                params["threadId"] = threadID
+                params["serverName"] = "Test MCP"
+                try emit(["id": "fixture-mcp-" + id, "method": "mcpServer/elicitation/request", "params": params])
             }
-            if method == "thread/resume" {
+            let options = [["const": "US,CA", "title": "United States"], ["const": "EU", "title": "Europe"]]
+            let properties: Packet = [
+                "confirm": ["type": "boolean"],
+                "count": ["type": "integer", "minimum": 1, "maximum": 4, "default": 2],
+                "region": ["type": "string", "oneOf": [["const": "west", "title": "West"]], "default": "west"],
+                "tags": ["type": "array", "items": ["anyOf": options], "minItems": 1, "default": ["US,CA"]]
+            ]
+            try request("form", ["mode": "form", "message": "Configure environment",
+                                 "requestedSchema": ["type": "object", "properties": properties, "required": Array(properties.keys)]])
+            let emptyForm: Packet = ["mode": "openai/form", "message": "Confirm",
+                                     "requestedSchema": ["type": "object", "properties": Packet()], "turnId": mcpTurn]
+            try request("resolved", emptyForm)
+            try emit(["method": "serverRequest/resolved", "params": ["threadId": threadID, "requestId": "fixture-mcp-resolved"]])
+            try request("url", ["mode": "url", "message": "Open link", "url": "https://example.test/auth",
+                                "elicitationId": "url-id", "turnId": NSNull()])
+            try request("cancel", emptyForm)
+            try request("verification", ["mode": "openai/userVerification", "title": "Verify identity",
+                                         "description": "Fixture prompt", "challenge": "YWJj"])
+            for (id, method) in [("patch", "applyPatchApproval"), ("exec", "execCommandApproval"), ("attestation", "attestation/generate")] {
+                try emit(["id": "fixture-mcp-" + id, "method": method, "params": Packet()])
+            }
+        }
+        var experimentalAPINegotiated = false
+        // Mirrors the experimental ThreadSettingsUpdateParams generated by codex-cli 0.177.3.
+        let acceptedSettingsFields: Set<String> = [
+            "threadId", "disabledPluginIds", "cwd", "environments", "approvalPolicy", "approvalsReviewer",
+            "sandboxPolicy", "permissions", "model", "serviceTier", "effort", "summary", "collaborationMode",
+            "multiAgentMode", "personality"
+        ]
+        func nullable(_ value: Any?, matches predicate: (Any) -> Bool) -> Bool {
+            guard let value else { return true }
+            return value is NSNull || predicate(value)
+        }
+        func validCollaborationMode(_ value: Any?) -> Bool {
+            guard let mode = value as? Packet else { return value == nil || value is NSNull }
+            guard let name = mode["mode"] as? String, !name.isEmpty,
+                  let settings = mode["settings"] as? Packet,
+                  let model = settings["model"] as? String, !model.isEmpty else { return false }
+            return nullable(settings["reasoning_effort"], matches: { $0 is String })
+        }
+        func validSettingsParams(_ params: Packet) -> Bool {
+            guard let threadID = params["threadId"] as? String, !threadID.isEmpty,
+                  Set(params.keys).isSubset(of: acceptedSettingsFields),
+                  nullable(params["disabledPluginIds"], matches: { $0 is [String] }),
+                  nullable(params["cwd"], matches: { $0 is String }),
+                  nullable(params["environments"], matches: { $0 is [Any] }),
+                  nullable(params["approvalPolicy"], matches: { $0 is String }),
+                  nullable(params["approvalsReviewer"], matches: { $0 is String }),
+                  nullable(params["sandboxPolicy"], matches: { $0 is Packet }),
+                  nullable(params["permissions"], matches: { $0 is String }),
+                  nullable(params["model"], matches: { $0 is String }),
+                  nullable(params["serviceTier"], matches: { $0 is String }),
+                  nullable(params["effort"], matches: { $0 is String }),
+                  nullable(params["summary"], matches: { $0 is String }),
+                  validCollaborationMode(params["collaborationMode"]),
+                  nullable(params["multiAgentMode"], matches: { $0 is Packet }),
+                  nullable(params["personality"], matches: { $0 is String }) else { return false }
+            return !(params["permissions"] != nil && params["sandboxPolicy"] != nil)
+        }
+        func appendRecord(_ record: Packet, to url: URL) throws {
+            var data = (try? Data(contentsOf: url)) ?? Data()
+            data.append(try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]))
+            data.append(10)
+            try data.write(to: url, options: .atomic)
+        }
+        while let line = readLine(), let packet = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Packet {
+            guard let id = packet["id"] else { continue }
+            guard let method = packet["method"] as? String else {
+                if let requestID = id as? String, requestID.hasPrefix("fixture-mcp-") {
+                    try appendRecord(packet, to: mcpRepliesURL)
+                    if requestID == "fixture-mcp-verification" {
+                        let turn: Packet = ["id": mcpTurn, "status": "completed", "items": []]
+                        try emit(["method": "turn/completed", "params": ["threadId": newThread["id"] as? String ?? "", "turn": turn]])
+                    }
+                    continue
+                }
+                if String(describing: id) == "fixture-user-input" {
+                    try appendRecord(packet, to: userInputResponseURL)
+                    let completed: Packet = ["method": "turn/completed",
+                                             "params": ["threadId": "21234567-89ab-4cde-8fab-0123456789ab",
+                                                         "turn": ["id": "fixture-turn-user-input",
+                                                                  "status": "completed", "items": []]]]
+                    var encodedCompletion = try JSONSerialization.data(withJSONObject: completed)
+                    encodedCompletion.append(10)
+                    FileHandle.standardOutput.write(encodedCompletion)
+                }
+                continue
+            }
+            let params = packet["params"] as? Packet ?? [:]
+            var result: Packet = [:]
+            var rpcError: Packet?
+            switch method {
+            case "initialize":
+                let capabilities = params["capabilities"] as? Packet
+                experimentalAPINegotiated = capabilities?["experimentalApi"] as? Bool == true
+                if !experimentalAPINegotiated {
+                    rpcError = ["code": -32602, "message": "Invalid params"]
+                } else {
+                    result = [
+                        "userAgent": "codex-cli 0.177.3",
+                        "codexHome": ProcessInfo.processInfo.environment["CODEX_HOME"] ?? project.path,
+                        "platformFamily": "unix",
+                        "platformOs": "macos"
+                    ]
+                }
+            case "thread/list": result["data"] = [thread, worktreeThread]
+            case "thread/name/set", "thread/read", "thread/turns/list", "thread/items/list", "thread/unsubscribe": break
+            case "thread/archive", "thread/delete":
+                guard let threadID = params["threadId"] as? String, !threadID.isEmpty else {
+                    rpcError = ["code": -32602, "message": "Invalid params"]
+                    break
+                }
+                try appendRecord(["method": method, "params": params], to: threadLifecycleRequestsURL)
+            case "thread/start", "thread/resume":
+                let record: Packet
+                if method == "thread/start" {
+                    let startCount = (try? String(contentsOf: threadStartCountURL, encoding: .utf8))
+                        .flatMap(Int.init) ?? 0
+                    let nextCount = startCount + 1
+                    try String(nextCount).write(to: threadStartCountURL, atomically: true, encoding: .utf8)
+                    record = nextCount == 1 ? newThread : secondNewThread
+                } else {
+                    record = thread
+                }
+                result = [
+                    "thread": record,
+                    "model": "fixture-model",
+                    "modelProvider": "fixture-provider",
+                    "reasoningEffort": "medium",
+                    "serviceTier": "priority",
+                    "activePermissionProfile": ["id": "fixture-profile"],
+                    "approvalPolicy": "on-request",
+                    "sandbox": "workspace-write",
+                    "sandboxPolicy": ["type": "workspaceWrite"],
+                    "collaborationMode": ["mode": "default", "settings": ["model": "fixture-model"]]
+                ]
+            case "modelProvider/list":
+                result = ["canChangeDefault": true, "defaultProviderId": "fixture-provider", "data": []]
+            case "model/list":
+                result["data"] = [
+                    [
+                        "model": "fixture-model-2",
+                        "displayName": "Fixture Model",
+                        "description": "Fixture model for the composer test",
+                        "hidden": false,
+                        "supportedReasoningEfforts": [
+                            ["reasoningEffort": "low", "description": "Fast response"],
+                            ["reasoningEffort": "medium", "description": "Balanced response"],
+                            ["reasoningEffort": "high", "description": "Deeper reasoning"],
+                            ["reasoningEffort": "xhigh", "description": "Highest standard reasoning"],
+                            ["reasoningEffort": "max", "description": "Maximum reasoning"],
+                            ["reasoningEffort": "ultra", "description": "Ultra reasoning"]
+                        ],
+                        "defaultReasoningEffort": "low",
+                        "serviceTiers": [["id": "priority", "name": "Priority", "description": "Prioritized processing"]]
+                    ],
+                    [
+                        "model": "fixture-model",
+                        "displayName": "Fixture Current",
+                        "description": "Current model for Plan mode checks",
+                        "hidden": false,
+                        "supportedReasoningEfforts": [
+                            ["reasoningEffort": "medium", "description": "Balanced"],
+                            ["reasoningEffort": "low", "description": "Fast response"]
+                        ],
+                        "defaultReasoningEffort": "medium",
+                        "serviceTiers": []
+                    ]
+                ]
+            case "permissionProfile/list":
+                result["data"] = [["id": "fixture-profile", "allowed": true, "description": "Fixture profile"]]
+            case "collaborationMode/list":
+                result["data"] = [["mode": "default", "name": "Default", "description": "Standard execution"],
+                                    ["mode": "plan", "name": "Plan", "description": "Plan before execution"]]
+            case "config/batchWrite":
+                guard let edits = params["edits"] as? [[String: Any]], !edits.isEmpty,
+                      edits.allSatisfy({ $0["keyPath"] is String && $0["mergeStrategy"] as? String == "replace" && $0.keys.contains("value") }) else {
+                    rpcError = ["code": -32602, "message": "Invalid params"]
+                    break
+                }
+                try appendRecord(["method": method, "params": params], to: configRequestURL)
+            case "turn/start":
+                try appendRecord(["method": method, "params": params], to: userInputTurnRequestURL)
+                let turnID = FileManager.default.fileExists(atPath: mcpTriggerURL.path) ? mcpTurn : "fixture-turn-user-input"
+                result = ["turn": ["id": turnID, "status": "inProgress"]]
+            case "userVerification/verify":
+                guard params as? [String: String] == ["title": "Verify identity", "description": "Fixture prompt", "challenge": "YWJj"] else {
+                    rpcError = ["code": -32602, "message": "Invalid params"]
+                    break
+                }
+                result = ["proof": ["credentialId": "fixture-credential", "signature": "fixture-signature"]]
+            case "thread/settings/update":
+                guard experimentalAPINegotiated else {
+                    rpcError = ["code": -32601, "message": "Method not found"]
+                    break
+                }
+                guard validSettingsParams(params) else {
+                    rpcError = ["code": -32602, "message": "Invalid params"]
+                    break
+                }
+                try appendRecord(["method": method, "params": params], to: settingsRequestURL)
+            default:
+                rpcError = ["code": -32601, "message": "Method not found"]
+            }
+            if method == "thread/resume", rpcError == nil {
                 let project = URL(fileURLWithPath: path, isDirectory: true)
                 let hold = project.appendingPathComponent("hold-resume")
                 if FileManager.default.fileExists(atPath: hold.path) {
@@ -396,9 +1205,43 @@ import WebKit
                     }
                 }
             }
-            var answer = try JSONSerialization.data(withJSONObject: ["id": id, "result": result])
+            if let rpcError {
+                try appendRecord(["method": method, "code": rpcError["code"] ?? 0], to: rpcErrorsURL)
+            }
+            var response: Packet = ["id": id]
+            if let rpcError {
+                response["error"] = rpcError
+            } else {
+                response["result"] = result
+            }
+            var answer = try JSONSerialization.data(withJSONObject: response)
             answer.append(10)
             FileHandle.standardOutput.write(answer)
+            if method == "turn/start", FileManager.default.fileExists(atPath: mcpTriggerURL.path) {
+                try emitMcpRequests(params["threadId"] as? String ?? "")
+            } else if method == "turn/start", FileManager.default.fileExists(atPath: userInputTriggerURL.path) {
+                let request: Packet = [
+                    "id": "fixture-user-input",
+                    "method": "item/tool/requestUserInput",
+                    "params": [
+                        "threadId": newThread["id"] as? String ?? "",
+                        "turnId": "fixture-turn-user-input",
+                        "itemId": "fixture-user-input-item",
+                        "isBlocking": true,
+                        "questions": [
+                            ["id": "environment", "header": "Target", "question": "Choose an environment",
+                             "isOther": false, "isSecret": false,
+                             "options": [["label": "Preview", "description": "Temporary environment"],
+                                         ["label": "Production", "description": "Live environment"]]],
+                            ["id": "token", "header": "Credential", "question": "Enter the token",
+                             "isOther": false, "isSecret": true, "options": []]
+                        ]
+                    ]
+                ]
+                var encodedRequest = try JSONSerialization.data(withJSONObject: request)
+                encodedRequest.append(10)
+                FileHandle.standardOutput.write(encodedRequest)
+            }
         }
     }
     nonisolated private static func git(_ directory: URL, _ arguments: String...) throws {
@@ -417,6 +1260,16 @@ import WebKit
         }
     }
     static func main() throws {
+        let modelArgs = CodexTUICommandCatalog.parse("/MODEL --reasoning=high --speed=priority")
+        guard modelArgs == CodexTUICommandCatalog.ParsedCommand(name: "model", arguments: "--reasoning=high --speed=priority", normalizedName: "model", isKnown: true),
+              CodexTUICommandCatalog.parse("/clean")?.normalizedName == "stop",
+              CodexTUICommandCatalog.parse("/remote")?.normalizedName == "rc",
+              CodexTUICommandCatalog.parse("/priority")?.isKnown == false,
+              CodexTUICommandCatalog.parse("/not-a-command")?.isKnown == false,
+              ComposerCatalog.commands.count == 60 else {
+            throw Failure(description: "Codex CLI slash command parsing and release catalog must match 0.177.4")
+        }
+        print("PASS Codex CLI 0.177.4 slash commands parse arguments, aliases and all 60 popup entries")
         if CommandLine.arguments.dropFirst().first == "codex" { try serveProject(); return }
         setbuf(stdout, nil)
         let app = NSApplication.shared
