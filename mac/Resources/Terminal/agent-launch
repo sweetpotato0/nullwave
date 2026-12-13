@@ -7,7 +7,13 @@ set --
 # Only the embedded terminal's invisible OSC title is used for identity. Leave
 # the visible status line and the user's on-disk configuration untouched.
 case "$NULLWAVE_COMMAND" in
-    codex) set -- -c 'tui.terminal_title=["session-id","thread"]' ;;
+    codex)
+        if [ -n "${NULLWAVE_CODEX_RESUME_ID:-}" ]; then
+            set -- -c 'tui.terminal_title=["session-id","thread"]' resume "$NULLWAVE_CODEX_RESUME_ID"
+        else
+            set -- -c 'tui.terminal_title=["session-id","thread"]'
+        fi
+        ;;
 esac
 if [ -n "${NULLWAVE_CLAUDE_ID:-}" ]; then
     set -- "$NULLWAVE_CLAUDE_MODE" "$NULLWAVE_CLAUDE_ID"
@@ -38,5 +44,5 @@ case "$NULLWAVE_COMMAND" in
     agy) exec /bin/sh "${0%/*}/antigravity-launch" "$exe" "${0%/*}" ;;
 esac
 unset NULLWAVE_PROJECT NULLWAVE_EXECUTABLE NULLWAVE_COMMAND NULLWAVE_ALT_COMMAND NULLWAVE_AGENT_RUNNER
-unset NULLWAVE_CLAUDE_PLUGIN NULLWAVE_KIMI_ID NULLWAVE_INITIAL_PROMPT NULLWAVE_CLAUDE_ID NULLWAVE_CLAUDE_MODE NULLWAVE_EXPLICIT_BIN
+unset NULLWAVE_CLAUDE_PLUGIN NULLWAVE_KIMI_ID NULLWAVE_INITIAL_PROMPT NULLWAVE_CLAUDE_ID NULLWAVE_CLAUDE_MODE NULLWAVE_EXPLICIT_BIN NULLWAVE_CODEX_RESUME_ID
 exec "$exe" "$@"

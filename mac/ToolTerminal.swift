@@ -14,12 +14,14 @@ final class ToolTerminal: ObservableObject {
     @Published private(set) var preview = ""
     @Published private(set) var prompts: [String] = []
     @Published private(set) var launchDraft: String?
+    @Published private(set) var codexSessionID: String?
 
     @Published private(set) var badgePhase: SessionPhase = .idle
     private var turnStatus: String?
     var badgeStatus: String { turnStatus ?? statusText }
     private var processStarted: Date?
     private var codexIdentity: String?
+    private var codexIdentityLookup: Task<Void, Never>?
     private var claudeProgramStatus = false
     private var claudeObserver: URL?
     private var antigravity: AntigravityBadge?
@@ -183,6 +185,30 @@ final class ToolTerminal: ObservableObject {
             objectWillChange.send()
             codexIdentity = prefix
             badgeRead = nil
+            codexIdentityLookup?.cancel()
+            if let prefix { resolveCodexSessionID(prefix: prefix) }
+        }
+    }
+
+    private func resolveCodexSessionID(prefix: String) {
+        if let id = UUID(uuidString: prefix) {
+            codexSessionID = id.uuidString.lowercased()
+            return
+        }
+
+        let identity = prefix
+        let project = projectURL
+        let reader = TerminalBadgeReader()
+        codexIdentityLookup = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.isRunning, self.codexIdentity == identity else { return }
+                if let id = await reader.resolveCodexThreadID(prefix: identity, project: project) {
+                    guard !Task.isCancelled, self.isRunning, self.codexIdentity == identity else { return }
+                    self.codexSessionID = id
+                    return
+                }
+                do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+            }
         }
     }
 
@@ -276,16 +302,17 @@ final class ToolTerminal: ObservableObject {
     private var typography = TerminalTypography()
     private var recoveringScreen = false
 
-    init(tool: WorkbenchTool, projectURL: URL, id: UUID = UUID()) {
+    init(tool: WorkbenchTool, projectURL: URL, id: UUID = UUID(), codexSessionID: String? = nil) {
         self.id = id
         self.tool = tool
         self.projectURL = projectURL.standardizedFileURL.resolvingSymlinksInPath()
+        self.codexSessionID = codexSessionID.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() }
     }
 
     func start(initialPrompt: String? = nil, restoring: Bool = false) {
         guard !started, !closed else { return }
         if restoring {
-            statusText = "等待启动"
+            statusText = codexSessionID == nil ? "正在恢复 Codex 会话" : "等待启动"
             return
         }
         started = true
@@ -339,6 +366,7 @@ final class ToolTerminal: ObservableObject {
             env["NULLWAVE_COMMAND"] = tool.commandNames[0]
             env["NULLWAVE_ALT_COMMAND"] = tool.commandNames.dropFirst().first
             env["NULLWAVE_INITIAL_PROMPT"] = argumentPrompt
+            env["NULLWAVE_CODEX_RESUME_ID"] = tool == .codex ? codexSessionID : nil
             if tool == .antigravity {
                 env["NULLWAVE_AGY_TOKEN"] = sessionToken
                 env["NULLWAVE_AGY_PROJECT"] = projectURL.path
@@ -411,6 +439,12 @@ final class ToolTerminal: ObservableObject {
         }
     }
 
+    func restoreCodexSession(_ sessionID: String?) {
+        guard tool == .codex, !closed, !started else { return }
+        codexSessionID = sessionID.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() }
+        start()
+    }
+
     /// Claude uses project-scoped transcripts. Only look up this tab's own UUID.
     private func hasClaudeTranscript() -> Bool {
         let fm = FileManager.default
@@ -458,6 +492,8 @@ final class ToolTerminal: ObservableObject {
         kimiSessionID = nil
         kimiToken = UUID().uuidString + UUID().uuidString
         kimiOutputTail.removeAll()
+        codexIdentityLookup?.cancel()
+        codexIdentityLookup = nil
         codexIdentity = nil
         turnStatus = nil
         badgeRead = nil
@@ -487,6 +523,8 @@ final class ToolTerminal: ObservableObject {
     func close() {
         guard !closed else { return }
         closed = true
+        codexIdentityLookup?.cancel()
+        codexIdentityLookup = nil
         if child > 0 {
             let group = master >= 0 ? tcgetpgrp(master) : -1
             if group > 0 && group != child { kill(-group, SIGHUP) }

@@ -4,6 +4,9 @@ case "$1" in --version|--help) exit 0 ;; esac
 tool=${0##*/}
 session=$2
 plugin=$4
+if [ -n "${TERMINAL_CAPTURE_ARGS:-}" ]; then
+    printf '%s\n' "$@" > "$TERMINAL_CAPTURE_ARGS"
+fi
 printf 'fixture ready\n'
 while IFS= read -r action; do
     case "$tool" in

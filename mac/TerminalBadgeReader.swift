@@ -112,6 +112,86 @@ actor TerminalBadgeReader {
         return prefix
     }
 
+    func resolveCodexThreadID(prefix: String, project: URL) -> String? {
+        let files = (try? FileManager.default.contentsOfDirectory(at: codexHome, includingPropertiesForKeys: nil)) ?? []
+        let databases = files.filter {
+            $0.lastPathComponent.range(of: #"^state_[0-9]+\.sqlite$"#, options: .regularExpression) != nil
+        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
+        guard let database = databases.first else { return nil }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
+            sqlite3_close(db)
+            return nil
+        }
+        defer { sqlite3_close(db) }
+
+        var statement: OpaquePointer?
+        let query = "SELECT id,cwd FROM threads WHERE id GLOB ? LIMIT 2"
+        guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(statement) }
+        let pattern = prefix + "*"
+        guard pattern.withCString({
+            sqlite3_bind_text(statement, 1, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }) == SQLITE_OK,
+              sqlite3_step(statement) == SQLITE_ROW,
+              let rawID = sqlite3_column_text(statement, 0),
+              let rawDirectory = sqlite3_column_text(statement, 1) else { return nil }
+        let id = String(cString: rawID).lowercased()
+        let cwd = URL(fileURLWithPath: String(cString: rawDirectory), isDirectory: true)
+            .standardizedFileURL.resolvingSymlinksInPath()
+        guard UUID(uuidString: id) != nil, sqlite3_step(statement) == SQLITE_DONE else { return nil }
+
+        guard isCodexDirectory(cwd, in: project) else { return nil }
+        return id
+    }
+
+    func latestCodexThreadID(project: URL, in threadIDs: Set<String>) -> String? {
+        guard !threadIDs.isEmpty else { return nil }
+        let files = (try? FileManager.default.contentsOfDirectory(at: codexHome, includingPropertiesForKeys: nil)) ?? []
+        let databases = files.filter {
+            $0.lastPathComponent.range(of: #"^state_[0-9]+\.sqlite$"#, options: .regularExpression) != nil
+        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
+        guard let database = databases.first else { return nil }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
+            sqlite3_close(db)
+            return nil
+        }
+        defer { sqlite3_close(db) }
+
+        var statement: OpaquePointer?
+        let query = "SELECT id,cwd,updated_at FROM threads WHERE source='cli' AND archived=0 ORDER BY updated_at DESC LIMIT 50"
+        guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(statement) }
+
+        var match: String?
+        var newestTimestamp: Int64?
+        var hasNewestTie = false
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let rawID = sqlite3_column_text(statement, 0),
+                  let rawDirectory = sqlite3_column_text(statement, 1) else { continue }
+            let id = String(cString: rawID).lowercased()
+            guard threadIDs.contains(id), UUID(uuidString: id) != nil else { continue }
+            let cwd = URL(fileURLWithPath: String(cString: rawDirectory), isDirectory: true)
+                .standardizedFileURL.resolvingSymlinksInPath()
+            guard isCodexDirectory(cwd, in: project) else { continue }
+            let timestamp = sqlite3_column_int64(statement, 2)
+            if let newestTimestamp {
+                if timestamp == newestTimestamp { hasNewestTie = true }
+                continue
+            }
+            match = id
+            newestTimestamp = timestamp
+        }
+        return hasNewestTie ? nil : match
+    }
+
+    private func isCodexDirectory(_ directory: URL, in project: URL) -> Bool {
+        let projectRoot = project.standardizedFileURL.resolvingSymlinksInPath()
+        let worktreeRoots = (try? WorktreeDevelopment.worktreeRoots(in: projectRoot)) ?? []
+        return ([projectRoot] + worktreeRoots).contains { WorktreeDevelopment.isWithin(directory, root: $0) }
+    }
+
     func claudeEvent(observer: URL, project: URL, initial: String) -> (id: String, state: TerminalTurnState?)? {
         let file = observer.appendingPathComponent("active.json")
         if !FileManager.default.fileExists(atPath: file.path) { return (initial, nil) }

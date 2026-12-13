@@ -4,6 +4,24 @@ import CryptoKit
 
 enum TerminalBadgeTests {
     struct Failure: Error { let message: String }
+
+    private static func git(_ directory: URL, _ arguments: String...) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["--no-optional-locks", "-C", directory.path] + arguments
+        let output = Pipe()
+        let errors = Pipe()
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+        let result = output.fileHandleForReading.readDataToEndOfFile()
+        let problem = errors.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw Failure(message: "git \(arguments.joined(separator: " ")) failed: \(String(decoding: problem.isEmpty ? result : problem, as: UTF8.self))")
+        }
+    }
+
     static func isolateLaunchers(in stage: URL) throws {
         let home = stage.appendingPathComponent("terminal-home")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -80,6 +98,29 @@ enum TerminalBadgeTests {
         print("PASS background Kimi wire turn start and interrupt")
     }
 
+    @MainActor private static func checkCodexResumeLaunch(in project: URL) async throws {
+        let sessionID = "01234567-89ab-7cde-8fab-abcdef123456"
+        let capture = project.appendingPathComponent("codex-resume-arguments")
+        setenv("TERMINAL_CAPTURE_ARGS", capture.path, 1)
+        defer { unsetenv("TERMINAL_CAPTURE_ARGS") }
+
+        let terminal = ToolTerminal(tool: .codex, projectURL: project, codexSessionID: sessionID)
+        precondition(terminal.codexSessionID == sessionID)
+        terminal.start()
+        defer { terminal.close() }
+        let deadline = ProcessInfo.processInfo.systemUptime + 8
+        while !FileManager.default.fileExists(atPath: capture.path) {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                throw Failure(message: "Codex terminal did not launch its saved session")
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let arguments = try String(contentsOf: capture, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
+        precondition(arguments.contains("resume") && arguments.contains(sessionID),
+                     "a restored Codex terminal must pass its original session ID to codex resume")
+        print("PASS Codex terminal restores its saved CLI session ID")
+    }
+
     static func run() async throws {
         let first = "01234567-89ab-7cde-8fab-abcdef123456"
         let second = "21234567-89ab-7cde-8fab-abcdef123456"
@@ -102,6 +143,7 @@ enum TerminalBadgeTests {
         defer { try? fm.removeItem(at: home) }
         let root = home.standardizedFileURL.resolvingSymlinksInPath()
         try await checkLiveActivity(in: root)
+        try await checkCodexResumeLaunch(in: root)
         let codex = home.appendingPathComponent(".codex")
         try fm.createDirectory(at: codex, withIntermediateDirectories: true)
         var db: OpaquePointer?
@@ -110,20 +152,39 @@ enum TerminalBadgeTests {
         func sql(_ value: String) throws {
             guard sqlite3_exec(db, value, nil, nil, nil) == SQLITE_OK else { throw Failure(message: "fixture sqlite") }
         }
-        try sql("CREATE TABLE threads (id TEXT,cwd TEXT,rollout_path TEXT,model TEXT,reasoning_effort TEXT,tokens_used INTEGER,created_at INTEGER,updated_at INTEGER)")
-        for (id,model,total) in [(first,"model-one",222),(second,"model-two",555)] {
-            try sql("INSERT INTO threads VALUES ('\(id)','\(root.path)',NULL,'\(model)','high',\(total),1800000000,1800000001)")
-        }
+        try sql("CREATE TABLE threads (id TEXT,cwd TEXT,rollout_path TEXT,model TEXT,reasoning_effort TEXT,tokens_used INTEGER,created_at INTEGER,updated_at INTEGER,source TEXT,archived INTEGER)")
+        try sql("INSERT INTO threads VALUES ('\(first)','\(root.path)',NULL,'model-one','high',222,1800000000,1800000011,'cli',0)")
+        try sql("INSERT INTO threads VALUES ('\(second)','\(root.path)',NULL,'model-two','high',555,1800000000,1800000010,'vscode',0)")
         let reader = TerminalBadgeReader(environment: [:], home: home)
+        let resolvedID = await reader.resolveCodexThreadID(prefix: prefix, project: root)
+        precondition(resolvedID == first)
+        let latestCLI = await reader.latestCodexThreadID(project: root, in: [first, second])
+        precondition(latestCLI == first)
         let one = await reader.read(tool: .codex, id: prefix, project: root)?.metrics(custom: Data())
         let two = await reader.read(tool: .codex, id: second, project: root)?.metrics(custom: Data())
         precondition(one?.total == 222 && one?.model == "model-one" && one?.effort == "high")
         precondition(two?.total == 555 && two?.model == "model-two")
         let otherProject = await reader.read(tool: .codex, id: prefix, project: root.appendingPathComponent("elsewhere"))
         precondition(otherProject == nil)
-        try sql("INSERT INTO threads VALUES ('\(prefix)0000000','/foreign',NULL,'wrong',NULL,999,1,1)")
+        try sql("INSERT INTO threads VALUES ('\(prefix)0000000','/foreign',NULL,'wrong',NULL,999,1,1,'cli',0)")
         let collision = await reader.read(tool: .codex, id: prefix, project: root)
         precondition(collision == nil)
+
+        let repository = home.appendingPathComponent("codex-project", isDirectory: true)
+        try fm.createDirectory(at: repository, withIntermediateDirectories: true)
+        try git(repository, "init", "--initial-branch=main")
+        try git(repository, "config", "user.name", "Codex terminal test")
+        try git(repository, "config", "user.email", "codex-terminal@example.test")
+        try "base\n".write(to: repository.appendingPathComponent("seed.txt"), atomically: true, encoding: .utf8)
+        try git(repository, "add", "seed.txt")
+        try git(repository, "commit", "-m", "base")
+        let linkedWorktree = home.appendingPathComponent("codex-worktree", isDirectory: true)
+        try git(repository, "worktree", "add", "-b", "feature/cli", linkedWorktree.path)
+        let worktreeID = "31234567-89ab-7cde-8fab-abcdef123456"
+        try sql("INSERT INTO threads VALUES ('\(worktreeID)','\(linkedWorktree.path)',NULL,'worktree-model','high',10,1800000000,1800000012,'cli',0)")
+        let worktreeIdentity = await reader.resolveCodexThreadID(prefix: String(worktreeID.prefix(29)), project: repository)
+        precondition(worktreeIdentity == worktreeID,
+                     "a terminal's Codex identity must resolve when its thread cwd is a linked worktree")
 
         let folder = home.appendingPathComponent(".claude/projects/folder")
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)

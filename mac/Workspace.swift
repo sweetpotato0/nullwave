@@ -156,8 +156,13 @@ final class Workspace: ObservableObject {
     var sidebarEntries: [SidebarEntry]? {
         guard historyIndex != nil || sidebarLoadError != nil else { return nil }
         let live = Dictionary(slots.map { ($0.orderID, $0) }, uniquingKeysWith: { first, _ in first })
+        let terminalThreadIDs = Set(slots.compactMap { slot -> String? in
+            guard slot.terminal?.tool == .codex else { return nil }
+            return slot.terminal?.codexSessionID
+        })
         return sidebarOrder.compactMap { id in
             if let slot = live[id] { return .live(slot) }
+            guard !terminalThreadIDs.contains(id) else { return nil }
             guard !dismissedThreads.contains(id), let row = historyByID[id] else { return nil }
             return .saved(row)
         }
@@ -202,7 +207,8 @@ final class Workspace: ObservableObject {
         let terminals = slots.compactMap { slot -> SavedTerminal? in
             guard !slot.isNativeCodex else { return nil }
             return SavedTerminal(id: slot.id, tool: slot.tool, name: slot.customTitle, sessionID: slot.claude?.sessionID,
-                                 presentation: slot.claude != nil ? .transcript : .console)
+                                 presentation: slot.claude != nil ? .transcript : .console,
+                                 codexSessionID: slot.terminal?.codexSessionID)
         }
         let order = slots.compactMap { $0.isNativeCodex ? $0.nativeID : $0.id.uuidString }
         return SavedProject(path: projectURL.path, threads: ids,
@@ -226,6 +232,7 @@ final class Workspace: ObservableObject {
         }
         var known = Set<String>()
         sidebarOrder = (saved.sidebarOrder ?? legacyOrder).filter { known.insert($0).inserted }
+        let codexTerminals = (saved.terminals ?? []).filter { $0.tool == .codex }
         for spec in saved.terminals ?? [] where !slots.contains(where: { $0.id == spec.id }) {
             if spec.tool == .claude, spec.presentation != .console, let id = spec.sessionID, UUID(uuidString: id) != nil {
                 restoreClaudeTranscript(spec, sessionID: id)
@@ -233,7 +240,20 @@ final class Workspace: ObservableObject {
                 // Restored terminals are live workspace items. Start them as
                 // soon as the project is available so their rows never sit in
                 // a manual "waiting to launch" state.
-                openTerminal(spec.tool, id: spec.id, name: spec.name, select: false, restoring: false)
+                let recoverLegacyCodex = spec.tool == .codex && spec.codexSessionID == nil
+                    && codexTerminals.count == 1 && saved.selectedTerminal == spec.id
+                openTerminal(spec.tool, id: spec.id, name: spec.name, codexSessionID: spec.codexSessionID,
+                             select: false, restoring: recoverLegacyCodex)
+                if recoverLegacyCodex, let terminal = slots.first(where: { $0.id == spec.id })?.terminal,
+                   let projectURL {
+                    let savedThreadIDs = Set(saved.historyIndex?.map(\.id) ?? [])
+                    Task { [weak terminal] in
+                        let sessionID = await Task.detached(priority: .utility) {
+                            await TerminalBadgeReader().latestCodexThreadID(project: projectURL, in: savedThreadIDs)
+                        }.value
+                        terminal?.restoreCodexSession(sessionID)
+                    }
+                }
             }
         }
         if let chosen = saved.selectedTerminal { selectSlot(chosen) }
@@ -350,11 +370,11 @@ final class Workspace: ObservableObject {
     }
 
     @discardableResult
-    func openTerminal(_ tool: WorkbenchTool, id: UUID = UUID(), name: String? = nil, select: Bool = true,
-                      initialPrompt: String? = nil, restoring: Bool = false) -> UUID? {
+    func openTerminal(_ tool: WorkbenchTool, id: UUID = UUID(), name: String? = nil, codexSessionID: String? = nil,
+                      select: Bool = true, initialPrompt: String? = nil, restoring: Bool = false) -> UUID? {
         guard let projectURL else { return nil }
         sequence += 1
-        let terminal = ToolTerminal(tool: tool, projectURL: projectURL, id: id)
+        let terminal = ToolTerminal(tool: tool, projectURL: projectURL, id: id, codexSessionID: codexSessionID)
         let slot = WorkspaceSlot(id: id, session: Session(), target: nil, sequence: sequence,
                                  terminal: terminal, customTitle: name)
         addSlot(slot)

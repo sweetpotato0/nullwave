@@ -571,16 +571,26 @@ enum SidebarLaunchTests {
         try await wait("multi-cwd history query") { present("request-1") }
         try write("release-1")
         try await wait("worktree session indexed or history error") {
-            worktreeHistory.history.contains { $0.id == "sidebar-9000" } || worktreeHistory.sidebarLoadError != nil
+            worktreeHistory.history.contains { $0.id == "90000000-0000-4000-8000-000000009000" }
+                || worktreeHistory.sidebarLoadError != nil
         }
-        let worktreeRow = worktreeHistory.history.first { $0.id == "sidebar-9000" }
+        let worktreeSessionID = "90000000-0000-4000-8000-000000009000"
+        let worktreeRow = worktreeHistory.history.first { $0.id == worktreeSessionID }
         let resolvedRowRoot = worktreeRow?.cwd.flatMap {
             try? WorktreeDevelopment.snapshot(sessionDirectory: URL(fileURLWithPath: $0), project: project)?.root
         }
         let resolvedWorktreeRoot = try? WorktreeDevelopment.snapshot(sessionDirectory: worktree, project: project)?.root
         check(worktreeHistory.sidebarLoadError == nil && worktreeRow?.cwd != nil && resolvedRowRoot == resolvedWorktreeRoot
-              && ids(worktreeHistory)?.contains("sidebar-9000") == true,
+              && ids(worktreeHistory)?.contains(worktreeSessionID) == true,
               "history lookup includes a linked worktree and preserves its session cwd")
+        let terminalID = worktreeHistory.openTerminal(.codex, codexSessionID: worktreeSessionID,
+                                                       select: false, restoring: true)
+        let terminalEntries = ids(worktreeHistory) ?? []
+        check(terminalID.map { terminalEntries.contains($0.uuidString) } == true
+              && !terminalEntries.contains(worktreeSessionID),
+              "a Codex CLI terminal and its indexed conversation share one sidebar row")
+        check(worktreeHistory.savedProject?.terminals?.first(where: { $0.id == terminalID })?.codexSessionID == worktreeSessionID,
+              "Codex CLI session identity is included in saved terminal state")
         try await stop(worktreeHistory)
         if !failures.isEmpty { exit(1) }
     }

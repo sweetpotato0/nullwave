@@ -24,6 +24,7 @@ struct SavedTerminal: Codable, Equatable {
     let name: String?
     var sessionID: String? = nil
     var presentation: Presentation? = nil
+    var codexSessionID: String? = nil
 }
 
 struct SavedShelf: Codable, Equatable {

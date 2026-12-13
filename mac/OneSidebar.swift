@@ -134,9 +134,15 @@ struct OneSidebar: View {
                 switch entry {
                 case .live(let slot):
                     var directories = [slot.workingDirectory].compactMap { $0 }
+                    let cliThread = slot.terminal?.tool == .codex
+                        ? slot.terminal?.codexSessionID.flatMap { id in owner.history.first { $0.id == id } }
+                        : nil
+                    if let terminal = slot.terminal, terminal.tool == .codex { directories.append(terminal.projectURL) }
+                    if let directory = cliThread?.workingDirectory { directories.append(directory) }
                     directories.append(contentsOf: slot.session.relatedWorktreeDirectories)
                     return WorktreeDevelopmentStore.SessionDirectory(
-                        id: entry.id, directories: directories, rolloutPath: slot.threadSummary?.rolloutPath,
+                        id: entry.id, directories: directories,
+                        rolloutPath: cliThread?.rolloutPath ?? slot.threadSummary?.rolloutPath,
                         revision: slot.session.worktreeScanRevision
                     )
                 case .saved(let thread):
@@ -175,7 +181,10 @@ struct OneSidebar: View {
         return (owner.sidebarEntries ?? []).map { entry in
             switch entry {
             case .live(let slot):
-                let model = slot.claude?.model ?? slot.session.model ?? slot.threadSummary?.model ?? slot.tool.title
+                let cliThread = slot.terminal?.tool == .codex
+                    ? slot.terminal?.codexSessionID.flatMap { id in owner.history.first { $0.id == id } }
+                    : nil
+                let model = slot.claude?.model ?? slot.session.model ?? slot.threadSummary?.model ?? cliThread?.model ?? slot.tool.title
                 let nativeDate = slot.threadSummary?.updatedAt
                 let phase = slot.phase
                 let statusColor: Color
@@ -184,9 +193,10 @@ struct OneSidebar: View {
                 case .waiting, .failed: statusColor = NWInk.amber
                 case .readOnly, .connecting, .idle: statusColor = NWInk.muted
                 }
+                let title = cliThread.flatMap { $0.title.isEmpty ? nil : $0.title } ?? slot.title
                 return SidebarSessionItem(
-                    entry: entry, id: entry.id, title: slot.title, tool: slot.tool, presentation: CodexPresentation(slot: slot),
-                    model: model, date: slot.claude?.lastUpdatedAt ?? nativeDate ?? slot.terminal?.createdAt,
+                    entry: entry, id: entry.id, title: title, tool: slot.tool, presentation: CodexPresentation(slot: slot),
+                    model: model, date: slot.claude?.lastUpdatedAt ?? nativeDate ?? cliThread?.updatedAt ?? slot.terminal?.createdAt,
                     state: slot.activityStatusText, phase: phase, statusColor: statusColor, selected: selectedID == entry.id
                 )
             case .saved(let thread):

@@ -16,7 +16,7 @@ event_lock = threading.Lock()
 
 def row(index, cwd=project):
     return {
-        "id": f"sidebar-{index}",
+        "id": "90000000-0000-4000-8000-000000009000" if index == 9000 else f"sidebar-{index}",
         "name": f"Session {index}",
         "cwd": str(cwd),
         "model": "fixture-model",
