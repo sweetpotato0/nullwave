@@ -185,8 +185,9 @@ enum WorktreeDevelopment {
         try? file.seek(toOffset: start)
         guard let scan = recordedCommands(from: file, offset: start) else { return nil }
         let directories = scan.commands.flatMap { command in
-            self.directories(fromCommand: command.command,
-                             workingDirectory: command.workingDirectory ?? defaultWorkingDirectory)
+            let workingDirectory = command.workingDirectory ?? defaultWorkingDirectory
+            return (workingDirectory.map { [canonical($0)] } ?? [])
+                + self.directories(fromCommand: command.command, workingDirectory: workingDirectory)
         }
         let earlier = isAppend ? previous?.directories ?? [] : []
         return RolloutCacheEntry(size: identity.size, modified: identity.modified, offset: scan.offset,

@@ -28,6 +28,7 @@ struct WorktreeDevelopmentTests {
         let repository = temporaryRoot.appendingPathComponent("project", isDirectory: true)
         let worktree = temporaryRoot.appendingPathComponent("project-worktree", isDirectory: true)
         let historyWorktree = temporaryRoot.appendingPathComponent("project-worktree-history", isDirectory: true)
+        let codexManagedWorktree = temporaryRoot.appendingPathComponent("codex-managed-worktree", isDirectory: true)
         let unrelated = temporaryRoot.appendingPathComponent("unrelated", isDirectory: true)
         try fileManager.createDirectory(at: temporaryRoot, withIntermediateDirectories: true)
         defer { try? fileManager.removeItem(at: temporaryRoot) }
@@ -52,6 +53,9 @@ struct WorktreeDevelopmentTests {
 
         _ = try git(repository, "worktree", "add", "-b", "feature/history", historyWorktree.path)
         try "uncommitted\n".write(to: historyWorktree.appendingPathComponent("history.txt"), atomically: true,
+                                    encoding: .utf8)
+        _ = try git(repository, "worktree", "add", "-b", "feature/codex-managed", codexManagedWorktree.path)
+        try "uncommitted\n".write(to: codexManagedWorktree.appendingPathComponent("codex-note.txt"), atomically: true,
                                     encoding: .utf8)
         let rolloutPath = temporaryRoot.appendingPathComponent("rollout.jsonl")
         let recordedToolCall = #"text(await tools.exec_command({cmd:"git worktree add -b feature/history ../project-worktree-history main"}))"#
@@ -97,6 +101,27 @@ struct WorktreeDevelopmentTests {
                      "Codex command execution events should recover a variable-based worktree path")
         print("PASS recovers a worktree from Codex CommandExecution history")
 
+        let managedWorktreeEvent: [String: Any] = [
+            "type": "event_msg",
+            "payload": [
+                "type": "item_completed",
+                "item": [
+                    "type": "CommandExecution",
+                    "command": ["/bin/zsh", "-lc", "git switch -c codex-test-doc-20261213 && git status --short"],
+                    "cwd": codexManagedWorktree.absoluteString
+                ]
+            ]
+        ]
+        let managedWorktreeData = try JSONSerialization.data(withJSONObject: managedWorktreeEvent)
+        let managedWorktreeRolloutPath = temporaryRoot.appendingPathComponent("codex-managed-rollout.jsonl")
+        try (managedWorktreeData + Data([10])).write(to: managedWorktreeRolloutPath)
+        let managedWorktreeRoots = WorktreeDevelopment.directories(fromRolloutPath: managedWorktreeRolloutPath.path,
+                                                                    project: repository,
+                                                                    defaultWorkingDirectory: repository)
+        precondition(managedWorktreeRoots == [codexManagedWorktree.standardizedFileURL],
+                     "a CLI session should associate with its linked worktree from command cwd even without a worktree add command")
+        print("PASS recovers a Codex CLI worktree from command working directories")
+
         let historyRoots = WorktreeDevelopment.directories(fromRolloutPath: rolloutPath.path, project: repository,
                                                             defaultWorkingDirectory: repository)
         precondition(historyRoots == [historyWorktree.standardizedFileURL],
@@ -106,12 +131,18 @@ struct WorktreeDevelopmentTests {
         let store = WorktreeDevelopmentStore()
         await store.refresh([WorktreeDevelopmentStore.ScanRequest(project: repository, sessions: [
             WorktreeDevelopmentStore.SessionDirectory(id: "history-session", directories: [repository],
-                                                      rolloutPath: commandExecutionRolloutPath.path, revision: 0)
+                                                      rolloutPath: commandExecutionRolloutPath.path, revision: 0),
+            WorktreeDevelopmentStore.SessionDirectory(id: "cli-session", directories: [repository],
+                                                      rolloutPath: managedWorktreeRolloutPath.path, revision: 0)
         ])])
         precondition(store.snapshot(for: "history-session")?.root == historyWorktree.standardizedFileURL
                      && store.snapshot(for: "history-session")?.shouldShowFolder == true,
                      "a session at the project root should show the folder for its dirty worktree")
         print("PASS shows a dirty worktree beside its originating session")
+        precondition(store.snapshot(for: "cli-session")?.root == codexManagedWorktree.standardizedFileURL
+                     && store.snapshot(for: "cli-session")?.shouldShowFolder == true,
+                     "a Codex CLI history row at the project root should show the folder for its active linked worktree")
+        print("PASS shows a dirty Codex CLI worktree beside its originating session")
 
 
         let nested = worktree.appendingPathComponent("nested", isDirectory: true)
