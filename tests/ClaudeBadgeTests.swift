@@ -28,12 +28,17 @@ enum ClaudeBadgeTests {
         ledger.consume(result)
         numbers = ledger.badgeMetrics(customPricing: Data())
         precondition(numbers.total == 28 && numbers.window == 200000 && numbers.reportedCost && numbers.cost.usd == 0.017)
+        let relayedReportedCost = ledger.badgeMetrics(customPricing: Data(), sub2APIMultiplier: 2.5)
+        precondition(relayedReportedCost.cost.usd == 0.0425 && relayedReportedCost.sub2APIMultiplier == 2.5)
+        precondition(relayedReportedCost.costSourceTitle == "花费 · 中转估算")
 
         ledger.beginTurn(at: Date())
         ledger.consume(["type": "assistant", "message": ["id": "msg-next", "model": model, "usage": ["input_tokens": 3, "output_tokens": 2]]])
         ledger.consume(["type": "cost-state", "totalCostUSD": 0.017, "modelUsage": result["modelUsage"]!])
         numbers = ledger.badgeMetrics(customPricing: Data())
         precondition(numbers.total == 33 && !numbers.reportedCost && numbers.cost.usd > 0.017)
+        let relayedEstimate = ledger.badgeMetrics(customPricing: Data(), sub2APIMultiplier: 2.5)
+        precondition(abs(relayedEstimate.cost.usd - numbers.cost.usd * 2.5) < 1e-12)
         ledger.consume(["type": "result", "subtype": "error_during_execution", "is_error": true, "total_cost_usd": 0,
                         "modelUsage": [:], "usage": ["input_tokens": 0, "output_tokens": 0]])
         precondition(ledger.badgeMetrics(customPricing: Data()).total == 33)
@@ -49,6 +54,8 @@ enum ClaudeBadgeTests {
         let customPricing = try JSONEncoder().encode(["local-proxy": ModelRate(1, 2, 0.1, 1.5)])
         let estimated = customOnly.badgeMetrics(customPricing: customPricing)
         precondition(!estimated.cost.missing && abs(estimated.cost.usd - 18.5e-6) < 1e-12)
+        let customRelayRate = customOnly.badgeMetrics(customPricing: customPricing, sub2APIMultiplier: 7)
+        precondition(customRelayRate.cost.usd == estimated.cost.usd && customRelayRate.sub2APIMultiplier == 7)
 
         var mixed = ClaudeUsageLedger()
         mixed.consume(row)

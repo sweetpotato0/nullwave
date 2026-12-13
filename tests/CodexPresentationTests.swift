@@ -775,16 +775,11 @@ import WebKit
         let previousSelection = work.selectedID
         try await wait("Worktree session did not appear") { worktreeCard() != nil }
         guard let card = worktreeCard() else { throw Failure(description: "Missing Worktree session row") }
-        click(atScreenPoint: CGPoint(x: card.rect.maxX + 8, y: card.rect.midY))
-        do {
-            try await wait("Worktree folder click did not open its file view") {
-                tree().contains { $0.identifier == "worktree-files-read-only" }
-            }
-        } catch {
-            click(atScreenPoint: CGPoint(x: card.rect.maxX - 8, y: card.rect.midY))
-            try await wait("Worktree folder click did not open its file view") {
-                tree().contains { $0.identifier == "worktree-files-read-only" }
-            }
+        // The full row is exposed as one accessibility element. The file action is centered
+        // in the trailing 42 pt accessory after the session button.
+        click(atScreenPoint: CGPoint(x: card.rect.maxX + 21, y: card.rect.midY))
+        try await wait("Worktree folder click did not open its file view") {
+            tree().contains { $0.identifier == "worktree-files-read-only" }
         }
         try await wait("Worktree file tree did not load") { fileRowButton("worktree-file.txt") != nil }
         guard work.selectedID == previousSelection,

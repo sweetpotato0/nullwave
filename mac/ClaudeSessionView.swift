@@ -68,12 +68,6 @@ struct ClaudeSessionView: View {
             }.padding(.horizontal, 8).fixedSize(horizontal: false, vertical: true)
             .background(OneStyle.ink(0x152119), in: RoundedRectangle(cornerRadius: 11))
             .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(orange.opacity(0.18)))
-            HStack(spacing: 7) {
-                Text(verbatim: session.model ?? "Claude Code").foregroundStyle(orange)
-                Text("·")
-                Text(verbatim: session.badgeStatusText)
-            }.font(typography.font(size: fontSize * 0.79)).foregroundStyle(quiet).padding(.horizontal, 8)
-                .padding(.vertical, 6)
         }
         .font(typography.font(size: fontSize))
         .lineSpacing(typography.lineSpacing(size: fontSize))

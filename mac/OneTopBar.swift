@@ -3,6 +3,7 @@ import SwiftUI
 struct OneTopBar: View {
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var workspace: Workspace
+    @ObservedObject var sub2APIBilling = Sub2APIBillingMonitor.shared
     let sidebar: Bool
     let overviewOpen: Bool
     let usageOpen: Bool
@@ -41,8 +42,9 @@ struct OneTopBar: View {
 
     @ViewBuilder private var session: some View {
         if let slot = workspace.selectedSlot {
-            WorkspaceSessionBadge(slot: slot, actions: SessionBadgeActions(onDashboard: onDashboard,
-                                                                          onPrompts: onPrompts, onHandoff: onHandoff))
+            WorkspaceSessionBadge(slot: slot, sub2APIBilling: sub2APIBilling,
+                                  actions: SessionBadgeActions(onDashboard: onDashboard,
+                                                              onPrompts: onPrompts, onHandoff: onHandoff))
         } else {
             HStack(spacing: 5) {
                 NullwaveMark().frame(width: 22, height: 22)

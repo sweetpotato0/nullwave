@@ -43,8 +43,10 @@ final class ToolTerminal: ObservableObject {
     private var badgeRead: TerminalBadgeReport?
     private var badgeReader = TerminalBadgeReader()
 
-    func badgeMetrics(customPricing: Data) -> SessionBadgeMetrics {
-        var metrics = antigravity?.metrics ?? badgeRead?.metrics(custom: customPricing) ?? SessionBadgeMetrics()
+    func badgeMetrics(customPricing: Data, sub2APIMultiplier: Double? = nil) -> SessionBadgeMetrics {
+        let multiplier = tool == .claude ? sub2APIMultiplier : nil
+        var metrics = antigravity?.metrics ?? badgeRead?.metrics(custom: customPricing,
+                                                                 sub2APIMultiplier: multiplier) ?? SessionBadgeMetrics()
         if metrics.started == nil { metrics.started = processStarted }
         return metrics
     }

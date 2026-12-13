@@ -221,7 +221,7 @@ struct ClaudeUsageLedger {
         return result
     }
 
-    func badgeMetrics(customPricing: Data) -> SessionBadgeMetrics {
+    func badgeMetrics(customPricing: Data, sub2APIMultiplier: Double? = nil) -> SessionBadgeMetrics {
         var metrics = SessionBadgeMetrics()
         metrics.model = model
         metrics.effort = effort
@@ -231,24 +231,32 @@ struct ClaudeUsageLedger {
         let counts = totals()
         if !counts.isEmpty { metrics.total = counts.values.reduce(0) { $0 + $1.total } }
         let pricing = OnePricing(custom: customPricing)
-        if let usd = reportedUSD {
-            metrics.cost.add(usd)
+        let repricesSession = counts.keys.contains { pricing.overrides[$0]?.isValid == true }
+        if let usd = reportedUSD, !repricesSession {
+            let adjusted = sub2APIMultiplier.map { usd * $0 } ?? usd
+            metrics.cost.add(adjusted)
             metrics.cost.missing = reportedIncomplete
             metrics.reportedCost = true
         }
         for (name, total) in counts {
-            let tokens = total - (costBaseline[name] ?? Tokens())
+            let tokens = repricesSession ? total : total - (costBaseline[name] ?? Tokens())
             guard tokens.total > 0 else { continue }
-            metrics.reportedCost = false
+            if !repricesSession { metrics.reportedCost = false }
             let custom = pricing.overrides[name].flatMap { $0.isValid ? $0 : nil }
-            let rate = custom ?? Self.standardRate(name)
-            metrics.cost.add(rate.map {
+            let rate = pricing.rate(for: name)
+            let estimated = rate.map {
                 let hourRate = custom == nil ? $0.input * 2 : $0.written
                 return (Double(tokens.regular) * $0.input + Double(tokens.cached) * $0.cached
                     + Double(tokens.written - tokens.hourWrites) * $0.written + Double(tokens.hourWrites) * hourRate
                     + Double(tokens.output) * $0.output) / 1_000_000
-            })
+            }
+            let finalRateEstimate = estimated.map { value in
+                guard custom == nil, let sub2APIMultiplier else { return value }
+                return value * sub2APIMultiplier
+            }
+            metrics.cost.add(finalRateEstimate)
         }
+        metrics.sub2APIMultiplier = sub2APIMultiplier
         return metrics
     }
 

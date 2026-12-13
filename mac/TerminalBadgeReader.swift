@@ -44,9 +44,10 @@ struct TerminalBadgeReport {
         return turn.state
     }
 
-    func metrics(custom: Data) -> SessionBadgeMetrics {
+    func metrics(custom: Data, sub2APIMultiplier: Double? = nil) -> SessionBadgeMetrics {
         switch source {
-        case .claude(let ledger): return ledger.badgeMetrics(customPricing: custom)
+        case .claude(let ledger):
+            return ledger.badgeMetrics(customPricing: custom, sub2APIMultiplier: sub2APIMultiplier)
         case .kimi(let metrics): return metrics
         case .codex(let thread, let indexedTotal, let effort, let log):
             var metrics = SessionBadgeMetrics()

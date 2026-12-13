@@ -215,6 +215,7 @@ private struct TitleDrag: NSViewRepresentable {
 private struct Desktop: View {
     @StateObject private var shelf = Self.launchShelf()
     @StateObject private var changes = GitChanges()
+    @StateObject private var sub2APIBilling = Sub2APIBillingMonitor.shared
     @AppStorage("oneRestore") private var restore = true
     @AppStorage("oneTheme") private var theme = "Phosphor"
     @AppStorage("oneBackdrop") private var backdrop = "纯净深色"
@@ -255,7 +256,7 @@ private struct Desktop: View {
             ZStack {
                 OneStyle.background(theme)
                 VStack(spacing: 0) {
-                    OneTopBar(shelf: shelf, workspace: workspace, sidebar: sidebar,
+                    OneTopBar(shelf: shelf, workspace: workspace, sub2APIBilling: sub2APIBilling, sidebar: sidebar,
                               overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
                               onPrompts: { show(.prompts) }, onHandoff: openHandoff,
                               onDashboard: { navigate(.dashboard) }, run: run)

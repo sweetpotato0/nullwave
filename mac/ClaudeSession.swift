@@ -21,7 +21,9 @@ final class ClaudeSession: ObservableObject {
     @Published private(set) var messages: [SessionMessage] = []
     private var ledger = ClaudeUsageLedger()
     var model: String? { ledger.model }
-    func badgeMetrics(customPricing: Data) -> SessionBadgeMetrics { ledger.badgeMetrics(customPricing: customPricing) }
+    func badgeMetrics(customPricing: Data, sub2APIMultiplier: Double? = nil) -> SessionBadgeMetrics {
+        ledger.badgeMetrics(customPricing: customPricing, sub2APIMultiplier: sub2APIMultiplier)
+    }
     @Published private(set) var isRunning = false
     @Published private(set) var loading = false
     @Published private(set) var runningSince: Date?

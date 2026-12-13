@@ -98,8 +98,17 @@ struct SessionBadgeMetrics {
     var started: Date?
     var cost = UsageCost()
     var reportedCost = false
+    var sub2APIMultiplier: Double?
+
+    var costSourceTitle: String {
+        sub2APIMultiplier == nil ? (reportedCost ? "花费 · CLI 估算" : "花费") : "花费 · 中转估算"
+    }
 
     var costDetail: String {
+        if let sub2APIMultiplier {
+            let multiplier = String(format: "%.3g", locale: Locale(identifier: "en_US_POSIX"), sub2APIMultiplier)
+            return "当前 Sub2API Token 倍率 ×\(multiplier)。未设置自定义费率的部分按此倍率折算，自定义模型费率按最终中转价格计算。此金额是会话估算，不是 Sub2API 账单明细。"
+        }
         guard reportedCost else { return cost.detail }
         return cost.missing ? "CLI 报告的部分用量估算 · USD" : "CLI 报告的费用估算 · USD"
     }
@@ -237,19 +246,25 @@ struct SessionBadgeActions {
 
 struct WorkspaceSessionBadge: View {
     let slot: WorkspaceSlot
+    @ObservedObject var sub2APIBilling = Sub2APIBillingMonitor.shared
     let actions: SessionBadgeActions
     @AppStorage(OnePricing.preferenceKey) private var pricing = Data()
 
     var body: some View {
         Group {
             if let terminal = slot.terminal {
-                TerminalUsageBadge(terminal: terminal, pricing: $pricing, actions: actions)
+                TerminalUsageBadge(terminal: terminal, pricing: $pricing, sub2APIBilling: sub2APIBilling, actions: actions)
             } else if let claude = slot.claude {
-                ClaudeUsageBadge(session: claude, pricing: $pricing, actions: actions)
+                ClaudeUsageBadge(session: claude, pricing: $pricing, sub2APIBilling: sub2APIBilling, actions: actions)
             } else {
                 CodexUsageBadge(session: slot.session, pricing: $pricing, actions: actions)
             }
-        }.id(slot.id)
+        }
+        .id(slot.id)
+        .task(id: slot.id) {
+            guard slot.tool == .claude else { return }
+            await sub2APIBilling.monitor()
+        }
     }
 }
 
@@ -286,11 +301,13 @@ private struct CodexUsageBadge: View {
 private struct ClaudeUsageBadge: View {
     @ObservedObject var session: ClaudeSession
     @Binding var pricing: Data
+    @ObservedObject var sub2APIBilling: Sub2APIBillingMonitor
     let actions: SessionBadgeActions
     @State private var visible = false
 
     var body: some View {
-        let metrics = session.badgeMetrics(customPricing: pricing)
+        let metrics = session.badgeMetrics(customPricing: pricing,
+                                           sub2APIMultiplier: sub2APIBilling.effectiveRateMultiplier)
         SessionStatusCapsule(tool: .claude, title: metrics.model ?? "Claude Code", source: "Claude Code",
                              phase: session.phase, status: session.badgeStatusText, numbers: metrics,
                              prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
@@ -302,11 +319,13 @@ private struct ClaudeUsageBadge: View {
 private struct TerminalUsageBadge: View {
     @ObservedObject var terminal: ToolTerminal
     @Binding var pricing: Data
+    @ObservedObject var sub2APIBilling: Sub2APIBillingMonitor
     let actions: SessionBadgeActions
     @State private var visible = false
 
     var body: some View {
-        let metrics = terminal.badgeMetrics(customPricing: pricing)
+        let metrics = terminal.badgeMetrics(customPricing: pricing,
+                                            sub2APIMultiplier: sub2APIBilling.effectiveRateMultiplier)
         let name = terminal.tool == .shell ? terminal.shellName : terminal.tool.title
         let source = terminal.tool == .shell ? "Shell" : terminal.tool.title + " CLI"
         SessionStatusCapsule(tool: terminal.tool, title: metrics.model ?? name, source: source,
@@ -348,10 +367,7 @@ private struct SessionStatusCapsule: View {
         }
     }
 
-    private var costText: String? {
-        guard nativeCodex || numbers.cost.priced > 0 else { return nil }
-        return numbers.cost.label
-    }
+    private var costText: String { numbers.cost.label }
 
     var body: some View {
         Button { visible.toggle() } label: {
@@ -367,14 +383,10 @@ private struct SessionStatusCapsule: View {
                         .fixedSize()
                 }
                 Rectangle().fill(CardInk.muted.opacity(0.24)).frame(width: 1, height: 15)
-                if nativeCodex || numbers.total != nil {
-                    Text(verbatim: SessionBadgeMetrics.compact(numbers.total)).foregroundStyle(CardInk.amber).fixedSize()
-                    Text("·").foregroundStyle(CardInk.muted)
-                }
-                if let costText {
-                    Text(verbatim: costText).foregroundStyle(CardInk.pink).fixedSize()
-                    Text("·").foregroundStyle(CardInk.muted)
-                }
+                Text(verbatim: SessionBadgeMetrics.compact(numbers.total)).foregroundStyle(CardInk.amber).fixedSize()
+                Text("·").foregroundStyle(CardInk.muted)
+                Text(verbatim: costText).foregroundStyle(CardInk.pink).fixedSize()
+                Text("·").foregroundStyle(CardInk.muted)
                 Text(verbatim: status).foregroundStyle(tint).lineLimit(1)
             }
             .lineLimit(1).font(.system(size: 12, weight: .semibold, design: .monospaced))
@@ -392,7 +404,7 @@ private struct SessionStatusCapsule: View {
             }
             .contentShape(Rectangle())
         }
-        .help(contextLabel ?? "查看会话详情")
+        .help(([numbers.costDetail, contextLabel].compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: " · "))
         .buttonStyle(.plain).accessibilityLabel(tool == .shell ? "终端状态详情" : "会话状态与用量详情")
         .accessibilityIdentifier("session-status-badge")
         .accessibilityValue([title, numbers.effort, numbers.total.map { SessionBadgeMetrics.compact($0) }, costText, status, contextLabel]
@@ -486,18 +498,24 @@ private struct OneUsageCard: View {
             Divider()
             if showsUsage {
                 HStack(spacing: 0) {
-                    if numbers.reportedCost {
-                        hero("花费 · CLI 估算", numbers.cost.label, CardInk.pink).help(numbers.costDetail)
-                    } else if (tool == .codex || tool == .claude) && (nativeCodex || numbers.model != nil) {
-                        Button { editing = true } label: { hero("花费", numbers.cost.label, CardInk.pink) }
+                    let canEditRate = (tool == .codex || tool == .claude) && (nativeCodex || numbers.model != nil)
+                    if numbers.reportedCost && !canEditRate {
+                        hero(numbers.costSourceTitle, numbers.cost.label, CardInk.pink).help(numbers.costDetail)
+                    } else if canEditRate {
+                        Button { editing = true } label: {
+                            hero(numbers.costSourceTitle, numbers.cost.label, CardInk.pink)
+                        }
                             .buttonStyle(.plain).help(numbers.costDetail + "。点击查看或设置模型费率")
                             .accessibilityLabel("花费与模型费率").accessibilityValue(numbers.cost.label)
                             .disabled(numbers.model == nil)
                             .popover(isPresented: $editing) {
-                                if let model = numbers.model { RateEditor(model: model, data: $data, close: { editing = false }) }
+                                if let model = numbers.model {
+                                    RateEditor(model: model, data: $data, sub2APIMultiplier: numbers.sub2APIMultiplier,
+                                               close: { editing = false })
+                                }
                             }
                     } else if numbers.cost.priced > 0 {
-                        hero("费用估算", numbers.cost.label, CardInk.pink).help(numbers.costDetail)
+                        hero(numbers.costSourceTitle, numbers.cost.label, CardInk.pink).help(numbers.costDetail)
                     }
                     if nativeCodex || numbers.total != nil { hero("Tokens", SessionBadgeMetrics.compact(numbers.total), CardInk.amber) }
                 }.frame(height: 76)
@@ -619,13 +637,17 @@ private struct OneUsageCard: View {
 private struct RateEditor: View {
     let model: String
     @Binding var data: Data
+    let sub2APIMultiplier: Double?
     let close: () -> Void
     @State private var inputs: [String] = []
     private let labels = ["输入", "输出", "读缓存", "写缓存"]
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             Text(model + " · 模型费率").bold()
-            Text("USD / 百万 Tokens · API 等值估算").font(.caption).foregroundColor(.secondary)
+            Text(sub2APIMultiplier == nil
+                 ? "USD / 百万 Tokens · API 等值估算"
+                 : "USD / 百万 Tokens · 自定义费率视为最终中转价")
+                .font(.caption).foregroundColor(.secondary)
             if inputs.count == 4 {
                 ForEach(labels.indices, id: \.self) { i in
                     HStack {
