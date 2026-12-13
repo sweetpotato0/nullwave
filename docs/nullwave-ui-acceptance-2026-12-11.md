@@ -540,7 +540,7 @@ swiftc mac/TranscriptFileLink.swift tests/TranscriptFileLinkTests.swift -o /tmp/
 
 ## 43. 新建项目的启动工具与资源占用
 
-新建与打开已有项目已通过真实窗口验收。六项工具的安装状态、选择、悬停提示及键盘行为，以及会话恢复、文件浏览、Git 刷新和后台采样的同机对照，见[性能与新建项目验收](performance-audit-2026-12-12.md)。
+新建与打开已有项目已通过真实窗口验收。七个启动选项（含 Codex 工作台与 Codex CLI）的安装状态、选择、悬停提示、键盘行为和 CLI 启动路径，以及会话恢复、文件浏览、Git 刷新和后台采样的同机对照，见[性能与新建项目验收](performance-audit-2026-12-12.md)。
 
 ## 44. 资源弹窗、硬件状态与进程排行
 

@@ -499,7 +499,8 @@ private struct Desktop: View {
                     Spacer(minLength: 0)
                 }.padding(.top, min(83, max(12, size.height - 458)))
             case .newProject:
-                ProjectLauncher(project: workspace.projectURL, choose: pickProject,
+                ProjectLauncher(project: workspace.projectURL,
+                                choose: { chooseProject(starting: $0) },
                                 create: createProject, close: { layer = nil })
                     .padding(20)
             case .prompts, .wheel, .sessionMenu: EmptyView()
@@ -793,11 +794,27 @@ private struct Desktop: View {
         else { openInTerminal(tool, in: workspace) }
     }
 
-    private func createProject(named name: String, in parent: URL, starting tool: WorkbenchTool?) -> String? {
+    private func chooseProject(starting option: ProjectStartOption?) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
+        panel.directoryURL = workspace.projectURL; panel.prompt = "打开项目"
+        if panel.runModal() == .OK, let url = panel.url {
+            openProject(url, starting: option)
+        }
+    }
+
+    private func openProject(_ url: URL, starting option: ProjectStartOption?) {
+        openProject(url)
+        guard let option, workspace.projectURL == url.standardizedFileURL.resolvingSymlinksInPath() else { return }
+        if option == .codexWorkbench { startThread() }
+        else { openInTerminal(option.tool, in: workspace) }
+    }
+
+    private func createProject(named name: String, in parent: URL, starting option: ProjectStartOption?) -> String? {
         let folder = parent.appendingPathComponent(name, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-            openProject(folder, starting: tool)
+            openProject(folder, starting: option)
             return nil
         } catch { return error.localizedDescription }
     }
@@ -1032,18 +1049,62 @@ private struct PaletteSearch: NSViewRepresentable {
     }
 }
 
+private enum ProjectStartOption: String, CaseIterable, Identifiable {
+    case codexWorkbench, codexCLI, shell, claude, kimi, grok, antigravity
+
+    var id: String { rawValue }
+
+    static func defaultOption(for tool: WorkbenchTool) -> ProjectStartOption {
+        switch tool {
+        case .codex: return .codexWorkbench
+        case .shell: return .shell
+        case .claude: return .claude
+        case .kimi: return .kimi
+        case .grok: return .grok
+        case .antigravity: return .antigravity
+        }
+    }
+
+    var tool: WorkbenchTool {
+        switch self {
+        case .codexWorkbench, .codexCLI: return .codex
+        case .claude: return .claude
+        case .shell: return .shell
+        case .kimi: return .kimi
+        case .grok: return .grok
+        case .antigravity: return .antigravity
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .codexWorkbench: return CodexPresentation.workbench.label
+        case .codexCLI: return CodexPresentation.cli.label
+        default: return tool.title
+        }
+    }
+
+    var tint: Color? {
+        switch self {
+        case .codexWorkbench: return CodexPresentation.workbench.tint
+        case .codexCLI: return CodexPresentation.cli.tint
+        default: return nil
+        }
+    }
+}
+
 private struct ProjectLauncher: View {
     let project: URL?
-    let choose: (WorkbenchTool?) -> Void
-    let create: (String, URL, WorkbenchTool?) -> String?
+    let choose: (ProjectStartOption?) -> Void
+    let create: (String, URL, ProjectStartOption?) -> String?
     let close: () -> Void
     @AppStorage("oneProjectLocation") private var savedLocation = ""
     @FocusState private var focused: Bool
     @State private var name = ""
     @State private var message: String?
     @State private var installed: Set<WorkbenchTool>?
-    @State private var selected: WorkbenchTool?
-    @State private var hovered: WorkbenchTool?
+    @State private var selected: ProjectStartOption?
+    @State private var hovered: ProjectStartOption?
 
     private var location: URL {
         if !savedLocation.isEmpty {
@@ -1091,21 +1152,21 @@ private struct ProjectLauncher: View {
             HStack {
                 Text("启动工具")
                 Spacer()
-                if let hovered, installed?.contains(hovered) == false {
+                if let hovered, installed?.contains(hovered.tool) == false {
                     Text(hovered.title + " 未安装")
                 }
             }.font(.system(size: 11, weight: .medium)).foregroundColor(popMuted).padding(.top, 14)
             HStack(spacing: 6) {
-                ForEach(WorkbenchTool.allCases) { tool in
-                    let available = installed?.contains(tool) == true
-                    let active = selected == tool
+                ForEach(ProjectStartOption.allCases) { option in
+                    let available = installed?.contains(option.tool) == true
+                    let active = selected == option
                     Button {
-                        selected = tool
+                        selected = option
                     } label: {
                         VStack(spacing: 5) {
-                            OneToolGlyph(tool: tool, size: 19)
+                            OneToolGlyph(tool: option.tool, size: 19, tint: option.tint)
                                 .saturation(available ? 1 : 0)
-                            Text(verbatim: tool.title).font(.system(size: 10, weight: .medium))
+                            Text(verbatim: option.title).font(.system(size: 10, weight: .medium))
                         }
                         .frame(maxWidth: .infinity).frame(height: 50)
                         .background(active ? popBlue.opacity(0.14) : .white.opacity(0.03), in: RoundedRectangle(cornerRadius: 9))
@@ -1114,13 +1175,13 @@ private struct ProjectLauncher: View {
                     }
                     .opacity(available ? 1 : 0.44)
                     .disabled(!available)
-                    .accessibilityLabel(tool.title)
+                    .accessibilityLabel(option.title)
                     .accessibilityAddTraits(active ? .isSelected : [])
                     .onHover { over in
-                        if over { hovered = tool }
-                        else if hovered == tool { hovered = nil }
+                        if over { hovered = option }
+                        else if hovered == option { hovered = nil }
                     }
-                    .help(installed == nil ? "正在检测" : available ? tool.title : tool.title + " 未安装")
+                    .help(installed == nil ? "正在检测" : available ? option.title : option.title + " 未安装")
                 }
             }.padding(.top, 10)
             if let message {
@@ -1135,7 +1196,7 @@ private struct ProjectLauncher: View {
                     .background(popBlue, in: RoundedRectangle(cornerRadius: 8))
             }.keyboardShortcut(.defaultAction).disabled(installed == nil).padding(.top, 12)
         }
-        .buttonStyle(.plain).padding(16).frame(width: 466)
+        .buttonStyle(.plain).padding(16).frame(width: 536)
         .foregroundColor(popText).background(popColor, in: RoundedRectangle(cornerRadius: 13))
         .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(.white.opacity(0.15)))
         .shadow(color: .black.opacity(0.24), radius: 12, y: 5)
@@ -1146,7 +1207,9 @@ private struct ProjectLauncher: View {
             }.value
             guard !Task.isCancelled else { return }
             installed = Set(tools)
-            selected = tools.first
+            if let firstInstalled = tools.first {
+                selected = ProjectStartOption.defaultOption(for: firstInstalled)
+            }
         }
         .onChange(of: name) { _ in message = nil }
         .background(WindowMenuKeyboard { code in

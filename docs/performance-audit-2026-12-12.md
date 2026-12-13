@@ -6,10 +6,10 @@
 
 | 验收项 | 实际操作与结果 |
 | --- | --- |
-| 工具完整、状态可信 | 按 ⇧⌘N 打开项目面板，显示 Codex、Shell、Claude Code、Kimi Code、Grok、Antigravity 六项。在隔离环境中提供其中三项的可执行文件，逐一核对六个按钮的可用状态和帮助文本。 |
+| 工具完整、状态可信 | 按 ⇧⌘N 打开项目面板，显示 Codex 工作台、Codex CLI、Shell、Claude Code、Kimi Code、Grok、Antigravity 七项。在隔离环境中提供其中三种工具的可执行文件，逐一核对七个选项的可用状态和帮助文本。Codex 工作台与 Codex CLI 共用官方 Codex 图标，分别使用青色和琥珀色标识。 |
 | 灰显与悬停 | 将鼠标停在缺少可执行文件的 Grok 上，面板显示「Grok 未安装」。点击灰项后，工具选择保持在 Kimi Code。 |
-| 默认选择 | 提供 Codex 时默认选中 Codex；移除测试环境的 Codex 路径后自动选中可用的 Shell。安装检测在后台执行，两种打开项目的入口在检测完成后可用。 |
-| 创建与打开 | 选择 Kimi Code 并按 Return，确认测试 CLI 的工作目录就是新建目录；选择 Kimi Code 后通过系统面板打开已有文件夹，再次核对工作目录。默认 Codex 路径用本地协议夹具收到 thread/start。Esc 可关闭项目面板。 |
+| 默认选择 | 提供 Codex 时默认选中 Codex 工作台；Codex CLI 是单独可选项。移除测试环境的 Codex 路径后自动选中可用的 Shell。安装检测在后台执行，两种打开项目的入口在检测完成后可用。 |
+| 创建与打开 | 选择 Kimi Code 并按 Return，确认测试 CLI 的工作目录就是新建目录；选择 Kimi Code 后通过系统面板打开已有文件夹，再次核对工作目录。默认 Codex 工作台路径用本地协议夹具收到 thread/start。另在 2026-12-13 的真实窗口回归中选中 Codex CLI 并创建临时项目，侧栏显示“Codex CLI”，终端显示官方 Codex CLI 欢迎内容，工作目录与新项目路径一致。Esc 可关闭项目面板。 |
 
 ## CPU、内存和交互
 
