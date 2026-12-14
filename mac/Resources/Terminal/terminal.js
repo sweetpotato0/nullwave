@@ -5,7 +5,10 @@ const report = (type, value) => bridge.postMessage({type, value});
 const terminal = new Terminal({
   cols: 100, rows: 30, cursorBlink: !matchMedia('(prefers-reduced-motion: reduce)').matches,
   cursorStyle: 'bar', cursorInactiveStyle: 'outline', cursorWidth: 2, scrollback: 5000,
-  screenReaderMode: true,
+  // WKWebView's macOS IME commits text through beforeinput/input. xterm's
+  // screen-reader input path skips those events, which drops Chinese punctuation
+  // and candidate digits before the following key event arrives.
+  screenReaderMode: false,
   fontFamily: 'Menlo, Monaco, monospace', fontSize: 18, lineHeight: 1.2,
   theme: {
     background: '#0b100e', foreground: '#d8e4dc', cursor: '#b5ff69', cursorAccent: '#0b100e',
@@ -18,6 +21,18 @@ const terminal = new Terminal({
 });
 const screen = document.getElementById('screen');
 terminal.open(screen);
+// macOS Chinese input in WKWebView can commit text before the matching keydown.
+// xterm's internal dedupe flag otherwise still reflects the previous key and drops
+// the first full-width punctuation mark or candidate digit. Capture beforeinput on
+// the host so this runs before xterm's textarea input handler. The private field is
+// guarded because it belongs to the pinned xterm build bundled with this app.
+screen.addEventListener('beforeinput', event => {
+  if (event.inputType !== 'insertText' || !event.data) return;
+  const core = terminal._core;
+  if (core && Object.prototype.hasOwnProperty.call(core, '_keyDownSeen')) {
+    core._keyDownSeen = false;
+  }
+}, true);
 terminal.onData(data => report('input', data));
 terminal.onTitleChange(title => report('title', title.slice(0, title.startsWith('NW-AGY:') ? 4096 : 240)));
 terminal.parser.registerOscHandler(7577, value => {
