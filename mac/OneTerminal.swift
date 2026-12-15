@@ -422,10 +422,7 @@ private struct LiveTerminal: View {
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 9)
                         }
                         ForEach(session.transcriptRows) { row in
-                            switch row {
-                            case .message(let message): TerminalItem(message: message)
-                            case .commands(let commands): CommandSummaryRow(messages: commands)
-                            }
+                            TranscriptRowView(row: row)
                         }
                         if let reconnect = session.reconnectStatus {
                             CodexReconnectRow(status: reconnect)
@@ -434,28 +431,31 @@ private struct LiveTerminal: View {
                         } else if let error = session.errorMessage {
                             TerminalError(message: error).padding(.horizontal, 10)
                         }
-                        Color.clear.frame(height: 1).id("output-end")
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 18)
+                        Color.clear.frame(height: 18).id("output-end")
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.top, 18)
                 }
-                .onAppear { if !session.messages.isEmpty { reader.scrollTo("output-end", anchor: .bottom) } }
+                .onAppear {
+                    guard !session.messages.isEmpty else { return }
+                    scrollToEnd(reader)
+                }
                 .onChange(of: session.messages.last?.id) { _ in
-                    if follow { reader.scrollTo("output-end", anchor: .bottom) }
+                    if follow { scrollToEnd(reader) }
                 }
                 .onChange(of: session.messages.last?.text.utf8.count) { _ in
-                    if follow { reader.scrollTo("output-end", anchor: .bottom) }
+                    if follow { scrollToEnd(reader) }
                 }
-                .onChange(of: session.messages.last?.activity?.output.utf8.count) { _ in
-                    if follow { reader.scrollTo("output-end", anchor: .bottom) }
+                .onChange(of: session.messages.last?.webPreviews) { _ in
+                    if follow { scrollToEnd(reader) }
                 }
                 .onChange(of: session.reconnectStatus?.id) { id in
                     guard id != nil, follow else { return }
-                    reader.scrollTo("output-end", anchor: .bottom)
+                    scrollToEnd(reader)
                 }
                 .onChange(of: typography) { _ in
-                    if follow { DispatchQueue.main.async { reader.scrollTo("output-end", anchor: .bottom) } }
+                    if follow { scrollToEnd(reader) }
                 }
                 .onChange(of: follow) { enabled in
-                    if enabled { reader.scrollTo("output-end", anchor: .bottom) }
+                    if enabled { scrollToEnd(reader) }
                 }
             }
             if session.phase == .running, let started = session.runningSince, session.reconnectStatus == nil {
@@ -626,6 +626,7 @@ private struct LiveTerminal: View {
         .sheet(isPresented: $skillCompletion.feedbackOpen) {
             ComposerFeedbackView(session: session) { skillCompletion.feedbackOpen = false }
         }
+        .environment(\.transcriptSession, session)
         .environment(\.addConversationImage, session.isReadOnly ? nil : { url in
             session.imageDraft.addFiles([url])
         })
@@ -744,6 +745,13 @@ private struct LiveTerminal: View {
         .padding(.horizontal, 14)
     }
 
+    private func scrollToEnd(_ reader: ScrollViewProxy) {
+        reader.scrollTo("output-end", anchor: .bottom)
+        DispatchQueue.main.async {
+            reader.scrollTo("output-end", anchor: .bottom)
+        }
+    }
+
     private func send() {
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = session.imageDraft.images
@@ -854,13 +862,69 @@ private struct HistoryLoadingRow: View {
     }
 }
 
+private struct FileChangeRow: View {
+    let message: SessionMessage
+    @Environment(\.conversationFileChangePreview) private var preview
+    @Environment(\.conversationFileChangeOpenDefault) private var openDefault
+    @Environment(\.nativeTerminalType) private var typography
+    @AppStorage("oneTheme") private var theme = "Phosphor"
+
+    private var changes: [FileChangeReference] { message.activity?.fileChanges ?? [] }
+    private var tint: Color {
+        message.activity?.status == "inProgress" ? TerminalInk.cyan : TerminalInk.green
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Image(systemName: "pencil.line").foregroundStyle(tint)
+                Text(verbatim: message.text).fontWeight(.medium).foregroundStyle(tint)
+            }
+            ForEach(changes) { change in
+                Button { preview?(change) } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "doc.text").foregroundStyle(TerminalInk.green)
+                        Text(verbatim: (change.path as NSString).lastPathComponent)
+                            .fontWeight(.medium).foregroundStyle(TerminalInk.text)
+                        if let range = change.range {
+                            Text(range.lowerBound == range.upperBound
+                                 ? "L\(range.lowerBound)"
+                                 : "L\(range.lowerBound)-L\(range.upperBound)")
+                                .font(NWInk.mono(10))
+                                .foregroundStyle(TerminalInk.cyan)
+                        }
+                        Spacer(minLength: 0)
+                        Text(message.activity?.status == "inProgress" ? "修改中" : "已修改")
+                            .font(NWInk.mono(9)).foregroundStyle(TerminalInk.subtle)
+                        Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(TerminalInk.subtle)
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(TerminalInk.green.opacity(0.055), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(TerminalInk.green.opacity(0.16)))
+                }
+                .buttonStyle(.plain)
+                .disabled(preview == nil)
+                .help("查看 " + (change.path as NSString).lastPathComponent)
+                .contextMenu {
+                    Button("预览文件") { preview?(change) }
+                        .disabled(preview == nil)
+                    Button("在默认应用中打开") { openDefault?(change) }
+                        .disabled(openDefault == nil)
+                }
+            }
+        }
+        .font(typography.font(size: typography.pointSize))
+        .padding(.horizontal, 3).padding(.vertical, 2)
+    }
+}
+
 struct TerminalItem: View {
     @Environment(\.nativeTerminalType) private var typography
     private var pointSize: CGFloat { typography.pointSize }
     let message: SessionMessage
-    @AppStorage("oneTheme") private var theme = "Phosphor"
-    @State private var expanded = false
-
     var body: some View {
         if message.role == "warning" || message.role == "notice" {
             let lines = message.text.split(separator: "\n", omittingEmptySubsequences: false)
@@ -889,7 +953,7 @@ struct TerminalItem: View {
             .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(tint.opacity(0.18)))
         } else if message.role == "user" {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(alignment: message.text.isEmpty ? .center : .firstTextBaseline, spacing: 8) {
                 Image(systemName: "chevron.right").font(.system(size: pointSize * 0.69, weight: .semibold)).foregroundStyle(TerminalInk.blue)
                 VStack(alignment: .leading, spacing: 6) {
                     if !message.images.isEmpty { TranscriptImageGallery(images: message.images) }
@@ -904,43 +968,14 @@ struct TerminalItem: View {
         } else if let targets = message.activity?.agentTargets, !targets.isEmpty {
             AgentActivityRow(title: message.text, targets: targets)
                 .padding(.leading, 3)
-        } else if message.role == "tool", message.activity?.command != nil {
-            CommandDetailRow(message: message).padding(.horizontal, 3)
+        } else if let changes = message.activity?.fileChanges, !changes.isEmpty {
+            FileChangeRow(message: message)
+        } else if message.role == "tool", message.activity != nil {
+            ActivityDetailRow(message: message).padding(.horizontal, 3)
         } else if message.role == "tool" {
-            let pieces = message.text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-            let heading = pieces.first.map(String.init) ?? message.text
-            let detail = message.activity?.detail ?? pieces.dropFirst().joined(separator: "\n")
             VStack(alignment: .leading, spacing: 3) {
-                Button { if !detail.isEmpty { expanded.toggle() } } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(detail.isEmpty ? "•" : (expanded ? "▾" : "▸"))
-                            .foregroundStyle(activityTint)
-                        Text(verbatim: heading).fontWeight(.medium).lineLimit(2)
-                            .foregroundStyle(activityTint)
-                    }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel(heading)
-                    .accessibilityValue(detail.isEmpty ? "" : (expanded ? "已展开" : "已折叠"))
+                Text(verbatim: message.text).foregroundStyle(TerminalInk.subtle).lineLimit(2)
                 if !message.images.isEmpty { TranscriptImageGallery(images: message.images) }
-                if expanded, let activity = message.activity, !detail.isEmpty {
-                    VStack(alignment: .leading, spacing: 3) {
-                        if !activity.context.isEmpty {
-                            Text(verbatim: activity.context).foregroundStyle(TerminalInk.blue.opacity(0.92))
-                        }
-                        if !activity.output.isEmpty {
-                            Text(verbatim: activity.output).foregroundStyle(TerminalInk.green.opacity(0.92))
-                        }
-                        if let exitCode = activity.exitCode {
-                            Text("Exit code \(exitCode)")
-                                .foregroundStyle(exitCode == 0 ? TerminalInk.green : TerminalInk.pink)
-                        }
-                    }
-                    .textSelection(.enabled)
-                    .padding(.leading, pointSize * 1.25)
-                } else if let activity = message.activity, activity.status == "inProgress",
-                          let line = activity.output.split(whereSeparator: \.isNewline).last {
-                    Text(verbatim: String(line.prefix(300))).lineLimit(1).foregroundStyle(TerminalInk.cyan)
-                        .padding(.leading, pointSize * 1.25)
-                }
             }.font(typography.font(size: pointSize)).padding(.horizontal, 3)
         } else if message.role == "interrupted" {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -961,14 +996,6 @@ struct TerminalItem: View {
             .font(typography.font(size: pointSize))
             .padding(.leading, 2).padding(.trailing, 9)
         }
-    }
-
-    private var activityTint: Color {
-        guard let activity = message.activity else { return TerminalInk.subtle }
-        if activity.commandFailed { return TerminalInk.pink }
-        if activity.status == "inProgress" { return TerminalInk.cyan }
-        if activity.command != nil { return TerminalInk.green }
-        return OneStyle.fileSwatches(theme)[1]
     }
 }
 
@@ -1070,6 +1097,39 @@ class NativeComposerInput: NSTextView {
             applied = typography
             invalidateIntrinsicContentSize()
         }
+    }
+
+    // Use the actual token text: file-picker and selected-line references are
+    // inserted directly, without an entry in draftAppSelections.
+    private static let referencePattern = try! NSRegularExpression(pattern: ##"""
+    (?x)(?<![^\s(\[{（【，,;；:：、])
+    (?: (\$[\p{L}\p{N}_][\p{L}\p{N}_.:\-]*)
+      | @ (?: "(?:\\.|[^"\\\r\n])+" (?:\#L\d+(?:-L?\d+)?)? | [^\s"，。？！、；：,;）】\]}]+ )
+    )
+    """##)
+    private var styledText: String?
+    private var styledTypography: TerminalTypography?
+
+    func styleReferences(_ value: String, typography: TerminalTypography) {
+        guard !hasMarkedText(), let storage = textStorage, storage.string == value,
+              styledText != value || styledTypography != typography else { return }
+        styledText = value
+        styledTypography = typography
+        let full = NSRange(location: 0, length: storage.length)
+        let font = typography.nsFont(size: typography.pointSize)
+        let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor(TerminalInk.text),
+                                                  .paragraphStyle: typography.paragraphStyle(size: typography.pointSize)]
+        storage.beginEditing()
+        storage.setAttributes(base, range: full)
+        for match in Self.referencePattern.matches(in: value, range: full) {
+            let skill = match.range(at: 1).location != NSNotFound
+            let color = skill ? OneStyle.ink(0xd7c0f4) : TerminalInk.green
+            let fill = OneStyle.ink(skill ? 0x3a2d4e : 0x204334)
+            storage.addAttributes([.foregroundColor: NSColor(color), .backgroundColor: NSColor(fill),
+                                   .font: NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)], range: match.range)
+        }
+        storage.endEditing()
+        typingAttributes = base
     }
 
     func proposedSize(_ proposal: ProposedViewSize) -> CGSize? {
@@ -1270,6 +1330,7 @@ private struct TerminalEditor: NSViewRepresentable {
         let refreshHints = enabled && enableSuggestions && (!input.isEditable || input.string != text)
         input.isEditable = enabled
         input.sync(text, typography: typography)
+        input.styleReferences(text, typography: typography)
         if refreshHints {
             DispatchQueue.main.async { [weak input] in
                 guard let input, input.window != nil, input.isEditable else { return }

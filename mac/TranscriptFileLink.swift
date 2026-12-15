@@ -12,11 +12,29 @@ struct TranscriptFileLink: Equatable {
     let location: Location?
     private let isLocal: Bool
 
+    var displayName: String {
+        let name = (path as NSString).lastPathComponent
+        return name.isEmpty ? path : name
+    }
+
+    var displayLabel: String {
+        guard let location else { return displayName }
+        let suffix = location.line == location.endLine
+            ? "L\(location.line)"
+            : "L\(location.line)–\(location.endLine)"
+        return displayName + " · " + suffix
+    }
+
     // Real file entries can contain a literal colon or "#L" in their name.
-    init(fileURL: URL) {
+    init(fileURL: URL, location: Location? = nil) {
         path = fileURL.path
-        location = nil
+        self.location = location
         isLocal = fileURL.isFileURL
+    }
+
+    func absolute(in root: URL) -> Self {
+        let url = path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appendingPathComponent(path)
+        return Self(fileURL: url.standardizedFileURL, location: location)
     }
 
     init?(url: URL) {
@@ -39,6 +57,7 @@ struct TranscriptFileLink: Equatable {
         guard !encodedPath.isEmpty || scheme == "file" || (document != nil && fragmentLocation != nil) else { return nil }
         isLocal = (parts.host?.isEmpty != false || parts.host?.lowercased() == "localhost")
             && parts.user == nil && parts.password == nil && parts.port == nil
+        guard isLocal else { return nil }
         let suffix = Self.colonLocation(encodedPath)
         let filePart = suffix.map { String(encodedPath[..<$0.start]) } ?? encodedPath
         let decoded = filePart.removingPercentEncoding ?? filePart

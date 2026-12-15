@@ -33,34 +33,82 @@ private struct ConversationTabSplit<Content: View>: View {
     let onReferenceRange: (String, Int, Int) -> Void
     @ViewBuilder let content: () -> Content
     @OneTypographyPreference private var typography
+    @State private var preview: ConversationPreviewOverlay.ConversationPreview?
 
     var body: some View {
         ConversationSplit(isOpen: !tabs.items.isEmpty) {
-            content()
-                .environment(\.openChildThread, { id, path in openChild(id, path) })
+            ZStack {
+                content()
+                    .environment(\.openChildThread, { id, path in openChild(id, path) })
+                if let preview {
+                    ConversationPreviewOverlay(preview: preview, onClose: { self.preview = nil }, onOpenFile: { target in
+                        self.preview = nil
+                        tabs.openFile(target.link)
+                    })
+                    .environment(\.nativeTerminalType, typography)
+                }
+            }
         } trailing: {
-            if let project = tabs.project {
-                inspector(project)
+            if !tabs.items.isEmpty {
+                inspector(tabs.project)
                     .id(ObjectIdentifier(tabs))
             }
         }
         .environment(\.openURL, fileLinks())
+        .environment(\.conversationFilePreview, { target in preview = .file(target) })
+        .environment(\.conversationActivityPreview, { message, source in preview = .activity(message, source ?? session) })
+        .onChange(of: ObjectIdentifier(tabs)) { _ in preview = nil }
+        .environment(\.conversationFileChangePreview, { change in openFileChange(change) })
+        .environment(\.conversationFileChangeOpenDefault, { change in openFileChangeInDefaultApp(change) })
     }
 
-    private func fileLinks(in browser: FileBrowserState? = nil) -> OpenURLAction {
+    private func openFileChangeInDefaultApp(_ change: FileChangeReference) {
+        let url: URL
+        if change.path.hasPrefix("/") {
+            url = URL(fileURLWithPath: change.path)
+        } else if let project = tabs.project {
+            url = project.appendingPathComponent(change.path)
+        } else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    private func openFileChange(_ change: FileChangeReference) {
+        guard let project = tabs.project else {
+            guard change.path.hasPrefix("/") else { return }
+            let root = URL(fileURLWithPath: change.path).deletingLastPathComponent()
+            preview = .file(FilePreviewTarget(path: change.path, project: root,
+                                              startLine: change.startLine, endLine: change.endLine))
+            return
+        }
+        preview = .file(FilePreviewTarget(path: change.path, project: project,
+                                          startLine: change.startLine, endLine: change.endLine))
+    }
+
+    private func fileLinks(in browser: FileBrowserState? = nil, root: URL? = nil) -> OpenURLAction {
         OpenURLAction { url in
-            if let link = TranscriptFileLink(url: url, relativeToDocument: browser?.selection), tabs.project != nil {
-                tabs.openFile(link)
+            guard let link = TranscriptFileLink(url: url, relativeToDocument: browser?.selection) else {
+                switch url.scheme?.lowercased() {
+                case "http", "https", "mailto": return .systemAction
+                default: return .discarded
+                }
+            }
+            if browser != nil {
+                tabs.openFile(root.map { link.absolute(in: $0) } ?? link)
                 return .handled
             }
-            switch url.scheme?.lowercased() {
-            case "http", "https", "mailto": return .systemAction
-            default: return .discarded
-            }
+            let root: URL?
+            if let project = tabs.project { root = project }
+            else if link.path.hasPrefix("/") { root = URL(fileURLWithPath: link.path).deletingLastPathComponent() }
+            else { root = nil }
+            guard let root else { return .discarded }
+            preview = .file(FilePreviewTarget(link: link, project: root))
+            return .handled
         }
     }
 
-    private func inspector(_ project: URL) -> some View {
+    private func inspector(_ project: URL?) -> some View {
         VStack(spacing: 0) {
             ConversationTabBar(tabs: tabs)
             Divider().overlay(NWInk.edge)
@@ -75,10 +123,17 @@ private struct ConversationTabSplit<Content: View>: View {
                                 .environment(\.openChildThread, { id, path in openChild(id, path, from: tab.id) })
                                 .environment(\.nativeTerminalType, typography)
                         case .file(let browser, let changes):
-                            OneFiles(project: tab.root ?? project, changes: changes, browser: browser, referenceTarget: referenceTarget,
-                                     showsTree: false, isTabActive: active, onOpenFile: tabs.openFile, onClose: nil,
-                                     onReference: onReference, onReferenceRange: onReferenceRange)
-                                .environment(\.openURL, fileLinks(in: browser))
+                            if let root = tab.root ?? project {
+                                let referencePath: (String) -> String = { path in
+                                    root == project || path.hasPrefix("/") ? path : root.appendingPathComponent(path).path
+                                }
+                                OneFiles(project: root, changes: changes, browser: browser, referenceTarget: referenceTarget,
+                                         showsTree: false, readOnly: tab.readOnly, isTabActive: active,
+                                         onOpenFile: { tabs.openFile($0.absolute(in: root)) }, onClose: nil,
+                                         onReference: { onReference(referencePath($0)) },
+                                         onReferenceRange: { onReferenceRange(referencePath($0), $1, $2) })
+                                    .environment(\.openURL, fileLinks(in: browser, root: root))
+                            }
                         }
                     }
                     .opacity(active ? 1 : 0)

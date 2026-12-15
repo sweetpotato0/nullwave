@@ -15,6 +15,7 @@ final class ConversationTabs: ObservableObject {
         let content: Content
         var root: URL? = nil
         var followsOutput = true
+        var readOnly = false
 
         var title: String { path.split(separator: "/").last.map(String.init) ?? path }
     }
@@ -45,29 +46,31 @@ final class ConversationTabs: ObservableObject {
     }
 
     func openFile(_ link: TranscriptFileLink) {
-        guard let project else { return }
-        if let relative = try? link.relativePath(in: project) {
-            openFile(link, root: project, relative: relative)
+        if let project, let relative = try? link.relativePath(in: project) {
+            openFile(link, root: project, relative: relative, readOnly: false)
             return
         }
-
+        guard project != nil || link.path.hasPrefix("/") else { return }
+        let absolute = project.map { link.absolute(in: $0) } ?? link
+        let candidate = URL(fileURLWithPath: absolute.path)
+        let project = self.project
         Task { [weak self] in
-            let root = await Task.detached(priority: .userInitiated) {
-                let candidate = URL(fileURLWithPath: link.path, relativeTo: project)
-                    .standardizedFileURL.resolvingSymlinksInPath()
+            let worktree = await Task.detached(priority: .userInitiated) {
+                guard let project else { return nil as URL? }
                 return (try? WorktreeDevelopment.worktreeRoots(in: project))?
                     .first { WorktreeDevelopment.isWithin(candidate, root: $0) }
             }.value
             guard let self else { return }
-            guard let root, let relative = try? link.relativePath(in: root) else {
-                self.openFile(link, root: project, relative: nil)
-                return
+            if let worktree, let relative = try? absolute.relativePath(in: worktree) {
+                self.openFile(absolute, root: worktree, relative: relative, readOnly: false)
+            } else {
+                self.openFile(absolute, root: candidate.deletingLastPathComponent(),
+                              relative: candidate.lastPathComponent, readOnly: true)
             }
-            self.openFile(link, root: root, relative: relative)
         }
     }
 
-    private func openFile(_ link: TranscriptFileLink, root: URL, relative: String?) {
+    private func openFile(_ link: TranscriptFileLink, root: URL, relative: String?, readOnly: Bool) {
         let key: String
         if let relative {
             key = root == project ? "file:" + relative : "file-root:" + root.path + ":" + relative
@@ -80,7 +83,9 @@ final class ConversationTabs: ObservableObject {
         } else {
             browser = FileBrowserState()
             let path = relative == "" ? root.lastPathComponent : (relative ?? link.path)
-            items.append(Tab(id: key, path: path, content: .file(browser, GitChanges()), root: root))
+            var tab = Tab(id: key, path: path, content: .file(browser, GitChanges()), root: root)
+            tab.readOnly = readOnly
+            items.append(tab)
         }
         select(key)
         browser.requestOpen(link)

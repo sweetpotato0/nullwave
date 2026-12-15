@@ -1,238 +1,233 @@
 import SwiftUI
 
-/// A projection of transcript items. Session retains each command's identity and its streaming output.
+/// Preserve item identity and ordering. A compound command still counts as one
+/// message in Session's incremental cache, even when it has several actions.
 enum TranscriptRow: Identifiable {
     case message(SessionMessage)
-    case commands([SessionMessage])
+    case activities([SessionMessage])
+    case imageViews([SessionMessage])
 
     var id: String {
         switch self {
         case .message(let message): return message.id
-        case .commands(let messages): return messages[0].id
+        case .activities(let messages), .imageViews(let messages): return messages[0].id
         }
     }
 
     var messageCount: Int {
         switch self {
         case .message: return 1
-        case .commands(let messages): return messages.count
+        case .activities(let messages), .imageViews(let messages): return messages.count
+        }
+    }
+
+    private enum Group: Equatable {
+        case activities(turn: String)
+        case imageViews(turn: String)
+
+        init?(_ message: SessionMessage) {
+            guard message.role == "tool" else { return nil }
+            if let turn = message.imageViewTurn {
+                self = .imageViews(turn: turn)
+            } else if let activity = message.activity, let turn = activity.groupTurn,
+                      !activity.approvalBoundary, activity.status != "declined", activity.command?.userInitiated != true {
+                self = .activities(turn: turn)
+            } else { return nil }
         }
     }
 
     static func project<Messages: Sequence>(_ messages: Messages) -> [Self] where Messages.Element == SessionMessage {
         var rows = [Self](), pending = [SessionMessage]()
+        var group: Group?
         func flush() {
-            if let first = pending.first {
-                rows.append(pending.count == 1 ? .message(first) : .commands(pending))
-                pending.removeAll(keepingCapacity: true)
+            switch group {
+            case .activities: rows.append(.activities(pending))
+            case .imageViews: rows.append(.imageViews(pending))
+            case nil: return
             }
+            pending = []
         }
         for message in messages {
-            guard message.role == "tool", let activity = message.activity, let command = activity.command,
-                  !activity.approvalBoundary, activity.status != "declined", !command.userInitiated else {
-                flush(); rows.append(.message(message)); continue
-            }
-            if let previous = pending.last?.activity?.command, previous.turn != command.turn { flush() }
-            pending.append(message)
+            let next = Group(message)
+            if next != group { flush(); group = next }
+            if group == nil { rows.append(.message(message)) }
+            else { pending.append(message) }
         }
         flush()
         return rows
     }
+}
 
-    static func commandSummary(_ messages: [SessionMessage]) -> String {
-        let commands = messages.compactMap(\.activity)
-        let exploring = commands.filter { $0.command?.exploresFiles == true }
-        let execution = commands.count - exploring.count
-        var parts = [String]()
-        if !exploring.isEmpty {
-            parts.append(exploring.contains { $0.status == "inProgress" } ? "Exploring files" : "Explored files")
+struct TranscriptRowView: View {
+    let row: TranscriptRow
+
+    var body: some View {
+        switch row {
+        case .message(let message):
+            VStack(alignment: .leading, spacing: 12) {
+                TerminalItem(message: message)
+                ForEach(message.webPreviews, id: \.self) { url in
+                    TranscriptWebPreviewCard(url: url, showDestination: message.webPreviews.count > 1)
+                }
+            }
+        case .activities(let messages): ActivitySummaryRow(messages: messages)
+        case .imageViews(let messages):
+            let images = messages.flatMap(\.images)
+            TranscriptDisclosure(icon: "photo.on.rectangle.angled", summary: "已查看 \(images.count) 张图像") {
+                TranscriptImageGallery(images: images, compact: true)
+            }
         }
-        if execution > 0 {
-            let running = commands.contains { $0.command?.exploresFiles == false && $0.status == "inProgress" }
-            let verb = running ? (parts.isEmpty ? "Running" : "running") : (parts.isEmpty ? "Ran" : "ran")
-            parts.append(verb + " " + String(execution) + (execution == 1 ? " command" : " commands"))
-        }
-        let failures = commands.filter(\.commandFailed).count
-        if failures > 0 { parts.append("\(failures) failed") }
-        if commands.contains(where: { $0.status == "interrupted" }) { parts.append("interrupted") }
-        return parts.joined(separator: " · ")
     }
 }
 
-struct CommandSummaryRow: View {
+private extension CommandAction {
+    var icon: String {
+        switch self {
+        case .read: return "book"
+        case .search: return "magnifyingglass"
+        case .list: return "folder"
+        case .run: return "terminal"
+        case .tool: return "wrench.and.screwdriver"
+        }
+    }
+
+    func label(for activity: SessionActivity?) -> String {
+        if let exit = activity?.backgroundExit { return exit }
+        let running = activity?.status == "inProgress"
+        let phrase: String
+        switch self {
+        case .read(let name): phrase = "读取 " + name
+        case .list(let name): phrase = "浏览 " + name
+        case .search(let name, let query):
+            let scope = name.isEmpty ? "" : " \(name)"
+            let term = query.isEmpty ? "" : (name.isEmpty ? "“" : " 中的“") + String(query.prefix(100)) + "”"
+            phrase = "搜索" + scope + term
+        case .run(let command):
+            let first = command.prefix(160).prefix { !$0.isNewline }
+            phrase = first.isEmpty ? "运行命令" : "运行 " + first
+        case .tool(let name):
+            phrase = activity?.toolTitle ?? ("调用 " + name)
+        }
+        if activity?.status == "declined" { return "已拒绝 · " + phrase }
+        if activity?.status == "interrupted" { return "已中断 · " + phrase }
+        if activity?.commandFailed == true { return "失败 · " + phrase }
+        return (running ? "正在" : "已") + phrase
+    }
+}
+
+private extension SessionMessage {
+    var actions: [CommandAction] {
+        if activity?.backgroundExit != nil { return [.run(text)] }
+        return activity?.command?.actions ?? [.tool(String(text.prefix { !$0.isNewline }))]
+    }
+}
+
+private struct ActivityLabel: View {
+    let label: String
+    let running: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isOverviewPreview) private var overview
+
+    var body: some View {
+        let text = Text(verbatim: label).lineLimit(1).truncationMode(.tail)
+        if running && !reduceMotion && !overview {
+            TimelineView(.animation(minimumInterval: 1.0 / 24)) { frame in
+                let t = frame.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.65) / 1.65
+                let x = CGFloat(t) * 1.7 - 0.35
+                text.foregroundStyle(LinearGradient(colors: [TerminalInk.cyan.opacity(0.7), TerminalInk.text,
+                                                              TerminalInk.cyan.opacity(0.7)],
+                                                    startPoint: UnitPoint(x: x - 0.3, y: 0.5),
+                                                    endPoint: UnitPoint(x: x + 0.3, y: 0.5)))
+            }
+        } else { text }
+    }
+}
+
+struct ActivitySummaryRow: View {
     let messages: [SessionMessage]
+
+    var body: some View {
+        let active = messages.last { $0.activity?.status == "inProgress" }
+        if let current = active ?? messages.last, let action = current.actions.last {
+            let finishedGroup = active == nil && (messages.count > 1 || current.actions.count > 1)
+            let failed = messages.contains { $0.activity?.commandFailed == true }
+            TranscriptDisclosure(icon: finishedGroup ? "terminal" : action.icon,
+                                 summary: finishedGroup ? "运行了命令" : action.label(for: current.activity),
+                                 running: active != nil, failed: failed) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(messages) { message in
+                        ActivityDetailRow(message: message, compact: true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct TranscriptDisclosure<Details: View>: View {
+    let icon: String
+    let summary: String
+    var running = false
+    var failed = false
+    @ViewBuilder let details: () -> Details
     @Environment(\.nativeTerminalType) private var typography
     @State private var expanded = false
     private var size: CGFloat { typography.pointSize }
-    private var summary: String { TranscriptRow.commandSummary(messages) }
-    private var failure: Bool { messages.contains { $0.activity?.commandFailed == true } }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: max(3, typography.lineSpacing(size: size))) {
+        VStack(alignment: .leading, spacing: 6) {
             Button { expanded.toggle() } label: {
-                HStack(alignment: .firstTextBaseline, spacing: size * 0.5) {
-                    Text(expanded ? "▾" : "▸")
-                    Text(verbatim: summary)
+                HStack(spacing: 8) {
+                    Image(systemName: icon).frame(width: size)
+                    ActivityLabel(label: summary, running: running)
+                    if failed {
+                        Image(systemName: "exclamationmark.circle").foregroundStyle(TerminalInk.pink)
+                    }
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: size * 0.68, weight: .semibold))
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 8)).foregroundColor(failure ? OneStyle.ink(0xff9686) : OneStyle.ink(0x98a99e))
-                .accessibilityLabel(summary).accessibilityValue(expanded ? "已展开" : "已折叠")
-            if expanded {
-                ForEach(messages) { message in
-                    CommandDetailRow(message: message, compact: true)
-                        .padding(.leading, size * 1.2).padding(.vertical, 2)
-                }
             }
-        }.font(typography.font(size: size)).padding(.leading, size * 1.3)
-            .padding(.vertical, expanded ? 6 : 0).padding(.trailing, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(NWInk.raised.opacity(expanded ? 0.6 : 0), in: RoundedRectangle(cornerRadius: 10))
+            .buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 6))
+            .foregroundStyle(running ? TerminalInk.cyan : (failed ? TerminalInk.pink : TerminalInk.subtle))
+            .accessibilityLabel(failed ? summary + "，有活动失败" : summary)
+            .accessibilityValue(expanded ? "已展开" : "已折叠")
+            if expanded {
+                details()
+                    .padding(.leading, size * 1.4)
+                    .overlay(alignment: .leading) { Rectangle().fill(TerminalInk.line).frame(width: 1) }
+                    .padding(.leading, size / 2)
+            }
+        }.font(typography.font(size: size)).padding(.horizontal, 3)
     }
 }
 
-struct CommandDetailRow: View {
+struct ActivityDetailRow: View {
     let message: SessionMessage
     var compact = false
     @Environment(\.nativeTerminalType) private var typography
-    @State private var expanded = false
-    @State private var showingRawCommand = false
-    private var size: CGFloat { typography.pointSize * (compact ? 0.9 : 1) }
-    private var tint: Color {
-        if message.activity?.commandFailed == true { return TerminalInk.pink }
-        if message.activity?.status == "inProgress" { return TerminalInk.cyan }
-        return TerminalInk.green
-    }
+    @Environment(\.conversationActivityPreview) private var preview
+    @Environment(\.transcriptSession) private var source
 
     var body: some View {
         let activity = message.activity
-        let rawCommand = Self.rawCommand(from: activity)
-        let hasDetails = rawCommand != nil || activity?.output.isEmpty == false || activity?.exitCode != nil
-        VStack(alignment: .leading, spacing: 4) {
-            if hasDetails {
-                Button { expanded.toggle() } label: { heading(expanded ? "▾" : "▸") }
-                .buttonStyle(.plain).accessibilityLabel(message.text)
-                    .accessibilityValue(expanded ? "已展开" : "已折叠")
-            } else {
-                heading("•")
-            }
-            if expanded, let activity {
-                VStack(alignment: .leading, spacing: 4) {
-                    if let rawCommand {
-                        Button(showingRawCommand ? "隐藏原始命令" : "查看原始命令") {
-                            showingRawCommand.toggle()
+        let size = typography.pointSize * (compact ? 0.9 : 1)
+        let tint = activity?.commandFailed == true ? TerminalInk.pink :
+            (activity?.status == "inProgress" ? TerminalInk.cyan : TerminalInk.subtle)
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(message.actions.enumerated()), id: \.offset) { _, action in
+                let label = activity?.groupTurn == nil ? message.text : action.label(for: activity)
+                Button { preview?(message, source) } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: action.icon).frame(width: size)
+                        Text(verbatim: label).lineLimit(1).truncationMode(.tail)
+                        if activity?.toolTitle != nil, message.text != "网页搜索" {
+                            Text(verbatim: message.text).font(.caption).lineLimit(1).foregroundStyle(TerminalInk.subtle)
                         }
-                        .buttonStyle(.plain).foregroundStyle(TerminalInk.cyan)
-                        if showingRawCommand {
-                            ScrollView(.vertical) {
-                                Text(verbatim: rawCommand).frame(maxWidth: .infinity, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                            }.frame(maxHeight: 120)
-                                .padding(7).background(TerminalInk.prompt, in: RoundedRectangle(cornerRadius: 6))
-                        }
-                    }
-                    if !activity.output.isEmpty {
-                        CommandOutputDisclosure(output: activity.output)
-                    }
-                    if let code = activity.exitCode {
-                        Text("Exit code \(code)")
-                            .foregroundStyle(code == 0 ? TerminalInk.green : TerminalInk.pink)
-                    }
-                }.padding(.leading, size * 1.25)
-            } else if let activity, activity.status == "inProgress",
-                      let line = Self.latestLine(of: activity.output) {
-                Text(verbatim: line).lineLimit(1).foregroundStyle(TerminalInk.cyan)
-                    .padding(.leading, size * 1.25)
-            }
-        }
-        .font(typography.font(size: size))
-        .lineSpacing(typography.lineSpacing(size: size))
-        .textSelection(.enabled)
-    }
-
-    private func heading(_ marker: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(verbatim: marker).accessibilityHidden(true)
-            Text(verbatim: message.text).fontWeight(.medium).lineLimit(2)
-        }
-        .foregroundStyle(tint)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-    }
-
-    private static func rawCommand(from activity: SessionActivity?) -> String? {
-        guard let activity, !activity.context.isEmpty, let command = activity.command else { return nil }
-        let sample = command.display.prefix(201)
-        if command.raw != command.display || sample.count > 200 || sample.contains(where: \.isNewline) {
-            return activity.context
-        }
-        return nil
-    }
-
-    private static func latestLine(of output: String) -> String? {
-        let line = output.reversed().drop(while: \.isNewline).prefix(300).prefix { !$0.isNewline }
-        return line.isEmpty ? nil : String(line.reversed())
-    }
-}
-
-private struct CommandOutputDisclosure: View {
-    let output: String
-    @Environment(\.nativeTerminalType) private var typography
-    @State private var expanded = false
-
-    private var size: CGFloat { typography.pointSize * 0.84 }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if expanded {
-                ScrollView(.vertical) {
-                    Text(verbatim: output).frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }
-                .frame(maxHeight: 240)
-                .padding(7).background(TerminalInk.prompt, in: RoundedRectangle(cornerRadius: 6))
-                Button("收起完整输出") { expanded = false }
-                    .buttonStyle(.plain).foregroundStyle(TerminalInk.cyan)
-            } else {
-                preview
+                .buttonStyle(.plain).foregroundStyle(tint).disabled(preview == nil)
+                .accessibilityHint("打开活动详情")
             }
-        }
-        .foregroundStyle(TerminalInk.green.opacity(0.92))
-        .font(typography.font(size: size))
-        .lineSpacing(typography.lineSpacing(size: size))
-    }
-
-    @ViewBuilder private var preview: some View {
-        let end = Self.previewEnd(in: output)
-        let text = String(output[..<end])
-        if end != output.endIndex {
-            clippedPreview(text)
-        } else {
-            ViewThatFits(in: .vertical) {
-                Text(verbatim: text).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                clippedPreview(text)
-            }
-            .frame(maxHeight: typography.lineHeight(size: size) * 8, alignment: .topLeading)
-        }
-    }
-
-    private func clippedPreview(_ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(verbatim: text).lineLimit(8).textSelection(.enabled)
-            Button("显示完整输出") { expanded = true }
-                .buttonStyle(.plain).foregroundStyle(TerminalInk.cyan)
-        }
-    }
-
-    private static func previewEnd(in output: String) -> String.Index {
-        var end = output.startIndex
-        var remainingLines = 8
-        for _ in 0..<1200 {
-            guard end < output.endIndex else { break }
-            if output[end].isNewline {
-                remainingLines -= 1
-                if remainingLines == 0 { break }
-            }
-            output.formIndex(after: &end)
-        }
-        return end
+        }.font(typography.font(size: size))
     }
 }

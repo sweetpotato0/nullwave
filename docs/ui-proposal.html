@@ -1,0 +1,711 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Nullwave · 工作区优化 UI 提案</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b100e;
+    --panel: #111815;
+    --panel-2: #151d19;
+    --panel-3: #1a2420;
+    --line: rgba(202, 230, 211, .095);
+    --line-strong: rgba(202, 230, 211, .15);
+    --text: #e3eee7;
+    --muted: #82958a;
+    --quiet: #5f7167;
+    --green: #9de6c8;
+    --green-soft: rgba(157, 230, 200, .11);
+    --cyan: #81c9ca;
+    --amber: #deb883;
+    --red: #e58e7f;
+    --purple: #c4a7ed;
+    --shadow: 0 20px 60px rgba(0, 0, 0, .5), 0 2px 12px rgba(0, 0, 0, .25);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-width: 960px; min-height: 100%; background: var(--bg); color: var(--text); }
+  body {
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    background: radial-gradient(ellipse at 62% -14%, rgba(54, 104, 83, .20), transparent 54%), #090e0c;
+    padding: 22px;
+  }
+  button { color: inherit; font: inherit; }
+  .prototype-note {
+    height: 28px; display: flex; align-items: center; justify-content: center; gap: 8px;
+    color: #a9bbaf; font-size: 11px; letter-spacing: .015em;
+  }
+  .prototype-note .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); box-shadow: 0 0 12px #73d2a5; }
+  .window {
+    width: min(1510px, calc(100vw - 44px)); height: min(930px, calc(100vh - 72px)); min-height: 530px;
+    margin: 0 auto; border: 1px solid rgba(215, 237, 222, .14); border-radius: 16px; overflow: hidden;
+    background: #0e1411; box-shadow: 0 32px 110px rgba(0,0,0,.62), inset 0 1px rgba(255,255,255,.035);
+    display: grid; grid-template-columns: 244px minmax(0, 1fr); grid-template-rows: 43px minmax(0,1fr);
+    position: relative;
+  }
+  .titlebar {
+    grid-column: 1 / -1; display: flex; align-items: center; padding: 0 15px; gap: 13px;
+    background: linear-gradient(180deg, rgba(255,255,255,.022), rgba(255,255,255,0)), #111714;
+    border-bottom: 1px solid var(--line); -webkit-app-region: drag;
+  }
+  .traffic { display: flex; gap: 7px; width: 53px; flex: 0 0 auto; }
+  .traffic i { width: 11px; height: 11px; border-radius: 50%; display: block; box-shadow: inset 0 0 0 1px rgba(0,0,0,.22); }
+  .traffic i:nth-child(1) { background: #ed6a5f; } .traffic i:nth-child(2) { background: #f3bf4f; } .traffic i:nth-child(3) { background: #61c454; }
+  .title-mark { width: 20px; height: 20px; border-radius: 7px; display: grid; place-items: center; color: #b4efd4; background: linear-gradient(145deg,#173b2c,#213b31); border: 1px solid rgba(157,230,200,.22); font-weight: 700; font-size: 11px; }
+  .title-name { color: #b6c5bb; font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+  .title-context { color: var(--quiet); font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; margin-left: 2px; }
+  .title-center { margin: 0 auto; display: flex; align-items: center; gap: 8px; padding-left: 80px; color: #a9b9ae; font-size: 11px; }
+  .title-center .model { border: 1px solid var(--line); padding: 3px 8px; border-radius: 6px; background: rgba(255,255,255,.025); }
+  .title-status { display: flex; gap: 7px; align-items: center; color: #788a7f; font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .status-light { width: 6px; height: 6px; border-radius: 50%; background: #79d19e; box-shadow: 0 0 8px rgba(121,209,158,.65); }
+
+  .sidebar { min-height: 0; background: linear-gradient(180deg,#121a16,#101613); border-right: 1px solid var(--line); display: flex; flex-direction: column; }
+  .side-top { padding: 16px 13px 12px; }
+  .brand-line { display: flex; align-items: center; gap: 9px; margin-bottom: 18px; }
+  .brand-icon { width: 30px; height: 30px; border-radius: 10px; display: grid; place-items: center; background: #193228; color: var(--green); font-size: 16px; border: 1px solid rgba(157,230,200,.15); }
+  .brand-copy strong { display: block; letter-spacing: .045em; font-size: 12px; font-weight: 650; }
+  .brand-copy small { color: var(--quiet); font-size: 9px; }
+  .side-search { height: 30px; display: flex; align-items: center; gap: 7px; padding: 0 9px; color: #718278; background: rgba(255,255,255,.035); border: 1px solid rgba(255,255,255,.045); border-radius: 7px; font-size: 11px; }
+  .side-search kbd { margin-left: auto; color: #607168; font: 9px ui-monospace, monospace; }
+  .section-label { padding: 16px 13px 7px; color: #718177; text-transform: uppercase; letter-spacing: .1em; font-size: 9px; font-weight: 700; display: flex; align-items: center; }
+  .section-label button { margin-left: auto; padding: 2px; background: none; border: 0; color: #718177; cursor: pointer; }
+  .project-row { height: 32px; margin: 0 8px; padding: 0 8px; border-radius: 7px; display: flex; align-items: center; gap: 7px; font-size: 11px; color: #cfdbd2; }
+  .project-row.current { background: rgba(157,230,200,.07); color: #d7e9de; }
+  .project-row .chev { color: #718177; font-size: 10px; }
+  .project-row .folder { color: #a4dabb; }
+  .project-row small { margin-left: auto; color: #607168; font: 9px ui-monospace, monospace; }
+  .session-list { display: grid; gap: 3px; padding: 2px 8px 7px 25px; }
+  .session-item { min-height: 41px; padding: 6px 8px; border-radius: 7px; color: #a8b6ac; cursor: pointer; position: relative; transition: background .16s ease; }
+  .session-item:hover { background: rgba(255,255,255,.035); }
+  .session-item.active { color: #d9e8df; background: rgba(157,230,200,.09); box-shadow: inset 2px 0 var(--green), inset 0 0 0 1px rgba(157,230,200,.13); }
+  .session-title { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 10.5px; }
+  .session-meta { color: #6e8176; font: 9px ui-monospace, monospace; margin-top: 2px; display: flex; gap: 6px; align-items: center; }
+  .session-meta .live { color: #8dd5ae; }
+  .side-bottom { margin-top: auto; padding: 10px 12px 12px; border-top: 1px solid var(--line); color: #7f9085; display: flex; align-items: center; gap: 8px; font-size: 10px; }
+  .avatar { width: 23px; height: 23px; display: grid; place-items: center; border: 1px solid var(--line-strong); border-radius: 8px; background: #1c2922; color: #b9d5c3; font-size: 10px; }
+  .side-bottom .settings { margin-left: auto; font-size: 14px; color: #819187; }
+
+  .main { min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; background: radial-gradient(ellipse at 55% 0%, rgba(51,91,70,.075), transparent 38%), #0d1310; }
+  .toolbar { height: 50px; flex: 0 0 auto; padding: 0 18px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 10px; }
+  .crumb-icon { width: 25px; height: 25px; border-radius: 7px; display: grid; place-items: center; background: rgba(157,230,200,.08); color: var(--green); }
+  .crumb { color: #c8d5cc; font-size: 11px; font-weight: 600; }
+  .crumb-sep { color: #54645a; }
+  .mode-pill { font-size: 9px; padding: 3px 7px; border-radius: 99px; color: #8dcece; background: rgba(129,201,202,.08); border: 1px solid rgba(129,201,202,.16); }
+  .toolbar-spacer { flex: 1; }
+  .tool-btn { border: 1px solid transparent; color: #84958a; background: transparent; padding: 5px 8px; border-radius: 6px; cursor: pointer; font-size: 10px; }
+  .tool-btn:hover { background: rgba(255,255,255,.045); color: #c5d4ca; }
+  .tool-btn.key { border-color: var(--line); background: rgba(255,255,255,.025); font: 9px ui-monospace, monospace; color: #8b9c91; }
+  .tab-strip { height: 35px; flex: 0 0 auto; display: flex; align-items: stretch; padding: 0 14px; gap: 4px; border-bottom: 1px solid var(--line); background: rgba(255,255,255,.012); }
+  .tab { display: flex; align-items: center; gap: 7px; padding: 0 11px; color: #819187; font-size: 10px; border-bottom: 1px solid transparent; cursor: pointer; }
+  .tab.active { color: #d7e3da; border-color: var(--green); background: linear-gradient(180deg, transparent 60%, rgba(157,230,200,.045)); }
+  .tab .tab-icon { color: #91d5ad; font-size: 11px; }
+  .tab .readonly { color: #839389; font-size: 8px; border: 1px solid var(--line-strong); border-radius: 4px; padding: 1px 4px; }
+  .tab .close { color: #64756a; margin-left: 4px; font-size: 12px; }
+
+  .conversation { min-height: 0; flex: 1; overflow: auto; scroll-behavior: smooth; scrollbar-color: rgba(157,230,200,.18) transparent; scrollbar-width: thin; }
+  .conversation-inner { width: min(900px, calc(100% - 80px)); margin: 0 auto; padding: 25px 0 28px; }
+  .turn-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 17px; color: #718177; font: 9px ui-monospace, monospace; }
+  .turn-meta .rule { width: 30px; height: 1px; background: var(--line-strong); }
+  .message { margin: 0 0 22px; }
+  .user-message { margin-left: auto; width: fit-content; max-width: 77%; padding: 10px 13px; border: 1px solid rgba(157,230,200,.12); background: linear-gradient(145deg,rgba(157,230,200,.085),rgba(255,255,255,.028)); border-radius: 12px 12px 4px 12px; color: #dbe8df; }
+  .user-label { color: #82958a; font: 9px ui-monospace, monospace; text-align: right; margin: 0 4px 5px; }
+  .assistant-head { display: flex; align-items: center; gap: 8px; color: #94d6b5; font-size: 10px; font-weight: 650; margin: 0 0 9px; }
+  .assistant-mark { width: 18px; height: 18px; border: 1px solid rgba(157,230,200,.18); border-radius: 6px; display: grid; place-items: center; background: #193328; font-size: 10px; }
+  .assistant-copy { color: #c5d2c9; font-size: 11.5px; line-height: 1.75; }
+  .assistant-copy p { margin: 0 0 9px; }
+  .file-link { color: #a4e0c1; text-decoration: none; border-bottom: 1px solid rgba(157,230,200,.35); padding: 0 1px; cursor: pointer; border-radius: 2px; }
+  .file-link:hover { background: rgba(157,230,200,.11); border-color: var(--green); }
+  .file-range { color: #7eaa90; font: .84em ui-monospace,monospace; white-space: nowrap; }
+  .muted-inline { color: #82958a; }
+  .ref-chip { white-space: nowrap; display: inline-flex; vertical-align: baseline; align-items: center; gap: 5px; padding: 1px 7px 2px; margin: 0 1px; border-radius: 6px; color: #bcebd0; font-size: .9em; font-weight: 620; background: linear-gradient(180deg, rgba(157,230,200,.16), rgba(157,230,200,.085)); border: 1px solid rgba(157,230,200,.21); box-shadow: inset 0 1px rgba(255,255,255,.035); }
+  .ref-chip.skill { color: #d3c0f2; background: rgba(196,167,237,.105); border-color: rgba(196,167,237,.2); }
+  .ref-chip .chip-icon { font-size: .88em; opacity: .85; }
+  .activity { color: #9bb0a4; margin: 10px 0; font-size: 12px; }
+  .activity summary { display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none; }
+  .activity summary::-webkit-details-marker { display: none; }
+  .activity summary::after { content: ''; width: 5px; height: 5px; border: solid currentColor; border-width: 1.3px 1.3px 0 0; transform: rotate(45deg); }
+  .activity[open] summary::after { transform: rotate(135deg); }
+  .activity summary svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.5; }
+  .activity > div { margin: 8px 0 0 7px; padding-left: 15px; border-left: 1px solid var(--line-strong); }
+  .command-line { display: block; color: #a5b6ac; background: none; border: none; cursor: pointer; max-width: 100%; padding: 3px 0; text-align: left; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font: 11px/1.5 ui-monospace,monospace; }
+  .command-line:hover, .activity summary:hover { color: var(--text); }
+  .web-link { font-size: 12px; color: var(--green); text-underline-offset: 3px; }
+  .web-card { display: flex; align-items: center; gap: 10px; padding: 12px; margin-top: 11px; border: 1px solid var(--line-strong); border-radius: 11px; background: var(--panel); }
+  .web-card > svg { width: 40px; height: 40px; padding: 9px; border-radius: 10px; background: var(--panel-3); fill: none; stroke: var(--cyan); stroke-width: 1.8; }
+  .web-card strong { display: block; font-size: 14px; font-weight: 600; }
+  .web-card small { display: block; font-size: 12px; color: var(--muted); }
+  .web-actions { display: flex; margin-left: auto; align-items: stretch; border: 1px solid var(--line-strong); border-radius: 9px; overflow: hidden; background: var(--panel-2); }
+  .web-actions a, .web-actions button { display: grid; place-items: center; height: 28px; color: inherit; cursor: pointer; background: none; border: none; text-decoration: none; padding: 0 5px 0 10px; }
+  .web-actions button { width: 24px; padding: 0 4px 0 0; color: var(--muted); }
+  .web-actions :is(a,button):hover, .web-actions button[aria-expanded=true] { background: var(--panel-3); }
+  #webMenu { min-width: 176px; border-radius: 13px; padding: 7px; }
+  #webMenu button { font-size: 12px; }
+  .image-strip { display: flex; gap: 5px; overflow-x: auto; scrollbar-width: thin; }
+  .image-strip img { display: block; height: 82px; max-width: 246px; object-fit: cover; object-position: left center; border: 1px solid var(--line-strong); border-radius: 9px; }
+  .user-message .image-strip { margin-bottom: 7px; }
+  .running { color: var(--cyan); }
+  @media (prefers-reduced-motion: no-preference) {
+    .running summary span { color: transparent; background: linear-gradient(90deg,#69a6a5 35%,#e3eee7 50%,#69a6a5 65%) 100% 50% / 300% 100%; background-clip: text; animation: sweep 1.65s linear infinite; }
+    @keyframes sweep { to { background-position: 0% 50%; } }
+  }
+  .change-reference { width: min(690px,100%); display: flex; align-items: center; gap: 8px; margin: 13px 0 15px; padding: 8px 10px; color: #b8d9c3; background: linear-gradient(115deg,rgba(157,230,200,.065),rgba(255,255,255,.014)); border: 1px solid rgba(157,230,200,.16); border-radius: 7px; cursor: pointer; }
+  .change-reference:hover { background: rgba(157,230,200,.10); border-color: rgba(157,230,200,.34); }
+  .change-reference .change-icon { color: #9de6c8; font-size: 12px; }
+  .change-reference .change-name { font: 10px ui-monospace,monospace; }
+  .change-reference .change-range { color: #80ad91; font: 9px ui-monospace,monospace; }
+  .change-reference .change-status { margin-left: auto; color: #6f9b7e; font: 9px ui-monospace,monospace; }
+  .change-reference .change-arrow { color: #6c8978; font-size: 11px; }
+  .peek-line { display: block; min-width: 100%; padding: 0 5px 0 0; border-radius: 3px; }
+  .peek-line.target { background: rgba(157,230,200,.13); box-shadow: inset 2px 0 #9de6c8; color: #e0f1e5; }
+  .peek-line.target-first { background: rgba(157,230,200,.18); box-shadow: inset 3px 0 #b7f0d0; }
+  .message-actions { display: flex; gap: 5px; color: #718177; margin: -6px 0 20px 26px; }
+  .message-actions span { padding: 3px 5px; border-radius: 5px; font-size: 10px; }
+  .message-actions span:hover { background: rgba(255,255,255,.04); color: #b6c5bb; }
+
+  .composer-wrap { flex: 0 0 auto; padding: 10px max(26px, calc((100% - 900px)/2)) 13px; border-top: 1px solid var(--line); background: linear-gradient(180deg,rgba(15,22,18,.87),#111915); }
+  .composer-hints { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; color: #718177; font-size: 9px; }
+  .composer-hints kbd { color: #91a196; border: 1px solid var(--line-strong); border-radius: 4px; padding: 1px 4px; font: 8px ui-monospace,monospace; }
+  .composer { min-height: 58px; border-radius: 10px; background: #111a15; border: 1px solid rgba(157,230,200,.19); box-shadow: 0 0 0 3px rgba(157,230,200,.025); padding: 10px 11px 8px; display: flex; flex-direction: column; gap: 9px; }
+  .composer-input { color: #d5e2d8; font-size: 11px; min-height: 19px; display: flex; align-items: center; gap: 4px; flex-wrap: wrap; outline: none; }
+  .composer-placeholder { color: #54665a; }
+  .composer-bottom { display: flex; align-items: center; gap: 6px; color: #75877b; font-size: 9px; }
+  .composer-bottom .spacer { flex: 1; }
+  .composer-bottom .model-select { border: 1px solid var(--line); border-radius: 5px; padding: 3px 6px; color: #9aaba0; }
+  .send-btn { border: 0; border-radius: 6px; background: #a4e3c1; color: #13231a; font-weight: 700; width: 23px; height: 22px; cursor: pointer; }
+  .external-view { display: none; min-height: 0; flex: 1; flex-direction: column; background: #0e1411; }
+  .external-view.visible { display: flex; }
+  .doc-head { height: 52px; padding: 0 22px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 9px; }
+  .doc-title { font: 11px ui-monospace, monospace; color: #d3dfd6; }
+  .doc-path { font: 9px ui-monospace, monospace; color: #6d7e73; margin-top: 2px; }
+  .readonly-badge { margin-left: 6px; font-size: 8px; border-radius: 5px; padding: 2px 6px; color: #9caea2; border: 1px solid var(--line-strong); }
+  .doc-actions { margin-left: auto; display: flex; gap: 7px; }
+  .doc-content { padding: 25px 35px; overflow: auto; font: 11px/1.8 ui-monospace,monospace; color: #b6cbbd; }
+  .doc-content .num { display: inline-block; width: 35px; color: #506258; user-select: none; }
+  .source-content { overflow: auto; min-height: 0; flex: 1; }
+  .source-content pre { padding-bottom: 100vh; margin: 0; font: 12px/1.8 ui-monospace,monospace; }
+  .source-content .gutter { display: inline-block; width: 44px; color: var(--muted); text-align: right; padding-right: 12px; }
+  .doc-note { color: #779080; }
+  .return-chat { border: 1px solid var(--line); background: rgba(255,255,255,.025); color: #9eb0a4; border-radius: 6px; padding: 5px 8px; cursor: pointer; font-size: 9px; }
+
+  .peek {
+    position: fixed; z-index: 50; width: min(900px, calc(100vw - 300px)); height: 304px; display: none; flex-direction: column;
+    border: 1px solid rgba(190,226,202,.20); border-radius: 11px; overflow: hidden;
+    background: rgba(20,29,24,.985); box-shadow: var(--shadow), inset 0 1px rgba(255,255,255,.035); backdrop-filter: blur(18px);
+  }
+  .peek.visible { display: flex; animation: peek-in .13s ease-out; }
+  @keyframes peek-in { from { opacity: 0; transform: translateY(4px) scale(.99); } to { opacity: 1; transform: translateY(0) scale(1); } }
+  .peek-header { height: 38px; flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 0 11px; border-bottom: 1px solid var(--line); background: rgba(255,255,255,.018); }
+  .peek-icon { color: var(--green); }
+  .peek-title { font: 10px ui-monospace,monospace; color: #d0dfd5; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .peek-subtitle { color: #718177; font-size: 9px; margin-left: auto; white-space: nowrap; }
+  .peek-close { margin-left: 7px; width: 22px; height: 22px; border: 0; border-radius: 5px; background: transparent; color: #84958a; cursor: pointer; }
+  .peek-close:hover { background: rgba(255,255,255,.06); color: #d4e1d8; }
+  .peek-body { min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; padding: 9px 11px; scrollbar-color: rgba(157,230,200,.23) transparent; scrollbar-width: thin; }
+  .peek-body pre { margin: 0; white-space: pre; width: max-content; min-width: 100%; color: #b6cdbd; font: 9px/1.75 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .peek-body .gutter { display: inline-block; width: 35px; padding-left: 8px; color: #82958a; user-select: none; }
+  .peek-body .key { color: #9dd9b5; } .peek-body .str { color: #d5bd91; } .peek-body .comment { color: #74897c; }
+  .peek-footer { height: 39px; flex: 0 0 auto; border-top: 1px solid var(--line); display: flex; align-items: center; padding: 0 8px 0 11px; gap: 6px; }
+  .peek-scrollhint { color: #6c7e72; font-size: 8px; margin-right: auto; }
+  .peek-action { border: 1px solid var(--line-strong); border-radius: 5px; padding: 4px 7px; color: #a8b9ae; background: rgba(255,255,255,.025); font-size: 8px; cursor: pointer; }
+  .peek-action.primary { color: #bcf0d3; border-color: rgba(157,230,200,.22); background: rgba(157,230,200,.08); }
+
+  .context-menu, .filter-menu { display: none; position: fixed; z-index: 70; min-width: 205px; padding: 5px; border-radius: 9px; border: 1px solid rgba(205,230,212,.17); background: rgba(24,33,28,.985); box-shadow: 0 14px 38px rgba(0,0,0,.55); backdrop-filter: blur(18px); }
+  .context-menu.visible, .filter-menu.visible { display: block; animation: peek-in .1s ease-out; }
+  .context-heading { color: #74877b; font: 8px ui-monospace,monospace; padding: 6px 8px 7px; border-bottom: 1px solid var(--line); margin-bottom: 3px; }
+  .menu-item { width: 100%; min-height: 29px; display: flex; align-items: center; gap: 9px; padding: 0 8px; border: 0; border-radius: 5px; text-align: left; background: transparent; color: #c4d1c8; font-size: 10px; cursor: pointer; }
+  .menu-item:hover { background: rgba(157,230,200,.10); color: #e2eee6; }
+  .menu-item .mi { color: #8aa194; width: 14px; text-align: center; }
+  .menu-item .shortcut { color: #687a6f; margin-left: auto; font: 8px ui-monospace,monospace; }
+  .menu-separator { height: 1px; background: var(--line); margin: 4px 5px; }
+  .filter-menu { min-width: 216px; padding: 9px; }
+  .filter-title { font-size: 10px; font-weight: 650; padding: 2px 3px 7px; }
+  .filter-option { min-height: 31px; display: flex; align-items: center; gap: 8px; color: #b5c4ba; font-size: 9px; cursor: pointer; }
+  .filter-option input { accent-color: #9de6c8; }
+  .filter-help { border-top: 1px solid var(--line); margin-top: 6px; padding: 7px 3px 1px; color: #718177; font-size: 8px; line-height: 1.55; }
+  .toast { position: absolute; left: 50%; bottom: 94px; z-index: 90; transform: translate(-50%, 12px); opacity: 0; pointer-events: none; padding: 7px 11px; color: #d2e5d8; background: rgba(33,48,39,.97); border: 1px solid rgba(157,230,200,.18); border-radius: 7px; box-shadow: var(--shadow); font-size: 9px; transition: .18s ease; }
+  .toast.visible { opacity: 1; transform: translate(-50%, 0); }
+  .file-row { cursor: default; }
+  .file-row[data-ignored="true"] { display: none; }
+  .file-row[data-hidden="true"] { display: none; }
+  .file-drawer { display: none; position: absolute; z-index: 20; left: 12px; top: 58px; bottom: 12px; width: 246px; overflow: hidden; flex-direction: column; border: 1px solid rgba(205,230,212,.14); border-radius: 11px; background: rgba(19,27,22,.985); box-shadow: var(--shadow); backdrop-filter: blur(16px); }
+  .file-drawer.visible { display: flex; animation: peek-in .13s ease-out; }
+  .file-drawer-head { height: 39px; flex: 0 0 auto; display: flex; align-items: center; gap: 7px; padding: 0 9px; border-bottom: 1px solid var(--line); color: #cbd8cf; font-size: 10px; font-weight: 620; }
+  .file-drawer-head .path { color: #718177; font: 8px ui-monospace,monospace; margin-left: auto; }
+  .file-drawer-head button { border: 0; background: none; color: #819187; cursor: pointer; }
+  .tree-filter-btn { border: 1px solid var(--line); background: rgba(255,255,255,.025); color: #9bab9f; border-radius: 5px; padding: 3px 6px; cursor: pointer; font-size: 8px; }
+  .file-tree { overflow: auto; padding: 7px; }
+  .file-row { display: flex; height: 27px; align-items: center; gap: 7px; padding: 0 7px; border-radius: 5px; color: #aab9ae; font: 9px ui-monospace,monospace; }
+  .file-row:hover { background: rgba(157,230,200,.075); color: #dce9e0; }
+  .file-row .indent { width: 8px; }
+  .file-row .kind { color: #91d5ad; width: 12px; text-align: center; }
+  .file-row .kind.dim { color: #75867b; }
+  .file-row .file-status { margin-left: auto; color: #8bc69f; font-size: 8px; }
+  .tree-separator { color: #617267; font: 8px ui-monospace,monospace; padding: 8px 7px 4px; }
+  body.show-ignored .file-row[data-ignored="true"] { display: flex; opacity: .58; }
+  body.show-hidden .file-row[data-hidden="true"] { display: flex; opacity: .68; }
+  @media (max-width: 1120px) {
+    body { padding: 12px; }
+    .window { width: calc(100vw - 24px); grid-template-columns: 215px minmax(0,1fr); }
+    .conversation-inner { width: calc(100% - 50px); }
+    .title-center { padding-left: 20px; }
+    .composer-wrap { padding-left: 25px; padding-right: 25px; }
+  }
+</style>
+</head>
+<body>
+<div class="prototype-note"><span class="dot"></span>Nullwave 工作区优化 · 可交互 UI 原型</div>
+<div class="window" id="window">
+  <div class="titlebar">
+    <div class="traffic"><i></i><i></i><i></i></div>
+    <div class="title-mark">N</div><div class="title-name">Nullwave</div><div class="title-context">/ CodexWorkbench</div>
+    <div class="title-center"><span class="model">Codex · GPT-5.4</span><span>推理：高</span><span style="color:#5d7065">·</span><span>4.2k tokens</span></div>
+    <div class="title-status"><span class="status-light"></span>本地工作区</div>
+  </div>
+  <aside class="sidebar">
+    <div class="side-top">
+      <div class="brand-line"><div class="brand-icon">◉</div><div class="brand-copy"><strong>NULLWAVE</strong><small>本地开发工作台</small></div></div>
+      <div class="side-search"><span>⌕</span>搜索会话和项目 <kbd>⌘ K</kbd></div>
+    </div>
+    <div class="section-label">项目 <button aria-label="添加项目">＋</button></div>
+    <div class="project-row current"><span class="chev">⌄</span><span class="folder">▰</span><span>CodexWorkbench</span><small>main</small></div>
+    <div class="session-list" id="sessions">
+      <div class="session-item active" data-session="优化文件预览和会话滚动"><span class="session-title">优化文件预览和会话滚动</span><div class="session-meta"><span class="live">● 活跃</span><span>·</span><span>现在</span></div></div>
+      <div class="session-item" data-session="为外部文件增加工作台预览"><span class="session-title">为外部文件增加工作台预览</span><div class="session-meta">12 分钟前</div></div>
+      <div class="session-item" data-session="整理项目内的文件引用"><span class="session-title">整理项目内的文件引用</span><div class="session-meta">昨天</div></div>
+    </div>
+    <div class="section-label">最近项目</div>
+    <div class="project-row"><span class="folder" style="color:#87998e">▰</span><span>OneLab</span></div>
+    <div class="project-row"><span class="folder" style="color:#87998e">▰</span><span>Sketchbook</span></div>
+    <div class="side-bottom"><div class="avatar">Z</div><span>本地工作区</span><span class="settings">⚙</span></div>
+  </aside>
+  <main class="main">
+    <div class="toolbar">
+      <div class="crumb-icon">⌘</div><span class="crumb" id="conversationTitle">优化文件预览和会话滚动</span><span class="mode-pill">Codex 工作台</span>
+      <div class="toolbar-spacer"></div><button class="tool-btn" id="fileTreeBtn" title="打开文件树">▤ 文件</button><button class="tool-btn" title="回到最新消息" id="latestBtn">↓ 最新</button><button class="tool-btn key">⌘ D</button><button class="tool-btn">···</button>
+    </div>
+    <div class="tab-strip" id="tabs">
+      <div class="tab active" id="chatTab" data-tab="chat"><span class="tab-icon">◉</span><span>对话</span></div>
+      <div class="tab" id="sourceTab" style="display:none"><span class="tab-icon">▤</span>OneFiles.swift</div>
+      <div class="tab" id="externalTab" data-tab="external" style="display:none"><span class="tab-icon">▤</span><span>需求记录.md</span><span class="readonly">只读</span><span class="close" title="关闭标签">×</span></div>
+    </div>
+    <section class="conversation" id="conversation">
+      <div class="conversation-inner" id="conversationInner">
+        <div class="turn-meta"><span>今天 14:32</span><span class="rule"></span><span>第 18 轮</span></div>
+        <div class="message">
+          <div class="user-label">你</div>
+          <div class="user-message">请看看文件引用、命令输出和切换会话时的体验，尤其是外部路径。</div>
+        </div>
+        <div class="message">
+          <div class="assistant-head"><span class="assistant-mark">✳</span>Codex <span style="color:#62756a;font-weight:400">· 已完成</span></div>
+          <div class="assistant-copy" id="fileExample">
+            <p>我把文件区和会话列表的交互整理了一遍。文件树默认过滤 Git 忽略内容。点击 <a href="#" class="file-link" data-file="mac/OneFiles.swift" data-range="42–44">OneFiles.swift <span class="file-range">· L42–44</span></a> 可以查看对应代码范围，右键能在默认应用中打开或复制路径。</p>
+            <p>项目外的文件引用也可以在工作台里预览，例如 <a href="#" class="file-link external-link" data-file="~/Downloads/需求记录.md">需求记录.md</a>。这类标签会标明“只读”，并提供跳转到默认应用的入口。</p>
+            <p>输入里选择的文件和技能会高亮显示，例如 <span class="ref-chip"><span class="chip-icon">＠</span>OneFiles.swift</span> 与 <span class="ref-chip skill"><span class="chip-icon">✳</span>swiftui-patterns</span>。切回会话后，如果上次停在最新消息附近，会在列表完成布局后准确回到底部。</p>
+          </div>
+          <div class="change-reference file-link" data-file="mac/OneFiles.swift" data-range="42–44" data-preview="file" tabindex="0" role="button" aria-label="查看 OneFiles.swift 第 42 到 44 行修改">
+            <span class="change-icon">▤</span><span class="change-name">OneFiles.swift</span><span class="change-range">L42–44</span><span class="change-status">已修改</span><span class="change-arrow">↗</span>
+          </div>
+          <details class="activity">
+            <summary><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="1" y="3" width="18" height="14" rx="3"/><path d="m5 7 3 3-3 3m5-1h5"/></svg>运行了命令</summary>
+            <div>
+              <button class="command-line" data-preview="command" data-key="build">已运行 git status --short &amp;&amp; swift build</button>
+              <button class="command-line" data-preview="command" data-key="search">已搜索 mac 中的“visibleRows|contextMenu”</button>
+              <button class="command-line" data-preview="command" data-key="tool">已检查应用界面　cua_repl / js</button>
+            </div>
+          </details>
+          <a href="#fileExample" target="_blank" rel="noopener" class="web-link">查看 HTML 交互原型</a>
+          <div class="web-card" id="webPreview">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.3" ry="10"/><path d="M2 12h20"/></svg>
+            <div><strong>网页预览</strong><small>网站</small></div>
+            <div class="web-actions">
+              <a href="#fileExample" target="_blank" rel="noopener" id="openWebsite">打开</a>
+              <button id="webOptions" aria-label="选择打开方式或复制链接" aria-expanded="false" aria-controls="webMenu">
+                <svg width="12" height="8" viewBox="0 0 12 8" aria-hidden="true"><path d="m1 1 5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="message-actions"><span>⧉ 复制</span><span>↻ 重试</span><span>⋯ 更多</span></div>
+        <div class="turn-meta"><span>你</span><span class="rule"></span><span>刚刚</span></div>
+        <div class="message">
+          <div class="user-label">你</div>
+          <div class="user-message">
+            <div class="image-strip" id="attachments">
+              <a href="images/resource-hardware-panel.png" target="_blank"><img src="images/resource-hardware-panel.png" alt="资源面板"></a>
+              <a href="images/transcript-groups.png" target="_blank"><img src="images/transcript-groups.png" alt="活动摘要"></a>
+              <a href="images/transcript-tool-preview.png" target="_blank"><img src="images/transcript-tool-preview.png" alt="工具弹窗"></a>
+              <a href="images/menu-bar-network.png" target="_blank"><img src="images/menu-bar-network.png" alt="菜单栏状态"></a>
+            </div>
+            多张图放一排，命令执行完后只显示“运行了命令”。
+          </div>
+        </div>
+        <div class="message">
+          <div class="assistant-head"><span class="assistant-mark">✳</span>Codex <span style="color:#62756a;font-weight:400">· 正在响应</span></div>
+          <details class="activity">
+            <summary><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="5" width="13" height="12" rx="3" transform="rotate(-9 9 11)"/><path d="M7 4c.4-2 1-2 3-2l7 1q2 .3 2 3l-1 6q0 2-2 2M4 15l4-5 4 4 2-2 2 2"/></svg>已查看 4 张图像</summary>
+            <div class="image-strip" id="viewedImages"></div>
+          </details>
+          <details class="activity running">
+            <summary><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M1 4q4-2 9 0 5-2 9 0v13q-4-2-9 0-5-2-9 0ZM10 4v13"/></svg><span>正在读取 OneFiles.swift</span></summary>
+            <div><button class="command-line" data-preview="command" data-key="search">已搜索 mac 中的“visibleRows|contextMenu”</button>
+            <button class="command-line" data-preview="command" data-key="read">正在读取 OneFiles.swift</button></div>
+          </details>
+        </div>
+      </div>
+    </section>
+    <section class="external-view" id="sourceView">
+      <div class="doc-head"><div class="doc-title">OneFiles.swift</div><div class="doc-actions"><button class="return-chat" id="sourceBack">回到对话</button></div></div>
+      <div class="source-content" id="sourceBody"></div>
+    </section>
+    <section class="external-view" id="externalView">
+      <div class="doc-head"><div class="crumb-icon" style="background:rgba(157,230,200,.07)">▤</div><div><div class="doc-title">需求记录.md <span class="readonly-badge">项目外 · 只读</span></div><div class="doc-path">~/Downloads/需求记录.md</div></div><div class="doc-actions"><button class="return-chat" id="defaultApp">↗ 在默认应用中打开</button><button class="return-chat" id="backChat">回到对话</button></div></div>
+      <div class="doc-content">
+        <div><span class="num">1</span><span style="color:#a4e2bd"># 工作区交互备忘</span></div>
+        <div><span class="num">2</span></div>
+        <div><span class="num">3</span><span class="doc-note">本文件位于项目目录之外，因此在 Nullwave 中以独立只读标签预览。</span></div>
+        <div><span class="num">4</span></div>
+        <div><span class="num">5</span><span style="color:#c7d4ca">- 点击文件后打开限高预览</span></div>
+        <div><span class="num">6</span><span style="color:#c7d4ca">- 命令输出可以在卡片内滚动</span></div>
+        <div><span class="num">7</span><span style="color:#c7d4ca">- 会话切换恢复自己的滚动位置</span></div>
+        <div><span class="num">8</span></div>
+        <div><span class="num">9</span><span style="color:#a4e2bd">## 相关文件</span></div>
+        <div><span class="num">10</span><span style="color:#c7d4ca">mac/OneFiles.swift</span></div>
+      </div>
+    </section>
+    <div class="composer-wrap" id="composerWrap">
+      <div class="composer-hints"><kbd>⌘ ↵</kbd> 发送 <span>·</span> <kbd>@</kbd> 文件 <span>·</span> <kbd>$</kbd> 技能</div>
+      <div class="composer">
+        <div class="composer-input" contenteditable="true" spellcheck="false" aria-label="消息输入框">
+          <span>请继续检查</span><span class="ref-chip" contenteditable="false"><span class="chip-icon">＠</span>OneFiles.swift <span style="opacity:.48">×</span></span><span>并使用</span><span class="ref-chip skill" contenteditable="false"><span class="chip-icon">✳</span>swiftui-patterns <span style="opacity:.48">×</span></span><span class="composer-placeholder" id="caretSample">完成输入引用样式</span>
+        </div>
+        <div class="composer-bottom"><span>＋</span><span>▧</span><span class="spacer"></span><span class="model-select">Codex · GPT-5.4⌄</span><button class="send-btn" title="发送">↑</button></div>
+      </div>
+    </div>
+  </main>
+  <div class="file-drawer" id="fileDrawer">
+    <div class="file-drawer-head"><span style="color:#9de6c8">▰</span><span>项目目录</span><span class="path">CodexWorkbench</span><button id="treeFilterBtn" class="tree-filter-btn">显示内容⌄</button></div>
+    <div class="file-tree">
+      <div class="file-row"><span class="kind">▾</span><span>mac</span></div>
+      <div class="file-row"><span class="indent"></span><span class="kind">▾</span><span>Resources</span></div>
+      <div class="file-row" data-file="mac/OneFiles.swift"><span class="indent"></span><span class="kind dim">◇</span><span>OneFiles.swift</span><span class="file-status">M</span></div>
+      <div class="file-row" data-file="mac/OneCommandGroup.swift"><span class="indent"></span><span class="kind dim">◇</span><span>OneCommandGroup.swift</span></div>
+      <div class="file-row"><span class="kind">▾</span><span>docs</span></div>
+      <div class="file-row" data-file="docs/ui-proposal.html"><span class="indent"></span><span class="kind dim">◇</span><span>ui-proposal.html</span><span class="file-status">?</span></div>
+      <div class="file-row" data-hidden="true" data-file=".gitignore"><span class="kind dim">◇</span><span>.gitignore</span></div>
+      <div class="file-row" data-ignored="true" data-file="target/"><span class="kind">▸</span><span>target/</span><span class="file-status">忽略</span></div>
+      <div class="file-row" data-ignored="true" data-file=".build/"><span class="kind">▸</span><span>.build/</span><span class="file-status">忽略</span></div>
+      <div class="tree-separator">Git 忽略项默认隐藏</div>
+    </div>
+  </div>
+  <div class="peek" id="peek" role="dialog" aria-label="内容预览">
+    <div class="peek-header"><span class="peek-icon" id="peekIcon">▤</span><span class="peek-title" id="peekTitle">OneFiles.swift</span><span class="peek-subtitle" id="peekSubtitle">Swift · L42–44</span><button class="peek-close" id="peekClose" aria-label="关闭预览">×</button></div>
+    <div class="peek-body" id="peekBody"></div>
+    <div class="peek-footer"><span class="peek-scrollhint">固定高度 · 可在卡片内滚动</span><button class="peek-action" id="peekDefault">默认应用 ↗</button><button class="peek-action primary" id="peekOpen">在文件视图中打开</button></div>
+  </div>
+  <div class="context-menu" id="webMenu">
+    <button class="menu-item"><span class="mi" aria-hidden="true">◉</span>Google Chrome</button>
+    <button class="menu-item"><span class="mi" aria-hidden="true">◈</span>Safari</button>
+    <button class="menu-item"><span class="mi" aria-hidden="true">▤</span>TencentDocs</button>
+    <button class="menu-item"><span class="mi" aria-hidden="true">❯</span>cmux</button>
+    <button class="menu-item"><span class="mi" aria-hidden="true">›_</span>iTerm</button>
+    <div class="menu-separator"></div>
+    <button class="menu-item" id="copyWebsite"><span class="mi" aria-hidden="true">⧉</span>复制链接</button>
+  </div>
+  <div class="context-menu" id="contextMenu">
+    <div class="context-heading" id="contextHeading">mac/OneFiles.swift</div>
+    <button class="menu-item" data-action="workspace"><span class="mi">▤</span>在工作台文件视图中打开</button>
+    <button class="menu-item" data-action="default"><span class="mi">↗</span>在默认应用中打开</button>
+    <button class="menu-item" data-action="finder"><span class="mi">⌕</span>在 Finder 中显示</button>
+    <div class="menu-separator"></div>
+    <button class="menu-item" data-action="copy"><span class="mi">▢</span>复制路径 <span class="shortcut">⌘ ⇧ C</span></button>
+  </div>
+  <div class="filter-menu" id="filterMenu">
+    <div class="filter-title">文件树显示</div>
+    <label class="filter-option"><input type="checkbox" id="hiddenToggle"> 显示点文件</label>
+    <label class="filter-option"><input type="checkbox" id="ignoredToggle"> 显示 Git 忽略项</label>
+    <div class="filter-help">忽略内容默认隐藏。通过对话中的明确引用仍可打开。Git 忽略规则会按项目目录应用。</div>
+  </div>
+  <div class="toast" id="toast"></div>
+</div>
+<div class="tree-panel" aria-hidden="true"></div>
+<script>
+(() => {
+  const conversation = document.getElementById('conversation');
+  const conversationInner = document.getElementById('conversationInner');
+  const peek = document.getElementById('peek');
+  const peekBody = document.getElementById('peekBody');
+  const peekTitle = document.getElementById('peekTitle');
+  const peekSubtitle = document.getElementById('peekSubtitle');
+  const peekIcon = document.getElementById('peekIcon');
+  const contextMenu = document.getElementById('contextMenu');
+  const filterMenu = document.getElementById('filterMenu');
+  const toast = document.getElementById('toast');
+  let currentFile = 'mac/OneFiles.swift', currentRange = '', toastTimer = 0, currentAnchor = null;
+
+  const filePreview = Array.from({ length: 70 }, (_, index) => {
+    const line = index + 1;
+    const source = {
+      37: '    private var treeWidth: CGFloat {',
+      38: '        min(maximum, max(minimum, CGFloat(desiredTreeWidth)))',
+      39: '    }',
+      40: '',
+      41: '    private var visibleRows: [FileEntry] {',
+      42: '        guard rootOpen else { return [] }',
+      43: '        return browser.rows.filter { entry in',
+      44: '            !gitIgnoredPaths.contains(entry.path)',
+      45: '        }',
+      46: '    }',
+      47: '',
+      48: '    private func fileRow(_ row: FileEntry) -> some View {',
+      49: '        HStack(spacing: 6) {',
+      50: '            FileTypeIcon(icon: .resolve(row.name))',
+      51: '            Text(row.name)',
+      52: '        }',
+      53: '    }'
+    };
+    return source[line] || '';
+  }).join('\n');
+  const attachments = document.getElementById('attachments');
+  document.getElementById('viewedImages').innerHTML = attachments.innerHTML;
+  const commandPreview = {
+    build: `$ git status --short && swift build
+ M mac/OneFiles.swift
+ M mac/OneCommandGroup.swift
+
+Build complete! (0.8s)
+Process finished with exit code 0`,
+    search: `$ rg -n "visibleRows|contextMenu" mac/
+mac/OneFiles.swift:1102:    private var visibleRows: [FileEntry] {
+mac/OneFiles.swift:1142:    private func fileRow(_ row: FileEntry) -> some View {
+mac/OneFileMenu.swift:3:enum FileTreeAction: String, Identifiable {`,
+    tool: `cua_repl / js
+{ "title": "检查应用界面" }
+
+窗口已打开。`,
+    read: `$ cat mac/OneFiles.swift\n${filePreview}`
+  };
+  const fileLineHtml = (text, range = '') => {
+    const match = String(range).match(/(\d+)[^\d]+(\d+)/);
+    const start = match ? Number(match[1]) : 0;
+    const end = match ? Number(match[2]) : 0;
+    return text.split('\n').map((line, i) => {
+      const lineNumber = i + 1;
+      const selected = start && lineNumber >= start && lineNumber <= end;
+      const first = selected && lineNumber === start;
+      const safe = line.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+      return `<span class="peek-line${selected ? ' target' : ''}${first ? ' target-first' : ''}" data-line="${lineNumber}"><span class="gutter">${String(lineNumber).padStart(2, ' ')}</span>${safe}</span>`;
+    }).join('');
+  };
+
+  function basename(path) {
+    const clean = (path || '').replace(/\\/g, '/').replace(/\/$/, '');
+    return clean.split('/').pop() || clean;
+  }
+  function placeCard(anchor) {
+    const column = conversationInner.getBoundingClientRect();
+    const width = Math.min(column.width, window.innerWidth - 28);
+    const height = 304;
+    const x = Math.max(14, Math.min(column.left + (column.width - width) / 2, window.innerWidth - width - 14));
+    const rect = anchor.getBoundingClientRect();
+    const below = rect.bottom + 8;
+    const top = below + height < window.innerHeight - 28
+      ? below
+      : Math.max(56, rect.top - height - 8);
+    peek.style.width = `${width}px`;
+    peek.style.left = `${x}px`;
+    peek.style.top = `${top}px`;
+  }
+  function showPeek(anchor, type) {
+    if (currentAnchor === anchor && peek.classList.contains('visible')) {
+      peek.classList.remove('visible'); currentAnchor = null; return;
+    }
+    currentAnchor = anchor;
+    peekBody.scrollTop = 0;
+    const file = anchor.dataset.file || 'mac/OneFiles.swift';
+    currentRange = anchor.dataset.range || '';
+    if (type === 'command') {
+      const key = anchor.dataset.key;
+      currentFile = '命令输出'; currentRange = '';
+      peekIcon.textContent = '›_'; peekTitle.textContent = key === 'tool' ? 'cua_repl / js' : '命令输出'; peekSubtitle.textContent = key === 'read' ? '执行中' : '已完成';
+      peekBody.innerHTML = `<pre>${fileLineHtml(commandPreview[key])}</pre>`;
+      document.getElementById('peekOpen').textContent = '关闭';
+      document.getElementById('peekDefault').style.display = 'none';
+    } else {
+      currentFile = file;
+      peekIcon.textContent = '▤'; peekTitle.textContent = basename(file);
+      const kind = file.endsWith('.swift') ? 'Swift' : file.endsWith('.md') ? 'Markdown' : '文件';
+      peekSubtitle.textContent = [kind, currentRange ? 'L' + currentRange : '', file.includes('Downloads') ? '项目外 · 只读' : ''].filter(Boolean).join(' · ');
+      peekBody.innerHTML = `<pre>${fileLineHtml(filePreview, currentRange)}</pre>`;
+      requestAnimationFrame(() => {
+        const firstLine = peekBody.querySelector('.target-first');
+        if (firstLine) firstLine.scrollIntoView({ block: 'start' });
+      });
+      document.getElementById('peekOpen').textContent = file.includes('Downloads') ? '打开只读预览' : '在文件视图中打开';
+      document.getElementById('peekDefault').style.display = 'inline-block';
+    }
+    placeCard(anchor);
+    peek.classList.add('visible');
+  }
+  document.querySelectorAll('.file-link, .file-row, .command-line').forEach(el => {
+    const type = el.dataset.preview || 'file';
+    el.addEventListener('click', e => {
+      if (el.classList.contains('file-link')) e.preventDefault();
+      showPeek(el, type);
+    });
+    if (type === 'file') el.addEventListener('contextmenu', e => { e.preventDefault(); openContext(e.clientX, e.clientY, el.dataset.file || currentFile); });
+  });
+  peek.addEventListener('contextmenu', e => e.preventDefault());
+  document.getElementById('peekClose').addEventListener('click', () => { peek.classList.remove('visible'); currentAnchor = null; });
+
+  function openContext(x, y, file) {
+    peek.classList.remove('visible'); currentAnchor = null; currentFile = file;
+    document.getElementById('contextHeading').textContent = file;
+    contextMenu.style.left = `${Math.min(x, window.innerWidth - 225)}px`;
+    contextMenu.style.top = `${Math.min(y, window.innerHeight - 165)}px`;
+    contextMenu.classList.add('visible'); filterMenu.classList.remove('visible');
+  }
+  contextMenu.querySelectorAll('.menu-item').forEach(button => button.addEventListener('click', () => {
+    const action = button.dataset.action;
+    const name = action === 'default' ? '已请求系统在默认应用中打开 ' + currentFile
+      : action === 'finder' ? '已在 Finder 中定位 ' + currentFile
+      : action === 'copy' ? '已复制路径：' + currentFile
+      : '已在工作台文件视图中打开 ' + currentFile;
+    contextMenu.classList.remove('visible'); showToast(name);
+    if (action === 'workspace' && currentFile.includes('Downloads')) openExternal();
+  }));
+
+  const webMenu = document.getElementById('webMenu');
+  const webOptions = document.getElementById('webOptions');
+  function closeWebMenu() {
+    webOptions.setAttribute('aria-expanded', 'false');
+    webMenu.classList.remove('visible');
+  }
+  function positionWebMenu() {
+    if (!webMenu.classList.contains('visible')) return;
+    const rect = webOptions.getBoundingClientRect();
+    const bounds = conversation.getBoundingClientRect();
+    if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) return closeWebMenu();
+    webMenu.style.left = (rect.right - webMenu.offsetWidth) + 'px';
+    webMenu.style.top = (rect.bottom + webMenu.offsetHeight + 8 < innerHeight
+      ? rect.bottom + 6 : rect.top - webMenu.offsetHeight - 6) + 'px';
+  }
+  webOptions.addEventListener('click', () => {
+    if (webMenu.classList.contains('visible')) return closeWebMenu();
+    webOptions.setAttribute('aria-expanded', 'true');
+    webMenu.classList.add('visible');
+    positionWebMenu();
+    webMenu.querySelector('button').focus({preventScroll: true});
+  });
+  webMenu.addEventListener('click', async e => {
+    const button = e.target.closest('button');
+    if (!button) return;
+    closeWebMenu();
+    webOptions.focus({preventScroll: true});
+    if (button.id === 'copyWebsite') {
+      const link = document.getElementById('openWebsite').href;
+      try { await navigator.clipboard.writeText(link); showToast('已复制链接'); }
+      catch { window.prompt('复制网页链接', link); }
+    } else {
+      showToast('原型演示 · 使用 ' + button.lastChild.textContent + ' 打开网页');
+    }
+  });
+  conversation.addEventListener('scroll', positionWebMenu);
+  window.addEventListener('resize', closeWebMenu);
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && webMenu.classList.contains('visible')) {
+      closeWebMenu();
+      webOptions.focus({preventScroll: true});
+    }
+  });
+  document.getElementById('fileTreeBtn').addEventListener('click', () => document.getElementById('fileDrawer').classList.toggle('visible'));
+  document.getElementById('treeFilterBtn').addEventListener('click', e => {
+    e.stopPropagation();
+    const r = e.currentTarget.getBoundingClientRect();
+    filterMenu.style.left = `${Math.min(r.left, window.innerWidth - 230)}px`;
+    filterMenu.style.top = `${r.bottom + 7}px`;
+    filterMenu.classList.toggle('visible'); contextMenu.classList.remove('visible');
+  });
+  document.getElementById('hiddenToggle').addEventListener('change', e => document.body.classList.toggle('show-hidden', e.target.checked));
+  document.getElementById('ignoredToggle').addEventListener('change', e => document.body.classList.toggle('show-ignored', e.target.checked));
+
+  function openExternal() {
+    document.getElementById('sourceView').classList.remove('visible');
+    document.getElementById('sourceTab').classList.remove('active');
+    document.getElementById('chatTab').classList.remove('active');
+    document.getElementById('externalTab').style.display = 'flex';
+    document.getElementById('externalTab').classList.add('active');
+    document.getElementById('externalView').classList.add('visible');
+    conversation.style.display = 'none'; document.getElementById('composerWrap').style.display = 'none';
+    contextMenu.classList.remove('visible'); peek.classList.remove('visible');
+  }
+  function backChat() {
+    document.getElementById('sourceView').classList.remove('visible');
+    document.getElementById('sourceTab').classList.remove('active');
+    document.getElementById('externalView').classList.remove('visible');
+    conversation.style.display = ''; document.getElementById('composerWrap').style.display = '';
+    document.getElementById('externalTab').classList.remove('active'); document.getElementById('chatTab').classList.add('active');
+  }
+  function openSource() {
+    document.getElementById('externalTab').classList.remove('active');
+    document.getElementById('externalView').classList.remove('visible');
+    document.getElementById('chatTab').classList.remove('active');
+    document.getElementById('sourceTab').style.display = 'flex';
+    document.getElementById('sourceTab').classList.add('active');
+    document.getElementById('sourceView').classList.add('visible');
+    conversation.style.display = 'none'; document.getElementById('composerWrap').style.display = 'none';
+    document.querySelector('#sourceBody .target-first')?.scrollIntoView({ block: 'start' });
+  }
+  document.getElementById('sourceTab').addEventListener('click', openSource);
+  document.getElementById('sourceBack').addEventListener('click', backChat);
+  document.getElementById('backChat').addEventListener('click', backChat);
+  document.getElementById('defaultApp').addEventListener('click', () => showToast('已请求系统在默认应用中打开需求记录.md'));
+  document.getElementById('chatTab').addEventListener('click', backChat);
+  document.getElementById('externalTab').addEventListener('click', openExternal);
+  document.getElementById('peekOpen').addEventListener('click', () => {
+    const name = currentFile;
+    peek.classList.remove('visible'); currentAnchor = null;
+    if (name === '命令输出') return;
+    if (basename(name) === 'OneFiles.swift') {
+      const source = document.getElementById('sourceBody');
+      source.innerHTML = `<pre>${fileLineHtml(filePreview, currentRange)}</pre>`;
+      source.scrollTop = 0;
+      openSource();
+      return;
+    }
+    if (name.includes('Downloads')) openExternal(); else showToast('已在文件视图中打开 ' + basename(name));
+  });
+  document.getElementById('peekDefault').addEventListener('click', () => { peek.classList.remove('visible'); currentAnchor = null; showToast('已请求系统在默认应用中打开 ' + basename(currentFile)); });
+
+  document.querySelectorAll('.session-item').forEach((row, index) => row.addEventListener('click', () => {
+    document.querySelectorAll('.session-item').forEach(item => item.classList.remove('active'));
+    row.classList.add('active'); document.getElementById('conversationTitle').textContent = row.dataset.session;
+    backChat();
+    requestAnimationFrame(() => { conversation.scrollTop = conversation.scrollHeight; showToast('已恢复会话位置 · 最新消息'); });
+  }));
+  document.getElementById('latestBtn').addEventListener('click', () => conversation.scrollTo({top: conversation.scrollHeight, behavior: 'smooth'}));
+  window.addEventListener('resize', () => { if (currentAnchor && peek.classList.contains('visible')) placeCard(currentAnchor); });
+  document.querySelector('.send-btn').addEventListener('click', () => showToast('原型演示：引用标记会随消息保留'));
+  document.addEventListener('click', e => {
+    if (!webOptions.contains(e.target) && !webMenu.contains(e.target)) closeWebMenu();
+    if (!peek.contains(e.target) && !e.target.closest('.file-link, .file-row, .command-line')) { peek.classList.remove('visible'); currentAnchor = null; }
+    if (!contextMenu.contains(e.target)) contextMenu.classList.remove('visible');
+    if (!filterMenu.contains(e.target) && e.target.id !== 'treeFilterBtn') filterMenu.classList.remove('visible');
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') { contextMenu.classList.remove('visible'); filterMenu.classList.remove('visible'); peek.classList.remove('visible'); currentAnchor = null; } });
+  function showToast(text) {
+    toast.textContent = text; toast.classList.add('visible'); clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('visible'), 1900);
+  }
+
+  // Start at the newest message, matching the proposed session activation behavior.
+  requestAnimationFrame(() => {
+    if (location.hash === '#webPreview') document.getElementById('webPreview').scrollIntoView({block:'center'});
+    else if (location.hash === '#fileExample') document.getElementById('fileExample').scrollIntoView({block:'start'});
+    else conversation.scrollTop = conversation.scrollHeight;
+  });
+})();
+</script>
+</body>
+</html>

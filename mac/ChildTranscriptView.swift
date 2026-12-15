@@ -22,11 +22,8 @@ struct ChildTranscriptView: View {
             ScrollViewReader { scroll in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: max(8, typography.pointSize * 0.6)) {
-                        ForEach(TranscriptRow.project(reader.messages)) { row in
-                            switch row {
-                            case .message(let message): TerminalItem(message: message)
-                            case .commands(let commands): CommandSummaryRow(messages: commands)
-                            }
+                        ForEach(reader.transcriptRows) { row in
+                            TranscriptRowView(row: row)
                         }
                         if let problem = reader.errorMessage {
                             Text(verbatim: problem).foregroundStyle(TerminalInk.pink).textSelection(.enabled)
@@ -35,21 +32,28 @@ struct ChildTranscriptView: View {
                             if reader.followReady { Text("暂无会话记录").foregroundStyle(TerminalInk.subtle) }
                             else { ProgressView("正在读取子代理会话…").controlSize(.small) }
                         }
-                        Color.clear.frame(height: 1).id("child-output-end")
+                        Color.clear.frame(height: 12).id("child-output-end")
                     }
-                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding([.horizontal, .top], 12).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .focusable().focused($transcriptFocused)
                 .onExitCommand { if isActive { onClose() } }
-                .onAppear { if isActive { transcriptFocused = true } }
+                .onAppear {
+                    if isActive { transcriptFocused = true }
+                    if isActive && !reader.messages.isEmpty { scrollToEnd(scroll) }
+                }
                 .onChange(of: reader.messages.last) { _ in
-                    if isActive && follow { scroll.scrollTo("child-output-end", anchor: .bottom) }
+                    if isActive && follow { scrollToEnd(scroll) }
+                }
+                .onChange(of: isActive) { active in
+                    if active && follow && !reader.messages.isEmpty { scrollToEnd(scroll) }
                 }
                 .onChange(of: follow) { active in
-                    if isActive && active { scroll.scrollTo("child-output-end", anchor: .bottom) }
+                    if isActive && active { scrollToEnd(scroll) }
                 }
             }
         }
+        .environment(\.transcriptSession, reader)
         .environment(\.openChildThread, { id, path in
             openChild?(reader.childThreadID(id, path: path) ?? id, path)
         })
@@ -96,5 +100,12 @@ struct ChildTranscriptView: View {
     private func read() {
         needsRead = false
         reader.watchChild(agentID, path: path, via: session, visible: windowVisible && isActive)
+    }
+
+    private func scrollToEnd(_ scroll: ScrollViewProxy) {
+        scroll.scrollTo("child-output-end", anchor: .bottom)
+        DispatchQueue.main.async {
+            scroll.scrollTo("child-output-end", anchor: .bottom)
+        }
     }
 }

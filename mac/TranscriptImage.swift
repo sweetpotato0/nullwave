@@ -41,6 +41,23 @@ enum TranscriptImage: Equatable, Hashable {
         return .url(url.absoluteString)
     }
 
+    /// Desktop history can include both the attachment manifest and text tags around the
+    /// image parts. Strip only that framing from the display copy of a message with images.
+    static func requestText(_ body: String) -> String {
+        var text = body
+        if body.range(of: #"\A\s*# Files mentioned by the user:[ \t]*\R"#, options: .regularExpression) != nil,
+           let request = body.range(of: #"(?m)^## My request:[ \t]*(?:\R|\z)"#, options: .regularExpression),
+           body[..<request.lowerBound].range(of: #"(?m)^Image attachment: true[ \t]*$"#, options: .regularExpression) != nil {
+            text = String(body[request.upperBound...])
+        }
+        if text.contains("<image name=[Image #") {
+            text = text.replacingOccurrences(
+                of: #"(?m)^<image name=\[Image #\d+\](?: path="[^"\r\n]*")?>\s*</image>[ \t]*$"#,
+                with: "", options: .regularExpression)
+        }
+        return text == body ? body : text.trimmingCharacters(in: .newlines)
+    }
+
     static func attachments(in item: [String: Any], directory: URL?) -> [Self] {
         let parts: [[String: Any]]
         switch item["type"] as? String {

@@ -49,11 +49,12 @@ struct FileEntry: Identifiable {
     let directory: Bool
     let link: Bool
     let regular: Bool
+    let ignored: Bool
     var id: String { path }
     var depth: Int { path.split(separator: "/").count - 1 }
 }
 
-private enum FileBrowserIO {
+enum FileBrowserIO {
     static let maxBytes = 1024 * 1024
     private static let maxImageBytes = 64 * 1024 * 1024
 
@@ -129,11 +130,43 @@ private enum FileBrowserIO {
             entries.append(FileEntry(path: relative.isEmpty ? name : relative + "/" + name, name: name,
                                      directory: (info.st_mode & S_IFMT) == S_IFDIR,
                                      link: (info.st_mode & S_IFMT) == S_IFLNK,
-                                     regular: (info.st_mode & S_IFMT) == S_IFREG))
+                                     regular: (info.st_mode & S_IFMT) == S_IFREG, ignored: false))
+        }
+        let ignored = ignoredPaths(root, entries: entries.map(\.path))
+        entries = entries.map { entry in
+            FileEntry(path: entry.path, name: entry.name, directory: entry.directory, link: entry.link,
+                      regular: entry.regular, ignored: ignored.contains(entry.path))
         }
         return entries.sorted {
             if $0.directory != $1.directory { return $0.directory }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private static func ignoredPaths(_ root: URL, entries: [String]) -> Set<String> {
+        guard !entries.isEmpty else { return [] }
+        let input = entries.joined(separator: "\0") + "\0"
+        let output = Pipe()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["-C", root.path, "check-ignore", "--stdin", "-z", "--no-index"]
+        let stdin = Pipe()
+        process.standardInput = stdin
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            // Git may fill stdout before consuming all the paths in a large folder.
+            DispatchQueue.global(qos: .utility).async {
+                defer { try? stdin.fileHandleForWriting.close() }
+                try? stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+            }
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return [] }
+            return Set(data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) })
+        } catch {
+            return []
         }
     }
 
@@ -573,6 +606,7 @@ struct OneFiles: View {
     @State private var filesOpen = true
     @State private var branch: String?
     @State private var includeHidden = false
+    @State private var includeIgnored = false
     @AppStorage("nullwave.fileWordWrap") private var wrap = true
     @AppStorage("nullwave.editorTabSize") private var tabSize = 4
     @AppStorage("nullwave.filePreviewZoom") private var zoom = 100
@@ -779,7 +813,16 @@ struct OneFiles: View {
             }.buttonStyle(.plain).accessibilityLabel("Git 改动").help("Git 改动")
             Spacer(minLength: 0)
             HStack(spacing: 2) {
-                tool(includeHidden ? "eye.fill" : "eye", "显示或隐藏点文件") { includeHidden.toggle() }
+                Menu {
+                    Toggle(isOn: $includeHidden) { Label("显示点文件", systemImage: "eye") }
+                    Toggle(isOn: $includeIgnored) { Label("显示 Git 忽略项", systemImage: "eye.slash") }
+                } label: {
+                    Image(systemName: includeHidden || includeIgnored ? "eye.fill" : "eye")
+                        .frame(width: 20, height: 23).contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .font(.system(size: 11)).foregroundColor(fileMuted)
+                .help("文件树显示选项").accessibilityLabel("文件树显示选项")
                 tool("arrow.clockwise", "刷新文件和改动") { refresh() }
             }
         }
@@ -1101,9 +1144,11 @@ struct OneFiles: View {
     }
     private var visibleRows: [FileEntry] {
         guard rootOpen else { return [] }
-        if includeHidden { return browser.rows }
         let skip = browser.scope.split(separator: "/").count
-        return browser.rows.filter { !$0.path.split(separator: "/").dropFirst(skip).contains(where: { $0.first == "." }) }
+        return browser.rows.filter {
+            let hidden = $0.path.split(separator: "/").dropFirst(skip).contains(where: { $0.first == "." })
+            return (includeHidden || !hidden) && (includeIgnored || !$0.ignored)
+        }
     }
 
     private var treeRoot: some View {

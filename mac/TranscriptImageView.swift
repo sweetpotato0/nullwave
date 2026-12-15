@@ -152,6 +152,7 @@ actor TranscriptImageLoader {
 struct TranscriptImageTile: View {
     let image: TranscriptImage
     var maxDimension: CGFloat = 240
+    var stripHeight: CGFloat?
     var caption = "图片"
     var onPreview: ((LoadedTranscriptImage) -> Void)?
     @Environment(\.isOverviewPreview) private var overview
@@ -161,25 +162,36 @@ struct TranscriptImageTile: View {
     @State private var failed = false
     @State private var attempt = 0
 
+    @ViewBuilder private func thumbnail(_ artwork: CGImage) -> some View {
+        let image = Image(decorative: artwork, scale: 1).resizable()
+        if let stripHeight {
+            let ratio = CGFloat(artwork.width) / CGFloat(artwork.height)
+            let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+            image.scaledToFill()
+                .frame(width: stripHeight * min(3, max(0.55, ratio)), height: stripHeight)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(TerminalInk.text.opacity(0.18)))
+                .contentShape(shape)
+        } else {
+            image.scaledToFit()
+                .frame(maxWidth: min(maxDimension, CGFloat(artwork.width)),
+                       maxHeight: min(maxDimension, CGFloat(artwork.height)), alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+        }
+    }
+
     var body: some View {
         Group {
             if overview {
                 if let cached = TranscriptImageLoader.shared.cached(image) {
-                    Image(decorative: cached.thumbnail, scale: 1)
-                        .resizable().aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: maxDimension, maxHeight: maxDimension, alignment: .leading)
+                    thumbnail(cached.thumbnail)
                 } else { Label(caption, systemImage: "photo").font(.caption) }
             } else if let loaded {
-                let artwork = loaded.thumbnail
                 Button {
                     if let onPreview { onPreview(loaded) } else { preview = loaded.url }
                 } label: {
-                    Image(decorative: artwork, scale: 1)
-                        .resizable().aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: min(maxDimension, CGFloat(artwork.width)),
-                               maxHeight: min(maxDimension, CGFloat(artwork.height)), alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                    thumbnail(loaded.thumbnail)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("预览" + caption)
@@ -230,35 +242,51 @@ struct TranscriptImageTile: View {
 /// Quick Look receives the originals, so its gallery, magnification and share actions use full-resolution files.
 struct TranscriptImageGallery: View {
     let images: [TranscriptImage]
+    var compact = false
+    @Environment(\.isOverviewPreview) private var overview
     @State private var preview: URL?
     @State private var originals: [LoadedTranscriptImage] = []
     @State private var galleryTask: Task<Void, Never>?
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 105, maximum: 240), alignment: .leading)],
-                  alignment: .leading, spacing: 7) {
-            ForEach(images.indices, id: \.self) { index in
-                TranscriptImageTile(image: images[index], caption: "图片 \(index + 1)") { selected in
-                    galleryTask?.cancel()
-                    originals = [selected]
-                    preview = selected.url
-                    galleryTask = Task {
-                        var items: [LoadedTranscriptImage] = []
-                        for (position, image) in images.enumerated() {
-                            if position == index { items.append(selected) }
-                            else if let loaded = try? await TranscriptImageLoader.shared.load(image) {
-                                items.append(loaded)
-                            }
-                            if Task.isCancelled { return }
-                        }
-                        originals = items
-                    }
-                }
-                .id(images[index])
+        Group {
+            if overview {
+                // ImageRenderer cannot draw native scroll views in the session overview.
+                HStack(spacing: 5) { tiles(height: 54) }
+                    .fixedSize().frame(maxWidth: .infinity, alignment: .leading).clipped()
+            } else if images.count == 1 && !compact {
+                tiles(height: nil)
+            } else {
+                let height: CGFloat = 82
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 5) { tiles(height: height) }
+                }.frame(height: height)
             }
         }
         .quickLookPreview($preview, in: originals.map(\.url))
         .onDisappear { galleryTask?.cancel() }
+    }
+
+    private func tiles(height: CGFloat?) -> some View {
+        ForEach(images.indices, id: \.self) { index in
+            TranscriptImageTile(image: images[index], stripHeight: height, caption: "图片 \(index + 1)") { selected in
+                galleryTask?.cancel()
+                originals = [selected]
+                preview = selected.url
+                galleryTask = Task {
+                    var items: [LoadedTranscriptImage] = []
+                    for (position, image) in images.enumerated() {
+                        if position == index { items.append(selected) }
+                        else if let loaded = try? await TranscriptImageLoader.shared.load(image) {
+                            items.append(loaded)
+                        }
+                        if Task.isCancelled { return }
+                    }
+                    originals = items
+                }
+            }
+            .id(images[index])
+        }
     }
 }
 

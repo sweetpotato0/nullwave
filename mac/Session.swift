@@ -70,6 +70,9 @@ struct SessionMessage: Identifiable, Equatable {
     var text: String
     var activity: SessionActivity? = nil
     var images: [TranscriptImage] = []
+    // Only explicit image inspections share a disclosure, never user attachments or generated images.
+    var imageViewTurn: String? = nil
+    var webPreviews: [URL] = []
 }
 
 struct SessionQueuedSubmission: Identifiable, Equatable {
@@ -102,10 +105,30 @@ final class HistoryMarkdownWarmup {
     }
 }
 
+enum CommandAction: Equatable {
+    case read(String)
+    case list(String)
+    case search(String, String)
+    case run(String)
+    case tool(String)
+
+    init(_ action: [String: Any], fallback: String) {
+        let path = (action["path"] as? String) ?? (action["name"] as? String) ?? ""
+        let name = (path as NSString).lastPathComponent
+        switch action["type"] as? String {
+        case "read": self = .read(name.isEmpty ? "文件" : name)
+        case "listFiles": self = .list(name.isEmpty ? "目录" : name)
+        case "search": self = .search(name, action["query"] as? String ?? "")
+        default: self = .run(action["command"] as? String ?? fallback)
+        }
+    }
+}
+
 struct CommandExecutionInfo: Equatable {
     let turn: String
     let raw: String
     let display: String
+    let actions: [CommandAction]
     let exploresFiles: Bool
     let userInitiated: Bool
 
@@ -119,7 +142,13 @@ struct CommandExecutionInfo: Equatable {
         userInitiated = (item["source"] as? String).map { $0 == "userShell" } ?? previous?.userInitiated ?? false
         // A single server-parsed action already carries the dequoted shell -c payload.
         let action = actions?.count == 1 ? actions?.first?["command"] as? String : nil
-        display = !raw.isEmpty ? Self.displayCommand(raw, parsed: action) : (action ?? previous?.display ?? "")
+        let display = !raw.isEmpty ? Self.displayCommand(raw, parsed: action) : (action ?? previous?.display ?? "")
+        self.display = display
+        if let actions, !actions.isEmpty {
+            self.actions = actions.map { CommandAction($0, fallback: display) }
+        } else {
+            self.actions = previous?.actions ?? [.run(display)]
+        }
     }
 
     static func displayCommand(_ raw: String, parsed: String?) -> String {
@@ -141,14 +170,99 @@ struct AgentThreadTarget: Identifiable, Equatable {
     let path: String
 }
 
+struct FileChangeReference: Identifiable, Equatable {
+    let path: String
+    let startLine: Int?
+    let endLine: Int?
+
+    var id: String { path + ":" + String(startLine ?? 0) + ":" + String(endLine ?? 0) }
+    var range: ClosedRange<Int>? {
+        guard let startLine, startLine > 0 else { return nil }
+        return startLine...max(startLine, endLine ?? startLine)
+    }
+
+    init?(change: [String: Any]) {
+        let kind = change["kind"] as? [String: Any]
+        let path = (change["path"] as? String)
+            ?? (kind?["path"] as? String)
+            ?? (kind?["move_path"] as? String)
+        guard let path, !path.isEmpty else { return nil }
+        self.path = path
+
+        let startValue = change["startLine"] ?? change["newStartLine"] ?? change["line"]
+            ?? (change["lineRange"] as? [String: Any])?["startLine"]
+            ?? (kind?["startLine"] ?? kind?["newStartLine"] ?? kind?["line"])
+        if let start = Self.integer(startValue) {
+            let endValue = change["endLine"] ?? change["newEndLine"]
+                ?? (change["lineRange"] as? [String: Any])?["endLine"]
+                ?? (kind?["endLine"] ?? kind?["newEndLine"])
+            let end = Self.integer(endValue) ?? start
+            startLine = start
+            endLine = max(start, end)
+            return
+        }
+
+        let diff = (change["diff"] as? String) ?? (kind?["diff"] as? String) ?? ""
+        let ranges = Self.newLineRanges(in: diff)
+        startLine = ranges.map { $0.lowerBound }.min()
+        endLine = ranges.map { $0.upperBound }.max()
+    }
+
+    private static func integer(_ value: Any?) -> Int? {
+        if let value = value as? Int { return value }
+        if let value = value as? NSNumber { return value.intValue }
+        if let value = value as? String { return Int(value) }
+        return nil
+    }
+
+    private static func newLineRanges(in diff: String) -> [ClosedRange<Int>] {
+        let header = try! NSRegularExpression(pattern: #"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@"#)
+        var cursor: Int?
+        var changedLines = [Int]()
+        var deletionAnchors = [Int]()
+        for rawLine in diff.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            let nsLine = line as NSString
+            if let match = header.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) {
+                guard let startRange = Range(match.range(at: 1), in: line), let start = Int(line[startRange]) else {
+                    cursor = nil
+                    continue
+                }
+                cursor = start
+                continue
+            }
+            guard let lineNumber = cursor, !line.hasPrefix("\\ No newline") else { continue }
+            if line.hasPrefix("+++") || line.hasPrefix("---") { continue }
+            if line.hasPrefix("+") {
+                changedLines.append(lineNumber)
+                cursor = lineNumber + 1
+            } else if line.hasPrefix("-") {
+                deletionAnchors.append(lineNumber)
+            } else if line.hasPrefix(" ") {
+                cursor = lineNumber + 1
+            } else {
+                cursor = nil
+            }
+        }
+        let lines = changedLines.isEmpty ? deletionAnchors : changedLines
+        guard let first = lines.min(), let last = lines.max() else { return [] }
+        return [first...last]
+    }
+}
+
 struct SessionActivity: Equatable {
     var context = ""
     var output = ""
     var status = ""
     var agentTargets: [AgentThreadTarget] = []
+    var fileChanges: [FileChangeReference] = []
     var exitCode: Int? = nil
     var command: CommandExecutionInfo? = nil
+    // Only consecutive tool calls from the same turn may share a disclosure.
+    var groupTurn: String?
+    var toolTitle: String?
     var approvalBoundary = false
+    var backgroundExit: String?
     var commandFailed: Bool { status == "failed" || status == "declined" || (exitCode.map { $0 != 0 } ?? false) }
 
     // Limit the on-screen tail of a single command. Keep Unicode scalars intact.
@@ -157,12 +271,6 @@ struct SessionActivity: Equatable {
         guard value.utf8.count > limit else { return value }
         let cut = value.utf8.index(value.utf8.endIndex, offsetBy: -limit)
         return "…\n" + String(decoding: value.utf8[cut...].drop(while: { ($0 & 0xc0) == 0x80 }), as: UTF8.self)
-    }
-
-    var detail: String {
-        var fields = [context, output].filter { !$0.isEmpty }
-        if let exitCode { fields.append("Exit code " + String(exitCode)) }
-        return fields.joined(separator: "\n")
     }
 
     static func message(_ item: [String: Any], key: String, previous: SessionActivity? = nil, turn: String? = nil) -> SessionMessage? {
@@ -174,6 +282,7 @@ struct SessionActivity: Equatable {
         case "commandExecution":
             let info = CommandExecutionInfo(item: item, turn: turn ?? key, previous: data.command)
             data.command = info
+            data.groupTurn = info.turn
             data.exitCode = item["exitCode"] as? Int ?? data.exitCode
             let first = info.display.split(whereSeparator: \.isNewline).first.map(String.init) ?? info.display
             let verb = status == "inProgress" ? "Running" : status == "declined" ? "Declined" : data.commandFailed ? "Failed" : "Ran"
@@ -182,8 +291,16 @@ struct SessionActivity: Equatable {
             if let output = item["aggregatedOutput"] as? String, !output.isEmpty { data.output = Self.tail(output) }
         case "fileChange":
             let changes = item["changes"] as? [[String: Any]] ?? []
-            title = (status == "inProgress" ? "Editing " : "File changes · ") + changes.compactMap { $0["path"] as? String }.joined(separator: ", ")
-            data.context = Self.tail(changes.compactMap { $0["diff"] as? String }.joined(separator: "\n"))
+            let parsedChanges = changes.compactMap(FileChangeReference.init)
+            if !parsedChanges.isEmpty || data.fileChanges.isEmpty { data.fileChanges = parsedChanges }
+            let count = data.fileChanges.count
+            title = status == "inProgress"
+                ? "正在修改 \(count) 个文件"
+                : "已修改 \(count) 个文件"
+            // The transcript exposes file names and line ranges. The actual source is
+            // loaded only after the user clicks a reference.
+            data.context = ""
+            data.output = ""
         case "subAgentActivity":
             let kind = item["kind"] as? String ?? "started"
             title = ["started": "Started", "interacted": "Interacted with", "interrupted": "Interrupted", "completed": "Completed"][kind] ?? kind.capitalized
@@ -208,9 +325,16 @@ struct SessionActivity: Equatable {
             }
             data.context = Self.tail(([item["prompt"] as? String].compactMap { $0 } + rows).joined(separator: "\n"))
         case "mcpToolCall", "dynamicToolCall":
-            title = [item["server"] as? String ?? item["namespace"] as? String, item["tool"] as? String]
+            data.groupTurn = turn ?? data.groupTurn
+            let name = [item["server"] as? String ?? item["namespace"] as? String, item["tool"] as? String]
                 .compactMap { $0 }.joined(separator: " / ")
-            if let args = item["arguments"], JSONSerialization.isValidJSONObject(args),
+            title = name.isEmpty ? "工具调用" : name
+            let args = item["arguments"]
+            if let label = (args as? [String: Any])?["title"] as? String, !label.isEmpty {
+                data.toolTitle = String(label.prefix(160))
+            }
+            if let raw = args as? String { data.context = Self.tail(raw) }
+            else if let args, JSONSerialization.isValidJSONObject(args),
                let json = try? JSONSerialization.data(withJSONObject: args, options: [.prettyPrinted, .sortedKeys]) {
                 data.context = Self.tail(String(decoding: json, as: UTF8.self))
             }
@@ -219,6 +343,11 @@ struct SessionActivity: Equatable {
             let error = (item["error"] as? [String: Any])?["message"] as? String
             let final = (parts.compactMap { $0["text"] as? String } + [error].compactMap { $0 }).joined(separator: "\n")
             if !final.isEmpty { data.output = Self.tail(final) }
+        case "webSearch":
+            data.groupTurn = turn
+            data.context = item["query"] as? String ?? data.context
+            title = "网页搜索"
+            data.toolTitle = data.context.isEmpty ? title : title + " “" + String(data.context.prefix(160)) + "”"
         default: return nil
         }
         return SessionMessage(id: key, role: "tool", text: title, activity: data)
@@ -339,6 +468,10 @@ final class Session: ObservableObject {
     @Published private(set) var worktreeScanRevision = 0
     @Published private(set) var threads: [SessionThread] = []
     @Published private(set) var messages: [SessionMessage] = []
+    func transcriptMessage(id: String) -> SessionMessage? {
+        guard let index = messageIndex[id], messages.indices.contains(index), messages[index].id == id else { return nil }
+        return messages[index]
+    }
     private var cachedTranscriptRows: [TranscriptRow] = []
     private var cachedTranscriptRowStarts: [Int] = []
     private var transcriptDirtyFrom: Int? = 0
@@ -481,6 +614,8 @@ final class Session: ObservableObject {
     // The recent page can change until the external writer finishes the turn.
     private var newestReadTurn: String?
     private var rowsBeforeNewestTurn = 0
+    private var browserTurns: [String: TranscriptWebPreview.Turn] = [:]
+    private var loadingBrowserPreviews = false
     private var threadRevision = 0
     private let writer = DispatchQueue(label: "workbench.codex.stdin")
     private var nextID = 1
@@ -520,7 +655,7 @@ final class Session: ObservableObject {
         var rowIndex = cachedTranscriptRowStarts.lastIndex(where: { $0 <= changedIndex }) ?? 0
         if changedIndex < messages.count, rowIndex < cachedTranscriptRowStarts.count,
            cachedTranscriptRowStarts[rowIndex] == changedIndex, rowIndex > 0 {
-            // A changed first item may now join the command group immediately before it.
+            // A changed first item may now join the activity group immediately before it.
             rowIndex -= 1
         }
         let messageStart = rowIndex < cachedTranscriptRowStarts.count ? cachedTranscriptRowStarts[rowIndex] : 0
@@ -801,6 +936,7 @@ final class Session: ObservableObject {
         guard canNavigate, connected, let projectURL else { return }
         if !isReadOnly || id != threadID { leaveThread() }
         threadRevision += 1
+        loadingBrowserPreviews = false
         let revision = threadRevision
         pendingResumeID = id
         cancelFollowing()
@@ -1087,6 +1223,33 @@ final class Session: ObservableObject {
         page(cursor)
     }
 
+    // History can append background commands at exit, hours after the answer.
+    // Move only those that demonstrably started earlier. Keep all other events
+    // in server order, including updates to a command already in the transcript.
+    private static func orderedItems(_ items: [Object]) -> (rows: [Object], exits: Set<String>) {
+        guard let answer = items.lastIndex(where: TranscriptWebPreview.isFinalAnswer),
+              answer + 1 < items.count, let time = items[answer]["startedAtMs"] as? Int64 else { return (items, []) }
+        let end = items[answer]["completedAtMs"] as? Int64 ?? time
+        var exits = Set<String>()
+        var ordered = Array(items[...answer])
+        for item in items[(answer + 1)...] {
+            guard item["type"] as? String == "commandExecution", item["source"] as? String != "userShell",
+                  let start = item["startedAtMs"] as? Int64, start > 0, start < time,
+                  let id = item["id"] as? String else {
+                ordered.append(item)
+                continue
+            }
+            if let exit = item["completedAtMs"] as? Int64, exit > end { exits.insert(id) }
+            if !ordered.contains(where: { $0["id"] as? String == id }),
+               let index = ordered.firstIndex(where: { ($0["startedAtMs"] as? Int64 ?? 0) > start }) {
+                ordered.insert(item, at: index)
+            } else {
+                ordered.append(item)
+            }
+        }
+        return (ordered, exits)
+    }
+
     private func replaceHistory(_ turns: [Object], startingAt start: Int) {
         if messages.isEmpty { prepareHistoryMarkdown(turns) }
         var suffix: [SessionMessage] = []
@@ -1101,12 +1264,13 @@ final class Session: ObservableObject {
             // without repeating its text. Item IDs are scoped to a single turn.
             var offsets = [String: Int]()
             var rows = [SessionMessage]()
-            for item in turn["items"] as? [Object] ?? [] {
+            let items = Self.orderedItems(turn["items"] as? [Object] ?? [])
+            for item in items.rows {
                 guard let itemID = item["id"] as? String else { continue }
                 let index = offsets[itemID]
                 let previous = index.flatMap { rows[$0].activity }
-                guard var row = Self.project(item, turn: id, directory: projectURL, previous: previous) else { continue }
-                if approvalItems.contains(row.id) { row.activity?.approvalBoundary = true }
+                guard let row = projectItem(item, turn: id, previous: previous,
+                                            backgroundExit: items.exits.contains(itemID)) else { continue }
                 if let index {
                     rows[index] = row
                 } else {
@@ -1124,11 +1288,80 @@ final class Session: ObservableObject {
         }
         newestReadTurn = latest
         rowsBeforeNewestTurn = beforeLatest
+        defer { loadBrowserPreviews() }
         guard !messages[start...].elementsEqual(suffix) else { return }
         for row in messages[start...] { messageIndex.removeValue(forKey: row.id) }
         messages.replaceSubrange(start..., with: suffix)
         for index in start..<messages.count { messageIndex[messages[index].id] = index }
         markTranscriptChanged(from: start)
+    }
+
+    private func projectItem(_ item: Object, turn: String, previous: SessionActivity?, backgroundExit: Bool) -> SessionMessage? {
+        if item["type"] as? String == "mcpToolCall", item["server"] as? String == "cua_repl",
+           browserTurns[turn]?.urls == nil {
+            browserTurns[turn, default: .init()].recordCall(item)
+        } else if TranscriptWebPreview.isCompletion(item) {
+            if browserTurns[turn] == nil { browserTurns[turn] = .init() }
+            return nil
+        }
+        guard var row = Self.project(item, turn: turn, directory: projectURL, previous: previous) else { return nil }
+        if approvalItems.contains(row.id) { row.activity?.approvalBoundary = true }
+        if backgroundExit, let code = row.activity?.exitCode, row.activity?.command?.userInitiated == false {
+            row.text = "后台命令已退出 · 退出码 \(code)"
+            row.activity?.backgroundExit = row.text
+        }
+        if TranscriptWebPreview.isFinalAnswer(item), browserTurns[turn] != nil {
+            if let previousID = browserTurns[turn]?.answerID, previousID != row.id {
+                browserTurns[turn]?.urls = nil
+            }
+            browserTurns[turn]?.answerID = row.id
+            row.webPreviews = browserTurns[turn]?.urls ?? []
+        }
+        return row
+    }
+
+    private func loadBrowserPreviews() {
+        guard !loadingBrowserPreviews, let id = threadID, historyTransport.connected else { return }
+        let pending = browserTurns.filter { $0.value.answerID != nil && $0.value.urls == nil }
+        guard !pending.isEmpty else { return }
+        loadingBrowserPreviews = true
+        let revision = threadRevision
+        var previews = [String: [TranscriptWebPreview]]()
+        var cursors = Set<String>()
+        func page(_ cursor: String?, via transport: Session) {
+            var params: Object = ["threadId": id, "limit": 20]
+            params["cursor"] = cursor
+            transport.request("thread/attachment/list", params) { [weak self] result, _ in
+                guard let self, self.threadRevision == revision, self.threadID == id else { return }
+                for attachment in result?["data"] as? [Object] ?? [] {
+                    if let preview = TranscriptWebPreview(attachment), pending[preview.turn] != nil {
+                        previews[preview.turn, default: []].append(preview)
+                    }
+                }
+                if let next = result?["nextCursor"] as? String, !next.isEmpty,
+                   cursors.count < 100, cursors.insert(next).inserted {
+                    page(next, via: self.historyTransport)
+                    return
+                }
+                self.loadingBrowserPreviews = false
+                for (turn, context) in pending {
+                    guard let key = context.answerID, self.browserTurns[turn]?.answerID == key else { continue }
+                    guard let index = self.messageIndex[key] else {
+                        self.browserTurns[turn] = nil
+                        continue
+                    }
+                    let urls = context.destinations(previews[turn] ?? [], answer: self.messages[index].text)
+                    self.browserTurns[turn]?.urls = urls
+                    if self.messages[index].webPreviews != urls {
+                        self.messages[index].webPreviews = urls
+                        self.markTranscriptChanged(from: index)
+                    }
+                }
+                // A new turn may have finished while this page was in flight.
+                self.loadBrowserPreviews()
+            }
+        }
+        page(nil, via: historyTransport)
     }
 
     func backToList() {
@@ -1646,6 +1879,9 @@ final class Session: ObservableObject {
         if pendingText == nil { pendingText = PendingText(id: key, text: "", perFrame: 12, waiting: 0) }
         pendingText?.text.append(delta)
         pendingText?.waiting += delta.count
+        // Wait for the complete item before displaying a potential browser directive.
+        if messageIndex[key] == nil, let prefix = pendingText?.text, prefix.first == ":",
+           "::browser-complete{".hasPrefix(prefix) || prefix.hasPrefix("::browser-complete{") { return }
         guard let waiting = pendingText?.waiting, let current = pendingText?.perFrame else { return }
         pendingText?.perFrame = max(current, (waiting + 3) / 4)
         if textFrame == nil { showTextFrame() }
@@ -1823,8 +2059,18 @@ final class Session: ObservableObject {
             }
             return
         }
-        guard let turnID = (params["turnId"] ?? turn?["id"]) as? String,
-              !finishedTurns.contains(turnID), activeTurn == nil || activeTurn == turnID else { return }
+        guard let turnID = (params["turnId"] ?? turn?["id"]) as? String else { return }
+        if finishedTurns.contains(turnID) {
+            // A background process can exit while a different turn is active.
+            if method == "item/completed", let item = params["item"] as? Object,
+               item["type"] as? String == "commandExecution", let id = item["id"] as? String,
+               let previous = transcriptMessage(id: turnID + ":" + id)?.activity,
+               previous.command != nil, previous.status == "inProgress" {
+                render(item, turn: turnID, backgroundExit: true)
+            }
+            return
+        }
+        guard activeTurn == nil || activeTurn == turnID else { return }
         switch method {
         case "turn/started":
             // The start RPC reserves the turn ID before Codex installs its interrupt handler.
@@ -1853,7 +2099,11 @@ final class Session: ObservableObject {
             userInputPrompt = nil
             userInputAnswers = [:]
             showPendingApproval()
-            for item in turn?["items"] as? [Object] ?? [] { render(item, turn: turnID) }
+            let items = Self.orderedItems(turn?["items"] as? [Object] ?? [])
+            for item in items.rows {
+                render(item, turn: turnID, backgroundExit: items.exits.contains(item["id"] as? String ?? ""))
+            }
+            loadBrowserPreviews()
             if turn?["status"] as? String == "failed" {
                 fail((turn?["error"] as? Object)?["message"] as? String ?? "本次运行失败。")
             } else {
@@ -1872,15 +2122,16 @@ final class Session: ObservableObject {
             let steps = params["plan"] as? [Object] ?? []
             activePlanStep = steps.first { $0["status"] as? String == "inProgress" }?["step"] as? String
             updateOperation()
-        case "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress":
+        case "item/commandExecution/outputDelta", "item/mcpToolCall/progress":
             guard let id = params["itemId"] as? String,
                   let chunk = (params["delta"] ?? params["message"]) as? String, !chunk.isEmpty else { return }
             reconnectStatus = nil
             let key = turnID + ":" + id
             let old = messageIndex[key].map { messages[$0] }
-            let label = method.contains("commandExecution") ? "Running command" : (method.contains("fileChange") ? "File changes" : "Tool")
+            let label = method.contains("commandExecution") ? "命令" : "工具调用"
             var message = old ?? SessionMessage(id: key, role: "tool", text: label)
             var activity = message.activity ?? SessionActivity(status: "inProgress")
+            activity.groupTurn = turnID
             let newline = method.hasSuffix("/progress") && !activity.output.isEmpty ? "\n" : ""
             activity.output = SessionActivity.tail(activity.output + newline + chunk)
             message.activity = activity
@@ -1894,6 +2145,8 @@ final class Session: ObservableObject {
         case "item/started", "item/completed":
             if let item = params["item"] as? Object {
                 reconnectStatus = nil
+                if let id = item["id"] as? String, pendingText?.id == turnID + ":" + id,
+                   TranscriptWebPreview.isCompletion(item) { pendingText = nil }
                 flushText()
                 recordWorktreeDirectories(from: item)
                 trackOperation(item, starting: method == "item/started")
@@ -2291,29 +2544,38 @@ final class Session: ObservableObject {
         case "userMessage":
             role = "user"
             let content = item["content"] as? [Object] ?? []
-            let body = content.filter { !["skill", "mention", "image", "localImage"].contains($0["type"] as? String ?? "") }.map { part in
-                (part["text"] as? String) ?? (part["path"] as? String) ?? ("[" + (part["type"] as? String ?? "附件") + "]")
+            let body = content.compactMap { part -> String? in
+                let kind = part["type"] as? String ?? "附件"
+                switch kind {
+                case "skill", "mention", "image", "localImage", "inputImage", "input_image": return nil
+                default: return (part["text"] as? String) ?? (part["path"] as? String) ?? "[\(kind)]"
+                }
             }.joined(separator: "\n")
-            if body.isEmpty {
-                text = content.compactMap { part in (part["name"] as? String).map { (part["type"] as? String == "mention" ? "@" : "$") + $0 } }.joined(separator: " ")
-            } else {
-                text = body
+            text = images.isEmpty ? body : TranscriptImage.requestText(body)
+            if text.isEmpty {
+                text = content.compactMap { part -> String? in
+                    guard let kind = part["type"] as? String, kind == "mention" || kind == "skill",
+                          let name = part["name"] as? String else { return nil }
+                    return (kind == "mention" ? "@" : "$") + name
+                }.joined(separator: " ")
             }
         case "agentMessage":
+            guard !TranscriptWebPreview.isCompletion(item) else { return nil }
             role = "assistant"
             text = item["text"] as? String ?? ""
         case "plan":
             role = "assistant"
             text = item["text"] as? String ?? ""
-        case "webSearch": text = "网页搜索 · " + (item["query"] as? String ?? "")
         case "imageGeneration":
             let status = (item["status"] as? String) ?? ""
             if status == "failed" { text = "图片生成失败" }
             else { text = images.isEmpty && status != "completed" ? "正在生成图片…" : "生成的图片" }
-        case "functionCallOutput":
+        case "imageView", "functionCallOutput":
             guard !images.isEmpty else { return nil }
+            if type == "imageView" || item["name"] as? String == "view_image" {
+                return SessionMessage(id: key, role: role, text: "已查看图像", images: images, imageViewTurn: turn)
+            }
             text = item["name"] as? String ?? "图片"
-        case "imageView": text = "查看图片 · " + (item["path"] as? String ?? "")
         case "enteredReviewMode": text = "进入审查模式 · " + (item["review"] as? String ?? "工作区变更")
         case "exitedReviewMode":
             role = "assistant"
@@ -2326,11 +2588,18 @@ final class Session: ObservableObject {
         return SessionMessage(id: key, role: role, text: text, images: images)
     }
 
-    private func render(_ item: Object, turn: String) {
+    private func render(_ item: Object, turn: String, backgroundExit: Bool = false) {
         guard let id = item["id"] as? String else { return }
         let key = turn + ":" + id
-        guard var message = Self.project(item, turn: turn, directory: projectURL, previous: messageIndex[key].flatMap { messages[$0].activity }) else { return }
-        if approvalItems.contains(key) { message.activity?.approvalBoundary = true }
+        let previous = messageIndex[key].flatMap { messages[$0].activity }
+        guard let message = projectItem(item, turn: turn, previous: previous, backgroundExit: backgroundExit) else {
+            if TranscriptWebPreview.isCompletion(item), let i = messageIndex.removeValue(forKey: key) {
+                messages.remove(at: i)
+                for index in i..<messages.count { messageIndex[messages[index].id] = index }
+                markTranscriptChanged(from: i)
+            }
+            return
+        }
         if message.role == "user", let sent = outgoingMessage,
            (item["clientId"] as? String == sent.id || message.text == sent.text),
            let i = messageIndex.removeValue(forKey: sent.id) {
@@ -2397,6 +2666,8 @@ final class Session: ObservableObject {
         firstReadTurn = nil
         newestReadTurn = nil
         rowsBeforeNewestTurn = 0
+        browserTurns.removeAll()
+        loadingBrowserPreviews = false
         legacyHistory = false
         approvalItems.removeAll()
         ownsWriter = false

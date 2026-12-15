@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct TerminalAnswer: View {
     let source: String
@@ -90,7 +91,7 @@ struct TerminalAnswer: View {
         let value = TranscriptMarkdownDocument.styled(source)
         if source.contains("!["), value.runs.contains(where: { $0.imageURL != nil }) {
             TranscriptMarkdownImages(value: value)
-        } else { Text(value) }
+        } else { TranscriptInlineText(value: value) }
     }
 
     private func table(_ rows: [[String]], _ alignments: [TerminalMarkdownAlignment]) -> some View {
@@ -128,6 +129,52 @@ struct TerminalAnswer: View {
         }
     }
 
+}
+
+/// Text links keep their normal click behavior through OpenURLAction. A context
+/// menu on the inline run adds the same useful file actions without putting the
+/// full path into the transcript body.
+private struct TranscriptInlineText: View {
+    let value: AttributedString
+    @Environment(\.conversationFilePreview) private var preview
+    @Environment(\.transcriptImageDirectory) private var project
+
+    private var files: [TranscriptFileLink] {
+        value.runs.compactMap { run in
+            guard let url = run.link else { return nil }
+            return TranscriptFileLink(url: url)
+        }
+    }
+
+    var body: some View {
+        if files.isEmpty {
+            Text(value)
+        } else {
+            Text(value)
+                .contextMenu {
+                    ForEach(Array(files.enumerated()), id: \.offset) { _, file in
+                        if let target = target(for: file) {
+                            Button("预览 \(file.displayLabel)") { preview?(target) }
+                            Button("在默认应用中打开") { NSWorkspace.shared.open(target.resolvedURL) }
+                            Button("在 Finder 中显示") {
+                                NSWorkspace.shared.activateFileViewerSelecting([target.resolvedURL])
+                            }
+                            Button("复制路径") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(target.resolvedURL.path, forType: .string)
+                            }
+                        }
+                    }
+                }
+        }
+    }
+
+    private func target(for file: TranscriptFileLink) -> FilePreviewTarget? {
+        if let project { return FilePreviewTarget(link: file, project: project) }
+        guard file.path.hasPrefix("/") else { return nil }
+        return FilePreviewTarget(link: file,
+                                 project: URL(fileURLWithPath: file.path).deletingLastPathComponent())
+    }
 }
 
 // Keep one live revision per mounted reply. Intermediate token bursts must not evict cached history.
@@ -206,6 +253,15 @@ final class TranscriptMarkdownDocument {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         var parsed = (try? AttributedString(markdown: source, options: options)) ?? AttributedString(source)
         TranscriptFileReferences.addLinks(to: &parsed)
+        // Keep transcript prose compact: local file links show the basename and
+        // optional line range. The full path remains in the URL and is used when
+        // opening the file preview or the system application.
+        for run in Array(parsed.runs).reversed() {
+            guard let url = run.link, let file = TranscriptFileLink(url: url) else { continue }
+            var replacement = AttributedString(file.displayLabel)
+            replacement.link = url
+            parsed.replaceSubrange(run.range, with: replacement)
+        }
         parsed.foregroundColor = TerminalInk.text.opacity(0.95)
         for run in Array(parsed.runs) {
             let intent = run.inlinePresentationIntent

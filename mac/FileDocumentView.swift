@@ -46,6 +46,61 @@ struct FileDocumentLines {
 /// sibling of the scroll view for VoiceOver and keyboard focus to reach it.
 final class FileDocumentContainer: NSView {
     let scroll = NSScrollView()
+    private var referenceOffset: Int?
+    private var placedAt: (size: NSSize, y: CGFloat)?
+
+    func focusLine(at offset: Int?) {
+        referenceOffset = offset
+        placedAt = nil
+        if let view = scroll.documentView as? NSTextView { view.minSize.height = 0 }
+        needsLayout = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil, referenceOffset != nil { needsLayout = true }
+    }
+
+    override func layout() {
+        super.layout()
+        guard let offset = referenceOffset, window != nil,
+              let view = scroll.documentView as? FileSelectionTextView,
+              let layout = view.layoutManager, let container = view.textContainer,
+              let length = view.textStorage?.length, offset <= length else { return }
+        scroll.layoutSubtreeIfNeeded()
+        let clip = scroll.contentView
+        let size = clip.bounds.size
+        guard size.width > 0, size.height > 0, placedAt?.size != size else { return }
+        // Reflow on initial split-pane sizing, but never reset a user's scroll.
+        if let placedAt, abs(clip.bounds.minY - placedAt.y) > 1 {
+            referenceOffset = nil
+            return
+        }
+        if container.widthTracksTextView, view.frame.width != size.width {
+            view.setFrameSize(NSSize(width: size.width, height: view.frame.height))
+        }
+        // With non-contiguous layout, a distant glyph's y can be an estimate
+        // until all the wrapped lines preceding it have been laid out.
+        layout.ensureLayout(forCharacterRange: NSRange(location: 0, length: min(length, offset + 1)))
+        let fragment: NSRect
+        if offset == length {
+            layout.ensureLayout(for: container)
+            fragment = layout.extraLineFragmentRect
+        } else {
+            let glyph = layout.glyphIndexForCharacter(at: offset)
+            fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        }
+        let y = max(0, ceil(view.textContainerOrigin.y + fragment.minY))
+        // Leave only the space needed to top-align references near EOF.
+        let minimum = ceil(y + size.height)
+        view.minSize.height = minimum
+        if view.frame.height < minimum {
+            view.setFrameSize(NSSize(width: view.frame.width, height: minimum))
+        }
+        clip.scroll(to: NSPoint(x: 0, y: y))
+        scroll.reflectScrolledClipView(clip)
+        placedAt = (size, y)
+    }
 }
 
 final class FileDocumentPosition {
@@ -221,7 +276,9 @@ struct FileDocumentView: NSViewRepresentable {
             view.needsDisplay = true
             view.updateSelectionAction()
         }
-        let focusChanged = last?.linkFocus?.id != linkFocus?.id || last?.mode != mode || last?.text != text
+        let newReference = last?.linkFocus?.id != linkFocus?.id || last?.mode != mode || last?.path != path
+        let focusChanged = newReference || last?.text != text
+        if focusChanged { host.focusLine(at: nil) }
         if focusChanged, let previous = coordinator.highlightedLink {
             let current = NSIntersectionRange(previous, NSRange(location: 0, length: view.textStorage?.length ?? 0))
             view.layoutManager?.removeTemporaryAttribute(.backgroundColor, forCharacterRange: current)
@@ -234,13 +291,15 @@ struct FileDocumentView: NSViewRepresentable {
                 view.layoutManager?.addTemporaryAttribute(.backgroundColor, value: NSColor(FileSyntaxPalette(theme).blue).withAlphaComponent(0.15), forCharacterRange: wholeLines)
                 coordinator.highlightedLink = wholeLines
             }
-            if last?.linkFocus?.id != linkFocus?.id || last?.mode != mode || last?.text.isEmpty != false {
+            if newReference || last?.text.isEmpty != false {
                 if mode == .editor { view.setSelectedRange(selection) }
-                view.scrollRangeToVisible(selection)
+                let line = min(location.line - 1, view.lineIndex.starts.count - 1)
+                host.focusLine(at: view.lineIndex.starts[line])
             }
         }
         if !text.isEmpty, last?.text.isEmpty != false, let bookmark = position?.bookmark,
            bookmark.path == path, bookmark.mode == mode, bookmark.linkID == linkFocus?.id {
+            host.focusLine(at: nil)
             let count = view.textStorage?.length ?? 0
             let start = min(bookmark.range.location, count)
             view.setSelectedRange(NSRange(location: start, length: min(bookmark.range.length, count - start)))

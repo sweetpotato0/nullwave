@@ -73,8 +73,8 @@ struct MatrixPreviewImage: View {
             lastRender = ProcessInfo.processInfo.systemUptime
 
             let rows = VStack(alignment: .leading, spacing: 4) {
-                ForEach(messages) { message in
-                    TerminalItem(message: message).frame(maxWidth: .infinity, alignment: .leading)
+                ForEach(TranscriptRow.project(messages)) { row in
+                    TranscriptRowView(row: row).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -100,7 +100,7 @@ struct MatrixPreviewImage: View {
 private extension TranscriptImageLoader {
     func prepareOverview(_ messages: [SessionMessage], directory: URL?) async {
         var remaining = 4
-        for message in messages {
+        for message in messages where message.imageViewTurn == nil && message.activity == nil {
             var sources = Array(message.images.prefix(remaining))
             if sources.count < remaining, message.text.contains("!["), let parsed = try? AttributedString(
                 markdown: message.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
