@@ -75,7 +75,6 @@ struct ClaudeSessionView: View {
         .padding(.leading, 3).padding(.trailing, 10)
         .onAppear { session.setTranscriptVisible(true) }
         .onDisappear { session.setTranscriptVisible(false) }
-        .onExitCommand { if session.phase == .running || session.phase == .waiting { session.stop() } }
     }
     private func submit() {
         guard session.canSend, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -100,7 +99,7 @@ private struct ClaudeComposer: NSViewRepresentable {
                 return
             }
             let modifiers = event.modifierFlags.intersection([.command, .control, .shift, .option])
-            if event.keyCode == 53, modifiers.isEmpty {
+            if event.keyCode == 53, modifiers.isEmpty, window?.firstResponder === self {
                 stop?()
                 return
             }

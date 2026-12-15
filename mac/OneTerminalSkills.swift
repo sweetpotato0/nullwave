@@ -284,7 +284,37 @@ final class TerminalSkillCompletion: ObservableObject {
             }
         case .settings(let params): set(params, session: session)
         case .feature(let name, let value):
-            replace(""); session.composerRequest("experimentalFeature/enablement/set", ["enablement": [name: value]]) { [weak self] _, problem in self?.notice = problem ?? (name + (value ? " · enabled" : " · disabled")) }
+            if menu == "/experimental" {
+                loading = true
+                let menuTitle = menu ?? "/experimental"
+                let requestRevision = UUID()
+                menuRevision = requestRevision
+                var params: [String: Any] = ["limit": 100]
+                if let threadID = session.threadID { params["threadId"] = threadID }
+                session.composerRequest("experimentalFeature/enablement/set", ["enablement": [name: value]]) { [weak self] _, problem in
+                    guard let self else { return }
+                    ComposerCatalog.pages(session, "experimentalFeature/list", params) { records, error in
+                        guard self.menu == menuTitle, self.menuRevision == requestRevision else { return }
+                        let selectedID = self.matches.indices.contains(self.selected) ? self.matches[self.selected].id : nil
+                        let rows: [ComposerRow] = records.compactMap { item -> ComposerRow? in
+                            guard let id = item["name"] as? String, let enabled = item["enabled"] as? Bool,
+                                  item["stage"] as? String == "beta" else { return nil }
+                            return ComposerRow((enabled ? "[x] " : "[ ] ") + (item["displayName"] as? String ?? id),
+                                              item["description"] as? String ?? id, .feature(id, !enabled), id: id)
+                        }
+                        self.matches = rows
+                        self.selected = selectedID.flatMap { id in rows.firstIndex { $0.id == id } }
+                            ?? min(self.selected, max(0, rows.count - 1))
+                        self.loading = false
+                        self.notice = problem ?? error ?? (name + (value ? " · enabled" : " · disabled"))
+                    }
+                }
+            } else {
+                replace("")
+                session.composerRequest("experimentalFeature/enablement/set", ["enablement": [name: value]]) { [weak self] _, problem in
+                    self?.notice = problem ?? (name + (value ? " · enabled" : " · disabled"))
+                }
+            }
         case .preset(let text): replace(text)
         case .savePreset: savePreset()
         case .ideFiles: includeFiles(session)

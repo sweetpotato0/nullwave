@@ -27,6 +27,8 @@ final class ClaudeSession: ObservableObject {
     @Published private(set) var isRunning = false
     @Published private(set) var loading = false
     @Published private(set) var runningSince: Date?
+    var outputTPS: Double { outputTPSTracker.rate() }
+    private var outputTPSTracker = OutputTPSTracker()
     @Published private(set) var lastUpdatedAt: Date?
     @Published private(set) var approval: ClaudeApproval?
     private enum Status: String {
@@ -210,6 +212,7 @@ final class ClaudeSession: ObservableObject {
         assistantID = ""
         textBlocks.removeAll()
         receivedAssistantText = false
+        outputTPSTracker.reset()
         runningSince = Date()
         isRunning = true
         status = .working
@@ -307,6 +310,7 @@ final class ClaudeSession: ObservableObject {
         queue = []
         runningSince = nil
         isRunning = false
+        outputTPSTracker.reset()
     }
 
     private func finished(_ code: Int32, diagnostic: String) {
@@ -316,6 +320,7 @@ final class ClaudeSession: ObservableObject {
         approval = nil
         queue = []
         runningSince = nil
+        outputTPSTracker.reset()
         lastUpdatedAt = Date()
         if canceled {
             put(SessionMessage(id: UUID().uuidString, role: "interrupted", text: "Conversation interrupted"))
@@ -380,6 +385,7 @@ final class ClaudeSession: ObservableObject {
             queue.removeAll()
             approval = nil
             runningSince = nil
+            outputTPSTracker.reset()
             status = canceled ? .stopped : (failedResult ? .failed : .ready)
             closeInput()
         default: break
@@ -405,6 +411,7 @@ final class ClaudeSession: ObservableObject {
                 let value = delta["text"] as? String
             {
                 textBlocks[index, default: ""] += value
+                _ = outputTPSTracker.record(value)
             }
             if let text = textBlocks[index], !text.isEmpty {
                 put(SessionMessage(id: assistantID + ":text:" + String(index), role: "assistant", text: text))

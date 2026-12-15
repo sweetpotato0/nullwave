@@ -207,14 +207,15 @@ struct OneSidebar: View {
                 return SidebarSessionItem(
                     entry: entry, id: entry.id, title: title, tool: slot.tool, presentation: CodexPresentation(slot: slot),
                     model: model, date: slot.claude?.lastUpdatedAt ?? nativeDate ?? cliThread?.updatedAt ?? slot.terminal?.createdAt,
-                    state: slot.activityStatusText, phase: phase, statusColor: statusColor, selected: selectedID == entry.id
+                    state: slot.activityStatusText, attention: slot.attention,
+                    phase: phase, statusColor: statusColor, selected: selectedID == entry.id
                 )
             case .saved(let thread):
                 return SidebarSessionItem(
                     entry: .saved(thread), id: thread.id,
                     title: thread.title, tool: .codex, presentation: .workbench,
-                    model: thread.model ?? "Codex", date: thread.updatedAt,
-                    state: "历史", phase: .idle, statusColor: NWInk.muted, selected: selectedID == thread.id
+                    model: thread.model ?? "Codex", date: thread.updatedAt, state: "历史", attention: nil,
+                    phase: .idle, statusColor: NWInk.muted, selected: selectedID == thread.id
                 )
             }
         }
@@ -258,7 +259,7 @@ struct OneSidebar: View {
                     Button("移除项目（可在归档中还原）", role: .destructive) { shelf.archive(owner) }
                 }
             if open {
-                SidebarFilesRow(branch: shelf.branch(for: owner), scale: scale, selected: current && filesOpen) {
+                SidebarFilesRow(project: url, branch: shelf.branch(for: owner), scale: scale, selected: current && filesOpen) {
                     shelf.activate(owner); onFiles()
                 }
                 if owner.sidebarEntriesAreLoading {
@@ -384,6 +385,7 @@ private struct SidebarSessionItem: Identifiable {
     let model: String
     let date: Date?
     let state: String
+    let attention: WorkspaceAttention?
     let phase: SessionPhase
     let statusColor: Color
     let selected: Bool
@@ -402,6 +404,7 @@ private struct SidebarSessionLabel: View, Equatable {
             && lhs.item.model == rhs.item.model
             && lhs.item.date == rhs.item.date
             && lhs.item.phase == rhs.item.phase
+            && lhs.item.attention == rhs.item.attention
             && lhs.item.state == rhs.item.state
             && lhs.item.statusColor == rhs.item.statusColor
             && lhs.item.selected == rhs.item.selected
@@ -411,7 +414,9 @@ private struct SidebarSessionLabel: View, Equatable {
 
     var body: some View {
         HStack(spacing: 9) {
-            SidebarToolGlyph(tool: item.tool, presentation: item.presentation, scale: scale)
+            SidebarToolGlyph(tool: item.tool, presentation: item.presentation, phase: item.phase,
+                             state: item.state, attention: item.attention,
+                             statusColor: item.statusColor, scale: scale)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     Text(verbatim: item.title)
@@ -425,8 +430,8 @@ private struct SidebarSessionLabel: View, Equatable {
                             .lineLimit(1)
                     }
                 }
-                SidebarSessionDetails(presentation: item.presentation, model: item.model, state: item.state, phase: item.phase,
-                                      statusColor: item.statusColor, scale: scale)
+                SidebarSessionDetails(presentation: item.presentation, model: item.model,
+                                      state: item.state, scale: scale)
             }
             Spacer(minLength: 2)
         }
@@ -440,19 +445,61 @@ private struct SidebarSessionLabel: View, Equatable {
 private struct SidebarToolGlyph: View {
     let tool: WorkbenchTool
     let presentation: CodexPresentation?
+    let phase: SessionPhase
+    let state: String
+    let attention: WorkspaceAttention?
+    let statusColor: Color
     let scale: CGFloat
 
     var body: some View {
         let terminal = presentation == .cli
-        OneToolGlyph(tool: tool, size: (terminal ? 12 : 15) * scale, tint: presentation?.tint)
-            .frame(width: 18 * scale, height: 15 * scale)
-            .overlay {
-                if terminal {
-                    RoundedRectangle(cornerRadius: 3 * scale)
-                        .strokeBorder(CodexPresentation.cli.tint, lineWidth: scale)
+        let completed = state.localizedCaseInsensitiveContains("已完成")
+            || state.localizedCaseInsensitiveContains("completed")
+            || state.localizedCaseInsensitiveContains("exited")
+        ZStack(alignment: .bottomTrailing) {
+            OneToolGlyph(tool: tool, size: (terminal ? 13 : 17) * scale, tint: presentation?.tint)
+                .frame(width: 19 * scale, height: 19 * scale)
+                .overlay {
+                    if terminal {
+                        RoundedRectangle(cornerRadius: 3 * scale)
+                            .strokeBorder(CodexPresentation.cli.tint, lineWidth: scale)
+                    }
                 }
+            if let attention {
+                Image(systemName: attention == .approval ? "hand.raised.fill" : "questionmark.bubble.fill")
+                    .font(.system(size: 9 * scale, weight: .bold))
+                    .foregroundStyle(NWInk.amber).padding(1 * scale)
+                    .background(NWInk.base, in: Circle())
+            } else if phase == .readOnly {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 7 * scale, weight: .bold))
+                    .foregroundStyle(NWInk.muted)
+                    .padding(1 * scale).background(NWInk.base, in: Circle())
+            } else if completed {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 9 * scale, weight: .semibold))
+                    .foregroundStyle(NWInk.green).background(NWInk.base, in: Circle())
+            } else if phase == .running {
+                SessionStatusMark(phase: phase, tint: statusColor, dotSize: 4)
+                    .scaleEffect(0.72, anchor: .bottomTrailing)
+                    .background(NWInk.base, in: Circle())
+            } else if phase == .failed || phase == .waiting {
+                Circle().fill(statusColor).frame(width: 6 * scale, height: 6 * scale)
+                    .overlay(Circle().strokeBorder(NWInk.base, lineWidth: 1.5 * scale))
             }
-            .accessibilityHidden(true)
+        }
+        .frame(width: 22 * scale, height: 21 * scale)
+        .accessibilityLabel(statusAccessibilityLabel(completed: completed))
+    }
+
+    private func statusAccessibilityLabel(completed: Bool) -> String {
+        if let attention { return attention == .approval ? "需要审批" : "需要回答" }
+        if phase == .readOnly { return "只读" }
+        if phase == .running { return "运行中" }
+        if completed { return "已完成" }
+        if phase == .waiting { return "等待中" }
+        if phase == .failed { return "出错" }
+        return "就绪"
     }
 }
 
@@ -460,17 +507,12 @@ private struct SidebarSessionDetails: View {
     let presentation: CodexPresentation?
     let model: String
     let state: String
-    let phase: SessionPhase
-    let statusColor: Color
     let scale: CGFloat
 
     var body: some View {
-        let detail = presentation != nil && model == WorkbenchTool.codex.title ? state : model + " / " + state
-        HStack(spacing: 5) {
-            SessionStatusMark(phase: phase, tint: statusColor, dotSize: 4)
-            Text(verbatim: detail).lineLimit(1)
-                .accessibilityLabel(presentation.map { $0.label + "，" + detail } ?? detail)
-        }
+        let detail = presentation != nil && model == WorkbenchTool.codex.title ? "Codex" : model
+        Text(verbatim: detail).lineLimit(1)
+            .accessibilityLabel(presentation.map { $0.label + "，" + detail + "，" + state } ?? detail + "，" + state)
         .font(NWInk.mono(9 * scale))
         .foregroundStyle(NWInk.muted)
     }
@@ -595,6 +637,7 @@ private struct InsightRing: NSViewRepresentable {
 }
 
 private struct SidebarFilesRow: View {
+    let project: URL
     let branch: String?
     let scale: CGFloat
     let selected: Bool
@@ -613,6 +656,54 @@ private struct SidebarFilesRow: View {
                 .padding(.horizontal, 9).frame(height: 27 * scale)
                 .background(selected ? NWInk.green.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())
-        }.buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 7)).accessibilityLabel("项目文件与改动").help("打开文件窗口  " + Action.files.shortcut)
+        }.buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 7))
+            .accessibilityLabel("项目文件与改动").help("在当前窗口打开文件  " + Action.files.shortcut)
+            .contextMenu {
+                Button("独立窗口打开", systemImage: "macwindow") {
+                    IndependentProjectFilesWindow.open(project: project)
+                }
+                Button("在当前窗口打开", systemImage: "sidebar.left", action: open)
+            }
+    }
+}
+
+@MainActor
+enum IndependentProjectFilesWindow {
+    private static var windows: [String: NSWindowController] = [:]
+
+    static func open(project: URL) {
+        let key = project.standardizedFileURL.path
+        if let existing = windows[key] {
+            existing.showWindow(nil)
+            existing.window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 720),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.title = "文件 · \(project.lastPathComponent)"
+        window.contentMinSize = NSSize(width: 680, height: 420)
+        window.center()
+        window.contentView = NSHostingView(rootView: IndependentProjectFilesContent(project: project))
+        let controller = NSWindowController(window: window)
+        windows[key] = controller
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
+            Task { @MainActor in windows.removeValue(forKey: key) }
+        }
+        controller.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+@MainActor
+private struct IndependentProjectFilesContent: View {
+    let project: URL
+    @State private var changes = GitChanges()
+
+    var body: some View {
+        OneFiles(project: project, changes: changes, onClose: { NSApp.keyWindow?.close() }, onReference: { _ in })
+            .frame(minWidth: 680, minHeight: 420)
     }
 }

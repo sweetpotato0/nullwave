@@ -14,7 +14,7 @@ struct FileSyntaxPalette {
     init(_ theme: String) {
         let swatches = OneStyle.fileSwatches(theme)
         purple = swatches[0]; blue = swatches[1]; green = swatches[2]; yellow = swatches[3]; pink = swatches[4]
-        let foreground: (Int, Int)
+        var foreground: (Int, Int)
         switch theme {
         case "Phosphor": foreground = (0xe4eae0, 0x869b8a)
         case "Dracula": foreground = (0xf8f8f2, 0x8996bd)
@@ -28,6 +28,9 @@ struct FileSyntaxPalette {
         case "Material Ocean": foreground = (0xa6accd, 0x767c9e)
         case "Ayu Mirage": foreground = (0xcbccc6, 0x707a8c)
         default: foreground = (0xcdd6f4, 0x9399b2)
+        }
+        if OneStyle.isLight(theme) {
+            foreground = (0x26342e, 0x637267)
         }
         text = OneStyle.ink(foreground.0); muted = OneStyle.ink(foreground.1)
     }

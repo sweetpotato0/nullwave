@@ -128,6 +128,7 @@ struct FileDocumentView: NSViewRepresentable {
     var isTabActive = true
     var position: FileDocumentPosition?
     let linkFocus: TranscriptFileRequest?
+    var lineAnnotations: [GitLensBlame.Line?]?
     let onEdit: (String) -> Void
     let onReference: (ClosedRange<Int>) -> Void
     @Environment(\.openURL) var openURL
@@ -135,11 +136,14 @@ struct FileDocumentView: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var owner: FileDocumentView
         var last: FileDocumentView?
+        var lastAnnotations: [GitLensBlame.Line?]?
+        var lastAnnotationText = ""
         var highlightedLink: NSRange?
         init(_ owner: FileDocumentView) { self.owner = owner }
 
         func textViewDidChangeSelection(_ notification: Notification) {
-            (notification.object as? FileSelectionTextView)?.updateSelectionAction()
+            guard let view = notification.object as? FileSelectionTextView else { return }
+            view.updateSelectionAction()
         }
 
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
@@ -150,6 +154,7 @@ struct FileDocumentView: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let view = notification.object as? FileSelectionTextView, !view.hasMarkedText() else { return }
+            guard owner.editable else { return }
             owner.onEdit(view.string)
         }
     }
@@ -212,6 +217,8 @@ struct FileDocumentView: NSViewRepresentable {
         coordinator.last = self
         view.isSelectable = true
         view.isEditable = editable
+        view.isRichText = false
+        view.insertionPointColor = NSColor(FileSyntaxPalette(theme).text)
         view.allowsUndo = mode == .editor
         view.onReference = onReference
         view.referenceName = (path as NSString).lastPathComponent
@@ -227,7 +234,8 @@ struct FileDocumentView: NSViewRepresentable {
             } else { view.textContainer?.containerSize = view.maxSize }
         }
         if last?.text != text || last?.path != path || last?.mode != mode || last?.theme != theme
-            || last?.size != size || last?.typography != typography || last?.tabSize != tabSize {
+            || last?.size != size || last?.typography != typography || last?.tabSize != tabSize
+            || last?.lineAnnotations != lineAnnotations {
             let palette = FileSyntaxPalette(theme)
             let font = typography.nsFont(size: size)
             let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor(palette.text),
@@ -242,6 +250,7 @@ struct FileDocumentView: NSViewRepresentable {
                                                                      base: base, palette: palette)
             }
             view.lineIndex = lineIndex
+            view.lineAnnotations = mode == .source ? lineAnnotations : nil
             let gutter = mode == .source ? max(36, CGFloat(String(lineIndex.starts.count).count + 2) * size * 0.62) : 0
             let inset: CGFloat = mode == .markdown ? 27 : mode == .diff ? 7 : mode == .editor ? 2 : gutter + 5
             view.textContainerInset = NSSize(width: inset, height: mode == .markdown ? 26 : mode == .editor ? 3 : 9)
@@ -276,6 +285,15 @@ struct FileDocumentView: NSViewRepresentable {
             view.needsDisplay = true
             view.updateSelectionAction()
         }
+        view.lineAnnotations = mode == .source ? lineAnnotations : nil
+        let annotationText = lineAnnotations.map { lines in
+            lines.map { $0.map { "\($0.hash)|\($0.author)|\($0.date)|\($0.summary)" } ?? "" }.joined(separator: "\n")
+        } ?? ""
+        if annotationText != coordinator.lastAnnotationText {
+            coordinator.lastAnnotationText = annotationText
+            view.needsDisplay = true
+        }
+        coordinator.lastAnnotations = lineAnnotations
         let newReference = last?.linkFocus?.id != linkFocus?.id || last?.mode != mode || last?.path != path
         let focusChanged = newReference || last?.text != text
         if focusChanged { host.focusLine(at: nil) }

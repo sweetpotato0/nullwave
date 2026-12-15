@@ -9,19 +9,13 @@ struct OneBackdrop: View {
     @State private var elapsed: TimeInterval = 0
     @State private var anchor: TimeInterval?
 
-    private var activeScene: String {
-        switch scene {
-        case "纯净深色", "极光脉冲", "电路网格", "量子粒子", "星轨回廊", "潮汐流线", "轨道环": return scene
-        default: return "纯净深色"
-        }
-    }
+    static let scenes = ["纯净深色", "星轨回廊", "潮汐流线", "轨道环", "霓虹地平线", "流星跃迁", "全息花瓣"]
+    private var activeScene: String { Self.scenes.contains(scene) ? scene : "纯净深色" }
 
     private var moving: Bool { windowVisible && !reduceMotion && !still && activeScene != "纯净深色" }
     private var fps: Double {
         switch activeScene {
-        case "极光脉冲": return 12
-        case "电路网格": return 14
-        case "量子粒子": return 10
+        case "霓虹地平线", "流星跃迁", "全息花瓣": return 14
         case "星轨回廊": return 12
         case "潮汐流线": return 12
         case "轨道环": return 14
@@ -60,14 +54,65 @@ struct OneBackdrop: View {
         Canvas(opaque: false, rendersAsynchronously: false) { context, size in
             guard size.width > 0 && size.height > 0 else { return }
             switch activeScene {
-            case "极光脉冲": Self.aurora(context, size, time)
-            case "电路网格": Self.circuit(context, size, time)
-            case "量子粒子": Self.quantumParticles(context, size, time)
+            case "霓虹地平线": Self.neonHorizon(context, size, time)
+            case "流星跃迁": Self.warpStars(context, size, time)
+            case "全息花瓣": Self.hologram(context, size, time)
             case "星轨回廊": Self.starTrails(context, size, time)
             case "潮汐流线": Self.tidalWaves(context, size, time)
             case "轨道环": Self.orbitalRings(context, size, time)
             default: break
             }
+        }
+    }
+
+    private static func neonHorizon(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        let horizon = size.height * 0.43
+        let center = CGPoint(x: size.width * 0.5, y: horizon)
+        glow(context, at: center, radius: min(size.width, size.height) * 0.28,
+             color: .pink, opacity: 0.20)
+        for i in -10...10 {
+            var line = Path()
+            line.move(to: center)
+            line.addLine(to: CGPoint(x: size.width * 0.5 + CGFloat(i) * size.width / 8, y: size.height))
+            context.stroke(line, with: .color(.purple.opacity(0.19)), lineWidth: 0.8)
+        }
+        for i in 0..<14 {
+            let phase = (Double(i) / 14 + time * 0.025).truncatingRemainder(dividingBy: 1)
+            let y = horizon + (size.height - horizon) * phase * phase
+            var line = Path()
+            line.move(to: CGPoint(x: 0, y: y)); line.addLine(to: CGPoint(x: size.width, y: y))
+            context.stroke(line, with: .color(.pink.opacity(0.08 + phase * 0.16)), lineWidth: 0.8)
+        }
+    }
+
+    private static func warpStars(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        let center = CGPoint(x: size.width * 0.55, y: size.height * 0.45)
+        let span = hypot(size.width, size.height)
+        for i in 0..<80 {
+            let angle = noise(i, 81) * .pi * 2
+            let phase = (noise(i, 82) + time * (0.025 + noise(i, 83) * 0.025)).truncatingRemainder(dividingBy: 1)
+            let radius = phase * phase * span
+            let tail = max(0, radius - 4 - phase * 34)
+            var line = Path()
+            line.move(to: CGPoint(x: center.x + cos(angle) * tail, y: center.y + sin(angle) * tail))
+            line.addLine(to: CGPoint(x: center.x + cos(angle) * radius, y: center.y + sin(angle) * radius))
+            context.stroke(line, with: .color(.cyan.opacity(0.08 + phase * 0.35)), lineWidth: 0.5 + phase)
+        }
+    }
+
+    private static func hologram(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
+        let center = CGPoint(x: size.width * 0.62, y: size.height * 0.50)
+        let scale = min(size.width, size.height) * 0.32
+        for layer in 0..<5 {
+            var path = Path()
+            for step in 0...240 {
+                let angle = Double(step) / 240 * .pi * 2
+                let radius = scale * (0.63 + 0.28 * cos(angle * 5 + time * 0.18 + Double(layer) * 0.2))
+                let rotation = angle + time * 0.04 + Double(layer) * 0.16
+                let point = CGPoint(x: center.x + radius * cos(rotation), y: center.y + radius * sin(rotation))
+                if step == 0 { path.move(to: point) } else { path.addLine(to: point) }
+            }
+            context.stroke(path, with: .color(Color(hue: Double(layer) * 0.07 + 0.52, saturation: 0.7, brightness: 0.85).opacity(0.22)), lineWidth: 0.9)
         }
     }
 

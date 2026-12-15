@@ -3,11 +3,19 @@ import AppKit
 /// Position the reference action from the current selection in TextKit document coordinates.
 final class FileSelectionTextView: NSTextView {
     var lineIndex = FileDocumentLines("")
+    override var acceptsFirstResponder: Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        super.mouseDown(with: event)
+    }
+
     var displaysMarkdown = false
     var gutterWidth: CGFloat = 0
     var gutterAttributes: [NSAttributedString.Key: Any] = [:]
     var referenceName = ""
     var onReference: ((ClosedRange<Int>) -> Void)?
+    var lineAnnotations: [GitLensBlame.Line?]?
+    private(set) var focusedLineIndex = 0
     private let referenceButton = NSButton()
     private var previousSelection = NSRange(location: 0, length: 0)
     private var anchorAtStart = false
@@ -64,6 +72,11 @@ final class FileSelectionTextView: NSTextView {
         updatingAction = true
         defer { updatingAction = false }
         let selection = selectedRange()
+        let nextLine = lineIndex.index(at: selection.location)
+        if focusedLineIndex != nextLine {
+            focusedLineIndex = nextLine
+            needsDisplay = true
+        }
         if previousSelection != selection {
             if NSMaxRange(selection) == NSMaxRange(previousSelection) && selection.location != previousSelection.location {
                 anchorAtStart = true
@@ -142,6 +155,33 @@ final class FileSelectionTextView: NSTextView {
         if lineIndex.starts.last == storage.length, layout.extraLineFragmentTextContainer != nil {
             let extra = layout.extraLineFragmentRect
             drawNumber(lineIndex.starts.count - 1, extra.minY + origin.y, extra.height)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let annotations = lineAnnotations, gutterWidth > 0, displaysMarkdown == false,
+              let layout = layoutManager, let container = textContainer else { return }
+        let origin = textContainerOrigin
+        let glyphs = layout.glyphRange(forBoundingRect: dirtyRect.offsetBy(dx: -origin.x, dy: -origin.y), in: container)
+        let font = NSFont.monospacedSystemFont(ofSize: max(9, (gutterAttributes[.font] as? NSFont)?.pointSize ?? 10), weight: .regular)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let attrs: [NSAttributedString.Key: Any] = [.font: font,
+            .foregroundColor: (gutterAttributes[.foregroundColor] as? NSColor)?.withAlphaComponent(0.76) ?? NSColor.secondaryLabelColor,
+            .paragraphStyle: paragraph]
+        layout.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, range, _ in
+            let offset = layout.characterIndexForGlyph(at: range.location)
+            let line = self.lineIndex.index(at: offset)
+            guard line == self.focusedLineIndex, annotations.indices.contains(line), self.lineIndex.starts[line] == offset,
+                  let item = annotations[line] else { return }
+            let text = "\(item.author), \(item.date) · \(item.summary) · \(item.hash.prefix(7))" as NSString
+            let width = max(0, min(520, self.bounds.width - self.textContainerInset.width - used.maxX - 20))
+            guard width > 0 else { return }
+            let height = max(used.height, font.pointSize + 2)
+            let rect = NSRect(x: self.textContainerInset.width + used.maxX + 14,
+                              y: origin.y + used.minY, width: width, height: height)
+            text.draw(in: rect, withAttributes: attrs)
         }
     }
 }

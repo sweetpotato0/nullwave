@@ -44,13 +44,30 @@ struct OneTopBar: View {
     @ViewBuilder private var session: some View {
         if let slot = workspace.selectedSlot {
             WorkspaceSessionBadge(slot: slot, sub2APIBilling: sub2APIBilling,
+                                  outputTPS: workspace.outputTPS,
                                   actions: SessionBadgeActions(onDashboard: onDashboard,
                                                               onPrompts: onPrompts, onHandoff: onHandoff))
         } else {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 NullwaveMark().frame(width: 22, height: 22)
                 Text("NULLWAVE").font(.system(size: 13, weight: .heavy)).italic().tracking(0.9)
-            }.accessibilityElement(children: .ignore).accessibilityLabel("Nullwave")
+                outputRate
+            }
+            .padding(.horizontal, 12).padding(.vertical, 5)
+            .background(NWInk.raised, in: Capsule())
+            .overlay(Capsule().strokeBorder(NWInk.edge))
+            .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Nullwave，整体输出速度 \(String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), workspace.outputTPS)) tokens per second")
+        }
+    }
+
+    private var outputRate: some View {
+        TimelineView(.periodic(from: Date(), by: 0.5)) { _ in
+            Text(String(format: "%.1ftok/s", locale: Locale(identifier: "en_US_POSIX"), workspace.outputTPS))
+                .font(.system(size: 12, weight: .semibold, design: .monospaced)).foregroundStyle(NWInk.cyan)
+                .fixedSize()
+                .accessibilityLabel("整体输出速度 \(String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), workspace.outputTPS)) tokens per second")
+                .help("整体输出速度为流式文本估算值")
         }
     }
 

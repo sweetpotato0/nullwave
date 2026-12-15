@@ -2,15 +2,21 @@ import AppKit
 import SwiftUI
 
 enum NWInk {
-    static let base = OneStyle.ink(0x0b100e)
-    static let panel = OneStyle.ink(0x101612)
-    static let raised = OneStyle.ink(0x1a231b)
-    static let edge = OneStyle.ink(0x2b372e)
-    static let green = OneStyle.ink(0xb5ff69)
-    static let text = OneStyle.ink(0xe4eae0)
-    static let muted = OneStyle.ink(0x91a095)
-    static let cyan = OneStyle.ink(0x72dfdd)
-    static let amber = OneStyle.ink(0xffae68)
+    private static func adaptive(_ dark: Int, _ light: Int) -> Color {
+        Color(nsColor: NSColor(name: nil) { _ in
+            let theme = ThemeAppearance.shared.effectiveTheme
+            return NSColor(OneStyle.ink(OneStyle.isLight(theme) ? light : dark))
+        })
+    }
+    static let base = Color(nsColor: NSColor(name: nil) { _ in NSColor(OneStyle.background(ThemeAppearance.shared.effectiveTheme)) })
+    static let panel = Color(nsColor: NSColor(name: nil) { _ in NSColor(OneStyle.sidebar(ThemeAppearance.shared.effectiveTheme)) })
+    static let raised = adaptive(0x1a231b, 0xdce4dd)
+    static let edge = adaptive(0x2b372e, 0xc2ccc4)
+    static let green = adaptive(0xb5ff69, 0x356b32)
+    static let text = adaptive(0xe4eae0, 0x25352c)
+    static let muted = adaptive(0x91a095, 0x5c6d62)
+    static let cyan = adaptive(0x72dfdd, 0x216e78)
+    static let amber = adaptive(0xffae68, 0x96551d)
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .monospaced)
     }

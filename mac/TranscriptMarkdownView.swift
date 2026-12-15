@@ -95,19 +95,21 @@ struct TerminalAnswer: View {
     }
 
     private func table(_ rows: [[String]], _ alignments: [TerminalMarkdownAlignment]) -> some View {
-        Grid(alignment: .leading, horizontalSpacing: 1, verticalSpacing: 1) {
+        VStack(alignment: .leading, spacing: 1) {
             ForEach(rows.indices, id: \.self) { rowIndex in
-                GridRow {
+                HStack(alignment: .top, spacing: 1) {
                     ForEach(alignments.indices, id: \.self) { columnIndex in
                         let alignment = alignments[columnIndex]
                         inline(rows[rowIndex][columnIndex])
                             .font(typography.font(size: typography.pointSize * 0.9, weight: rowIndex == 0 ? .semibold : .regular))
                             .multilineTextAlignment(textAlignment(alignment))
                             .frame(minWidth: 72, maxWidth: 260, alignment: frameAlignment(alignment))
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 9).padding(.vertical, 6)
                             .background(rowIndex == 0 ? TerminalInk.prompt : TerminalInk.raised.opacity(rowIndex.isMultiple(of: 2) ? 0.32 : 0.12))
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))

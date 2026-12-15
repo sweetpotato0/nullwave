@@ -57,6 +57,42 @@ struct LiveUsageSample {
     let cumulativeTotal: Int
 }
 
+struct OutputTPSTracker {
+    private struct Sample {
+        let date: Date
+        let estimatedTokens: Double
+    }
+    private var samples = [Sample]()
+    private var cumulativeTokens = 0.0
+
+    mutating func reset() {
+        samples.removeAll(keepingCapacity: true)
+        cumulativeTokens = 0
+    }
+
+    mutating func record(_ text: String, at date: Date = Date()) -> Double? {
+        // Estimate English at roughly four visible characters per token and
+        // count non-ASCII scalars individually, which better fits CJK output.
+        if samples.isEmpty { samples.append(Sample(date: date, estimatedTokens: cumulativeTokens)) }
+        for scalar in text.unicodeScalars where !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+            cumulativeTokens += scalar.value < 128 ? 0.25 : 1
+        }
+        samples.append(Sample(date: date, estimatedTokens: cumulativeTokens))
+        let cutoff = date.addingTimeInterval(-3)
+        while samples.count > 1, samples[0].date < cutoff { samples.removeFirst() }
+        guard let first = samples.first, let last = samples.last,
+              last.date.timeIntervalSince(first.date) >= 0.25 else { return nil }
+        return max(0, (last.estimatedTokens - first.estimatedTokens) / last.date.timeIntervalSince(first.date))
+    }
+
+    func rate(at date: Date = Date()) -> Double {
+        guard let first = samples.first, let last = samples.last,
+              date.timeIntervalSince(last.date) <= 1.5,
+              last.date.timeIntervalSince(first.date) >= 0.25 else { return 0 }
+        return max(0, (last.estimatedTokens - first.estimatedTokens) / last.date.timeIntervalSince(first.date))
+    }
+}
+
 struct InlineSkill: Identifiable, Hashable {
     let name: String
     let path: String
@@ -470,6 +506,7 @@ final class Session: ObservableObject {
     @Published private(set) var worktreeScanRevision = 0
     @Published private(set) var threads: [SessionThread] = []
     @Published private(set) var messages: [SessionMessage] = []
+    @Published private(set) var warnings: [CodexTUIEvent] = []
     func transcriptMessage(id: String) -> SessionMessage? {
         guard let index = messageIndex[id], messages.indices.contains(index), messages[index].id == id else { return nil }
         return messages[index]
@@ -502,8 +539,10 @@ final class Session: ObservableObject {
     @Published private(set) var queuedSubmissions: [SessionQueuedSubmission] = []
     @Published private(set) var contextWindow: Int?
     @Published private(set) var runningSince: Date?
+    var outputTPS: Double { outputTPSTracker.rate() }
     @Published private(set) var currentOperation: String?
     private var activeOperations: [(id: String, label: String)] = []
+    private var outputTPSTracker = OutputTPSTracker()
     private var activePlanStep: String?
     private struct PendingText {
         let id: String
@@ -1572,11 +1611,18 @@ final class Session: ObservableObject {
 
     func deleteCurrentThread(completion: @escaping (String?) -> Void) {
         guard canNavigate, let threadID else { completion("当前会话正在运行"); return }
-        request("thread/delete", ["threadId": threadID]) { [weak self] _, problem in
+        deleteThreadFromHistory(threadID) { [weak self] problem in
             guard let self else { completion(problem ?? "会话已删除"); return }
             if let problem { completion(problem); return }
             self.backToList()
             completion(nil)
+        }
+    }
+
+    func deleteThreadFromHistory(_ id: String, completion: @escaping (String?) -> Void) {
+        guard connected else { completion("Codex 尚未连接"); return }
+        request("thread/delete", ["threadId": id]) { _, problem in
+            completion(problem)
         }
     }
 
@@ -2009,7 +2055,14 @@ final class Session: ObservableObject {
     }
 
     private func notify(_ method: String, _ params: Object) {
+        // Hook lifecycle traffic is emitted for each tool and quickly floods the transcript.
+        // It is operational metadata, so keep it out of the conversation history.
+        if method == "hook/started" || method == "hook/completed" { return }
         if let event = CodexTUIEventPresentation.event(method: method, params: params) {
+            if event.role == "warning" {
+                warnings.append(event)
+                return
+            }
             upsert(SessionMessage(id: event.id, role: event.role, text: event.text))
             if method == "model/rerouted", let model = params["toModel"] as? String { self.model = model }
             return
@@ -2079,11 +2132,13 @@ final class Session: ObservableObject {
             // The start RPC reserves the turn ID before Codex installs its interrupt handler.
             // Only the notification confirms that an immediate Stop can be delivered.
             confirmedTurn = turnID
+            outputTPSTracker.reset()
             if runningSince == nil { runningSince = Self.startTime(turn) }
             beginTurn(turnID)
             if stopRequested { interrupt(turnID) }
         case "turn/completed":
             flushText()
+            outputTPSTracker.reset()
             reconnectStatus = nil
             endOperations()
             finishedTurns.insert(turnID)
@@ -2118,6 +2173,7 @@ final class Session: ObservableObject {
         case "item/agentMessage/delta", "item/plan/delta":
             guard let id = params["itemId"] as? String, let delta = params["delta"] as? String else { return }
             reconnectStatus = nil
+            _ = outputTPSTracker.record(delta)
             let key = turnID + ":" + id
             enqueueText(delta, key: key)
         case "turn/plan/updated":
@@ -2696,6 +2752,7 @@ final class Session: ObservableObject {
         outgoingMessage = nil
         if !keepingTranscript {
             messages = []
+            warnings = []
             markTranscriptChanged(from: 0)
             messageIndex = [:]
         }

@@ -12,13 +12,51 @@ private struct ArchivedTerminalItem: Identifiable {
     var id: String { project.path + "#" + terminal.id.uuidString }
 }
 
+private enum ArchiveDeletion: Identifiable {
+    case project(SavedProject)
+    case thread(SavedProject, SessionThread)
+    case terminal(SavedProject, SavedTerminal)
+
+    var id: String {
+        switch self {
+        case .project(let project): return "project:" + project.path
+        case .thread(let project, let thread): return "thread:" + project.path + "#" + thread.id
+        case .terminal(let project, let terminal): return "terminal:" + project.path + "#" + terminal.id.uuidString
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .project(let project): return URL(fileURLWithPath: project.path).lastPathComponent
+        case .thread(_, let thread): return thread.title
+        case .terminal(_, let terminal): return terminal.name ?? terminal.tool.title
+        }
+    }
+}
+
+private enum ArchiveAlert: Identifiable {
+    case confirm(ArchiveDeletion)
+    case error(String)
+
+    var id: String {
+        switch self {
+        case .confirm(let deletion): return "confirm:" + deletion.id
+        case .error(let message): return "error:" + message
+        }
+    }
+}
+
 @MainActor
 struct ArchivePanel: View {
     let shelf: ProjectShelf
     let restoreProject: (SavedProject) -> Void
     let restoreThread: (SavedProject, SessionThread) -> Void
     let restoreTerminal: (SavedProject, SavedTerminal) -> Void
+    let deleteProject: (SavedProject) -> Void
+    let deleteThread: (SavedProject, SessionThread, @escaping (String?) -> Void) -> Void
+    let deleteTerminal: (SavedProject, SavedTerminal) -> Void
     let close: () -> Void
+    @State private var alert: ArchiveAlert?
 
     private var savedProjects: [SavedProject] {
         var seen = Set<String>()
@@ -73,9 +111,9 @@ struct ArchivePanel: View {
                         sectionTitle("已归档项目")
                         ForEach(shelf.archivedProjects, id: \.path) { project in
                             archiveRow(title: URL(fileURLWithPath: project.path).lastPathComponent,
-                                       subtitle: project.path, icon: "folder.fill", tint: NWInk.green) {
-                                restoreProject(project)
-                            }
+                                       subtitle: project.path, icon: "folder.fill", tint: NWInk.green,
+                                       restore: { restoreProject(project) },
+                                       delete: { alert = .confirm(.project(project)) })
                         }
                     }
                     if !archivedSessions.isEmpty {
@@ -83,9 +121,9 @@ struct ArchivePanel: View {
                         ForEach(archivedSessions) { item in
                             archiveRow(title: item.thread.title,
                                        subtitle: URL(fileURLWithPath: item.project.path).lastPathComponent,
-                                       icon: "bubble.left.and.bubble.right.fill", tint: NWInk.cyan) {
-                                restoreThread(item.project, item.thread)
-                            }
+                                       icon: "bubble.left.and.bubble.right.fill", tint: NWInk.cyan,
+                                       restore: { restoreThread(item.project, item.thread) },
+                                       delete: { alert = .confirm(.thread(item.project, item.thread)) })
                         }
                     }
                     if !archivedTerminals.isEmpty {
@@ -93,9 +131,9 @@ struct ArchivePanel: View {
                         ForEach(archivedTerminals) { item in
                             archiveRow(title: item.terminal.name ?? item.terminal.tool.title,
                                        subtitle: URL(fileURLWithPath: item.project.path).lastPathComponent + " · " + item.terminal.tool.title,
-                                       icon: "terminal.fill", tint: NWInk.amber) {
-                                restoreTerminal(item.project, item.terminal)
-                            }
+                                       icon: "terminal.fill", tint: NWInk.amber,
+                                       restore: { restoreTerminal(item.project, item.terminal) },
+                                       delete: { alert = .confirm(.terminal(item.project, item.terminal)) })
                         }
                     }
                 }
@@ -106,6 +144,26 @@ struct ArchivePanel: View {
         .background(NWInk.panel, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(NWInk.edge))
         .shadow(color: .black.opacity(0.35), radius: 28, y: 12)
+        .alert(item: $alert) { request in
+            switch request {
+            case .confirm(let deletion):
+                return Alert(title: Text("永久删除“\(deletion.title)”？"),
+                             message: Text("此操作会从归档中移除该项目或会话，无法通过归档还原。项目目录和源文件不会删除。"),
+                             primaryButton: .destructive(Text("永久删除")) {
+                                 switch deletion {
+                                 case .project(let project): deleteProject(project)
+                                 case .thread(let project, let thread):
+                                     deleteThread(project, thread) { problem in
+                                         if let problem { alert = .error(problem) }
+                                     }
+                                 case .terminal(let project, let terminal): deleteTerminal(project, terminal)
+                                 }
+                             },
+                             secondaryButton: .cancel(Text("取消")))
+            case .error(let message):
+                return Alert(title: Text("删除提示"), message: Text(message), dismissButton: .default(Text("确定")))
+            }
+        }
     }
 
     private func sectionTitle(_ title: String) -> some View {
@@ -113,7 +171,8 @@ struct ArchivePanel: View {
             .padding(.horizontal, 2).padding(.top, 3)
     }
 
-    private func archiveRow(title: String, subtitle: String, icon: String, tint: Color, restore: @escaping () -> Void) -> some View {
+    private func archiveRow(title: String, subtitle: String, icon: String, tint: Color,
+                            restore: @escaping () -> Void, delete: @escaping () -> Void) -> some View {
         HStack(spacing: 10) {
             Image(systemName: icon).font(.system(size: 14, weight: .semibold)).foregroundStyle(tint)
                 .frame(width: 28, height: 28).background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
@@ -123,6 +182,16 @@ struct ArchivePanel: View {
             }
             Spacer(minLength: 8)
             Button("还原", action: restore).buttonStyle(.borderedProminent).tint(NWInk.green)
+            Button(action: delete) {
+                Image(systemName: "trash")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.red)
+                    .frame(width: 28, height: 28)
+                    .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("永久删除")
+            .accessibilityLabel("永久删除")
         }
         .padding(9)
         .background(NWInk.base.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))

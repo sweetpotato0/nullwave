@@ -203,5 +203,96 @@ final class ProjectShelf: ObservableObject {
         if let workspace = selected { workspace.prepareRestoration(saved, stamp: CodexHistoryStamp.current()) }
     }
 
+    /// Permanently removes an archived project record from the workbench.
+    /// The project directory and its source files remain on disk.
+    func permanentlyDeleteArchivedProject(_ saved: SavedProject) {
+        let before = archivedProjects.count
+        archivedProjects.removeAll { $0.path == saved.path }
+        guard archivedProjects.count != before else { return }
+        objectWillChange.send()
+    }
+
+    /// Removes one archived session from a project that is itself already archived.
+    /// The local archive row disappears immediately. A short lived native Codex
+    /// connection then attempts to remove the server-side thread as well.
+    func permanentlyDeleteArchivedThread(_ thread: SessionThread, from saved: SavedProject,
+                                         completion: @escaping (String?) -> Void = { _ in }) {
+        if let owner = projects.first(where: { $0.projectURL?.path == saved.path }) {
+            owner.permanentlyDeleteArchivedThread(thread.id) { [weak self] problem in
+                if problem == nil { self?.objectWillChange.send() }
+                completion(problem)
+            }
+            return
+        }
+        guard let index = archivedProjects.firstIndex(where: { $0.path == saved.path }) else {
+            completion("归档项目不存在")
+            return
+        }
+        let url = URL(fileURLWithPath: saved.path, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+        var isDirectory: ObjCBool = false
+        purgeArchivedThread(thread, at: index)
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            completion(nil)
+            return
+        }
+
+        let client = Session()
+        client.openProject(url)
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        func finishRemote(_ problem: String?) {
+            client.close(force: true)
+            if let problem {
+                completion("已移除归档记录，但 Codex 原始会话未能同步删除：" + problem)
+            } else {
+                completion(nil)
+            }
+        }
+        Task { @MainActor in
+            while !Task.isCancelled {
+                if client.canReadHistory {
+                    client.deleteThreadFromHistory(thread.id, completion: finishRemote)
+                    return
+                }
+                if client.phase == .failed || ProcessInfo.processInfo.systemUptime >= deadline {
+                    finishRemote(client.errorMessage ?? "Codex 连接不可用")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
+        }
+    }
+
+    private func purgeArchivedThread(_ thread: SessionThread, at index: Int) {
+        guard archivedProjects.indices.contains(index) else { return }
+        var project = archivedProjects[index]
+        project.archivedThreads?.removeAll { $0 == thread.id }
+        project.archivedSessionEntries?.removeAll { $0.id == thread.id }
+        var dismissed = Set(project.dismissedThreads ?? [])
+        dismissed.insert(thread.id)
+        project.dismissedThreads = dismissed.sorted()
+        project.threads.removeAll { $0 == thread.id }
+        project.historyIndex?.removeAll { $0.id == thread.id }
+        project.sidebarOrder?.removeAll { $0 == thread.id }
+        if project.selectedThread == thread.id { project.selectedThread = nil }
+        archivedProjects[index] = project
+        objectWillChange.send()
+    }
+
+    /// Removes one archived terminal from a project archive or an open workspace.
+    func permanentlyDeleteArchivedTerminal(_ terminal: SavedTerminal, from saved: SavedProject) {
+        if let owner = projects.first(where: { $0.projectURL?.path == saved.path }) {
+            owner.permanentlyDeleteArchivedTerminal(terminal)
+            objectWillChange.send()
+            return
+        }
+        guard let index = archivedProjects.firstIndex(where: { $0.path == saved.path }) else { return }
+        var project = archivedProjects[index]
+        project.archivedTerminals?.removeAll { $0 == terminal }
+        project.terminals?.removeAll { $0 == terminal }
+        if project.selectedTerminal == terminal.id { project.selectedTerminal = nil }
+        archivedProjects[index] = project
+        objectWillChange.send()
+    }
+
     deinit { pendingBranches.values.forEach { $0.cancel() } }
 }

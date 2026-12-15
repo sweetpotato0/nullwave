@@ -2,14 +2,14 @@ import SwiftUI
 import AppKit
 
 enum OneStyle {
-    fileprivate struct Scheme: Identifiable {
+    struct Scheme: Identifiable {
         let name: String
         let bg: Int
         let side: Int
         let swatches: [Int]
         var id: String { name }
     }
-    fileprivate static let schemes: [Scheme] = [
+    static let schemes: [Scheme] = [
         .init(name: "Phosphor", bg: 0x0b100e, side: 0x101612, swatches: [0xb1a5ec, 0x82cdb9, 0xb5ff69, 0xeac484, 0xf39c74]),
         .init(name: "Catppuccin Mocha", bg: 0x1e1e2e, side: 0x1b1b29, swatches: [0xcba6f7, 0x89b4fa, 0xa6e3a1, 0xf9e2af, 0xf38ba8]),
         .init(name: "Tokyo Night Night", bg: 0x1a1b26, side: 0x16161e, swatches: [0xbb9af7, 0x7aa2f7, 0x9ece6a, 0xe0af68, 0xf7768e]),
@@ -22,6 +22,10 @@ enum OneStyle {
         .init(name: "Solarized Dark", bg: 0x002b36, side: 0x073642, swatches: [0xd33682, 0x268bd2, 0x859900, 0xb58900, 0xdc322f]),
         .init(name: "Material Ocean", bg: 0x0f111a, side: 0x171b2a, swatches: [0xc792ea, 0x82aaff, 0xc3e88d, 0xffcb6b, 0xff5370]),
         .init(name: "Ayu Mirage", bg: 0x1f2430, side: 0x171b24, swatches: [0xd4bfff, 0x5ccfe6, 0xbae67e, 0xffcc66, 0xf28779]),
+        .init(name: "纸白", bg: 0xf5f3ed, side: 0xe9e7df, swatches: [0x7765a8, 0x287f85, 0x427a42, 0xa05d27, 0xb04452]),
+        .init(name: "雾蓝", bg: 0xeaf1f7, side: 0xdce7f0, swatches: [0x6556a5, 0x3974b8, 0x3c805c, 0x9a6a30, 0xb04c62]),
+        .init(name: "薄荷奶油", bg: 0xeaf4ed, side: 0xdcebe1, swatches: [0x735da7, 0x287c78, 0x438044, 0x98702f, 0xb24f62]),
+        .init(name: "暖沙", bg: 0xf4ede2, side: 0xe9dfd0, swatches: [0x76559b, 0x347781, 0x587640, 0xa05c26, 0xb34b50]),
     ]
     static func ink(_ rgb: Int) -> Color {
         Color(.sRGB, red: Double((rgb >> 16) & 255) / 255,
@@ -29,6 +33,10 @@ enum OneStyle {
     }
     private static func scheme(_ name: String) -> Scheme {
         schemes.first { $0.name == name } ?? schemes[0]
+    }
+    static func isLight(_ theme: String) -> Bool {
+        let rgb = scheme(theme).bg
+        return Double((rgb >> 16) & 255) * 0.2126 + Double((rgb >> 8) & 255) * 0.7152 + Double(rgb & 255) * 0.0722 > 160
     }
     static func fileSwatches(_ theme: String) -> [Color] { scheme(theme).swatches.map(ink) }
     static func background(_ theme: String) -> Color { ink(scheme(theme).bg) }
@@ -52,6 +60,7 @@ private enum SettingsCategory: String, CaseIterable, Identifiable {
 
 struct OneSettings: View {
     let onClose: () -> Void
+    @ObservedObject private var appearanceState = ThemeAppearance.shared
     @AppStorage("oneTheme") private var theme = "Phosphor"
     @AppStorage("oneBackdrop") private var backdrop = "纯净深色"
     @AppStorage("oneStill") private var still = false
@@ -62,8 +71,10 @@ struct OneSettings: View {
     @State private var installedTools: [WorkbenchTool: String] = [:]
     @State private var scanned = false
     @State private var checking = false
-    private let subtle = NWInk.muted
-    private let accent = NWInk.green
+    private var subtle: Color { OneStyle.isLight(previewTheme ?? theme) ? OneStyle.ink(0x59685e) : NWInk.muted }
+    private var accent: Color { OneStyle.isLight(previewTheme ?? theme) ? OneStyle.ink(0x356b32) : NWInk.green }
+    private var panelFill: Color { OneStyle.isLight(previewTheme ?? theme) ? Color.black.opacity(0.035) : Color.white.opacity(0.025) }
+    private var panelStroke: Color { OneStyle.isLight(previewTheme ?? theme) ? Color.black.opacity(0.10) : Color.white.opacity(0.083) }
 
     var body: some View {
         GeometryReader { box in
@@ -86,9 +97,9 @@ struct OneSettings: View {
                                     }
                                 }
                                 .padding(.horizontal, 13).frame(height: 34)
-                                .background(category == tab ? accent.opacity(0.13) : Color.white.opacity(0.025),
+                            .background(category == tab ? accent.opacity(0.13) : panelFill,
                                             in: Capsule())
-                                .overlay(Capsule().strokeBorder(category == tab ? accent.opacity(0.55) : Color.white.opacity(0.10)))
+                                .overlay(Capsule().strokeBorder(category == tab ? accent.opacity(0.55) : panelStroke))
                                 .foregroundColor(category == tab ? NWInk.text : subtle)
                                 .contentShape(Capsule())
                             }
@@ -124,19 +135,20 @@ struct OneSettings: View {
                 .padding(.horizontal, 24).frame(height: 30)
             }
             .font(.system(size: 12)).foregroundColor(NWInk.text)
-            .background(OneStyle.background(previewTheme ?? theme).brightness(-0.017))
+            .background(OneStyle.background(previewTheme ?? theme))
             .clipShape(RoundedRectangle(cornerRadius: 4))
-            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.white.opacity(0.13)))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(panelStroke))
             .shadow(color: Color.black.opacity(0.40), radius: 24, y: 12)
             .frame(width: width, height: min(634, max(1, box.size.height - 28)))
             .position(x: box.size.width / 2, y: box.size.height / 2)
-            .preferredColorScheme(.dark)
-        .onAppear(perform: normalizeBackdrop)
+            .preferredColorScheme(OneStyle.isLight(previewTheme ?? theme) ? .light : .dark)
+            .onAppear(perform: normalizeBackdrop)
+            .onDisappear { appearanceState.previewTheme = nil }
         }
     }
 
     private func normalizeBackdrop() {
-        let allowed = Set(["纯净深色", "极光脉冲", "电路网格", "量子粒子", "星轨回廊", "潮汐流线", "轨道环"])
+        let allowed = Set(OneBackdrop.scenes)
         if !allowed.contains(backdrop) { backdrop = "纯净深色" }
     }
 
@@ -151,8 +163,8 @@ struct OneSettings: View {
     private func panel<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 19, content: content)
             .padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 4))
-            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.white.opacity(0.083)))
+            .background(panelFill, in: RoundedRectangle(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(panelStroke))
     }
 
     private func themeCard(_ scheme: OneStyle.Scheme) -> some View {
@@ -171,21 +183,27 @@ struct OneSettings: View {
                 }.frame(height: 41)
                     .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.white.opacity(0.12)))
                 HStack(spacing: 2) {
-                    Text(scheme.name).font(.system(size: 11, weight: theme == scheme.name ? .semibold : .regular)).lineLimit(1)
-                    if theme == scheme.name { Image(systemName: "checkmark").font(.system(size: 9)).foregroundColor(accent) }
+                    Text(scheme.name).foregroundColor(OneStyle.ink(OneStyle.isLight(scheme.name) ? 0x26342e : 0xe4eae0)).font(.system(size: 11, weight: theme == scheme.name ? .semibold : .regular)).lineLimit(1)
+                    if theme == scheme.name { Image(systemName: "checkmark").font(.system(size: 9)).foregroundColor(OneStyle.isLight(scheme.name) ? OneStyle.ink(0x356b32) : NWInk.green) }
                 }
             }.padding(8).frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
                 .background(OneStyle.ink(scheme.bg), in: RoundedRectangle(cornerRadius: 4))
                 .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(theme == scheme.name || previewTheme == scheme.name ? accent : .white.opacity(0.09)))
         }.buttonStyle(.plain).onHover { inside in
-            if inside { previewTheme = scheme.name } else if previewTheme == scheme.name { previewTheme = nil }
+            if inside {
+                previewTheme = scheme.name
+                appearanceState.previewTheme = scheme.name
+            } else if previewTheme == scheme.name {
+                previewTheme = nil
+                appearanceState.previewTheme = nil
+            }
         }
     }
 
     private var appearance: some View {
         Group {
             panel {
-                title("深色主题", hint: "悬停实时预览 · 点击锁定")
+                title("全局主题", hint: "悬停预览所有窗口 · 点击锁定")
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 119, maximum: 138), spacing: 8, alignment: .leading)], alignment: .leading, spacing: 8) {
                     ForEach(OneStyle.schemes) { themeCard($0) }
                 }
@@ -194,14 +212,14 @@ struct OneSettings: View {
                 HStack {
                     Text("窗口背景").fontWeight(.semibold)
                     Spacer()
-                    Button("纯净深色 (0 fps)") { backdrop = "纯净深色" }.controlSize(.small)
+                    Button("无动态背景 (0 fps)") { backdrop = "纯净深色" }.controlSize(.small)
                 }
-                let options = [("极光脉冲", "waveform.path.ecg", "柔和极光 · 慢速波纹 · 低对比度", OneStyle.ink(0x72dfdd)),
-                               ("电路网格", "point.3.connected.trianglepath.dotted", "细线网格 · 节点脉冲 · 科技感", OneStyle.ink(0x82aaff)),
-                               ("量子粒子", "sparkle.magnifyingglass", "粒子漂移 · 聚散呼吸 · 低负载", OneStyle.ink(0xcba6f7)),
-                               ("星轨回廊", "star.leadinghalf.filled", "同心星轨 · 缓慢旋转 · 深空蓝", OneStyle.ink(0x91b8ff)),
-                               ("潮汐流线", "water.waves", "多层流线 · 柔和呼吸 · 低对比度", OneStyle.ink(0x63d8dc)),
-                               ("轨道环", "circle.dashed.inset.filled", "轨道环带 · 节点运动 · 科技感", OneStyle.ink(0x82d9f1))]
+                let options = [("星轨回廊", "star.leadinghalf.filled", "同心星轨 · 缓慢旋转", OneStyle.ink(0x91b8ff)),
+                               ("潮汐流线", "water.waves", "多层流线 · 柔和呼吸", OneStyle.ink(0x63d8dc)),
+                               ("轨道环", "circle.dashed.inset.filled", "轨道环带 · 节点运动", OneStyle.ink(0x82d9f1)),
+                               ("霓虹地平线", "sun.horizon", "透视网格 · 落日霓虹", OneStyle.ink(0xe77bdb)),
+                               ("流星跃迁", "sparkles", "放射星流 · 深空穿梭", OneStyle.ink(0x75baff)),
+                               ("全息花瓣", "camera.macro", "旋转曲线 · 幻彩光环", OneStyle.ink(0xbb8aff))]
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                     ForEach(options, id: \.0) { name, icon, detail, tint in
                         Button { backdrop = name } label: {
@@ -212,10 +230,10 @@ struct OneSettings: View {
                                     if backdrop == name { Text("已启用").font(.system(size: 9)).foregroundColor(accent).padding(.horizontal, 4).padding(.vertical, 2).background(accent.opacity(0.14), in: Capsule()) }
                                 }
                                 Text(name).fontWeight(.semibold)
-                                Text(detail).font(.system(size: 10)).foregroundColor(subtle).lineLimit(1)
+                    Text(detail).font(.system(size: 10)).foregroundColor(subtle).lineLimit(1)
                             }.padding(10).frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
-                                .background(tint.opacity(0.065), in: RoundedRectangle(cornerRadius: 4))
-                                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(backdrop == name ? accent : .white.opacity(0.08)))
+                                .background(OneStyle.isLight(previewTheme ?? theme) ? Color.black.opacity(0.035) : tint.opacity(0.065), in: RoundedRectangle(cornerRadius: 4))
+                                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(backdrop == name ? accent : panelStroke))
                         }.buttonStyle(.plain)
                     }
                 }
@@ -228,7 +246,7 @@ struct OneSettings: View {
                     Spacer()
                     Toggle("静态省电", isOn: $still).labelsHidden().toggleStyle(.switch).controlSize(.small)
                 }
-            }.frame(maxWidth: 386)
+            }
             panel { AppearanceTypography(theme: previewTheme ?? theme) }
         }
     }
@@ -458,4 +476,11 @@ struct AppearanceTypography: View {
             }.padding(.horizontal, 5).frame(height: 25).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel(label)
     }
+}
+
+// One transient preview is shared by every window; saved preferences change only on click.
+final class ThemeAppearance: ObservableObject {
+    static let shared = ThemeAppearance()
+    @Published var previewTheme: String?
+    var effectiveTheme: String { previewTheme ?? UserDefaults.standard.string(forKey: "oneTheme") ?? "Phosphor" }
 }

@@ -11,7 +11,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [action, flag, directory] = args.as_slice() else {
         return Err(
-            "Usage: workbench-core <codex|codex-path|status|git-summary|diff> --project DIRECTORY"
+            "Usage: workbench-core <codex|codex-path|status|git-summary|diff|git-blame> --project DIRECTORY"
                 .into(),
         );
     };
@@ -35,6 +35,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Err("文件路径无效。".into());
             }
             git::diff(&project, Path::new(OsStr::from_bytes(&name)))?
+        }
+        Some("git-blame") => {
+            let mut path = Vec::new();
+            io::stdin().take(8193).read_to_end(&mut path)?;
+            if path.len() > 8192 || path.contains(&0) {
+                return Err("文件路径无效。".into());
+            }
+            git::blame(&project, Path::new(OsStr::from_bytes(&path)))?
         }
         _ => return Err("未知的工作台操作。".into()),
     };

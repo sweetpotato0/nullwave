@@ -5,30 +5,35 @@ import SwiftUI
 enum TranscriptRow: Identifiable {
     case message(SessionMessage)
     case activities([SessionMessage])
+    case fileChanges([SessionMessage])
     case imageViews([SessionMessage])
 
     var id: String {
         switch self {
         case .message(let message): return message.id
-        case .activities(let messages), .imageViews(let messages): return messages[0].id
+        case .activities(let messages), .fileChanges(let messages), .imageViews(let messages): return messages[0].id
         }
     }
 
     var messageCount: Int {
         switch self {
         case .message: return 1
-        case .activities(let messages), .imageViews(let messages): return messages.count
+        case .activities(let messages), .fileChanges(let messages), .imageViews(let messages): return messages.count
         }
     }
 
     private enum Group: Equatable {
         case activities(turn: String)
+        case fileChanges(turn: String)
         case imageViews(turn: String)
 
         init?(_ message: SessionMessage) {
             guard message.role == "tool" else { return nil }
             if let turn = message.imageViewTurn {
                 self = .imageViews(turn: turn)
+            } else if let activity = message.activity, !activity.fileChanges.isEmpty,
+                      let turn = activity.groupTurn {
+                self = .fileChanges(turn: turn)
             } else if let activity = message.activity, let turn = activity.groupTurn,
                       !activity.approvalBoundary, activity.status != "declined", activity.command?.userInitiated != true {
                 self = .activities(turn: turn)
@@ -42,6 +47,7 @@ enum TranscriptRow: Identifiable {
         func flush() {
             switch group {
             case .activities: rows.append(.activities(pending))
+            case .fileChanges: rows.append(.fileChanges(pending))
             case .imageViews: rows.append(.imageViews(pending))
             case nil: return
             }
@@ -71,6 +77,7 @@ struct TranscriptRowView: View {
                 }
             }
         case .activities(let messages): ActivitySummaryRow(messages: messages)
+        case .fileChanges(let messages): FileChangeSummaryRow(messages: messages)
         case .imageViews(let messages):
             let images = messages.flatMap(\.images)
             TranscriptDisclosure(icon: "photo.on.rectangle.angled", summary: "已查看 \(images.count) 张图像") {
@@ -158,6 +165,25 @@ struct ActivitySummaryRow: View {
                     ForEach(messages) { message in
                         ActivityDetailRow(message: message, compact: true)
                     }
+                }
+            }
+        }
+    }
+}
+
+struct FileChangeSummaryRow: View {
+    let messages: [SessionMessage]
+
+    var body: some View {
+        let changes = messages.flatMap { $0.activity?.fileChanges ?? [] }
+        let active = messages.last?.activity?.status == "inProgress"
+        let failed = messages.contains { $0.activity?.commandFailed == true }
+        TranscriptDisclosure(icon: "pencil.line",
+                             summary: (active ? "正在修改 " : "已修改 ") + "\(changes.count) 个文件",
+                             running: active, failed: failed) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(messages) { message in
+                    FileChangeRow(message: message)
                 }
             }
         }

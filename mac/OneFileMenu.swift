@@ -3,7 +3,7 @@ import SwiftUI
 enum FileTreeAction: String, Identifiable {
     case quickLook = "快速预览", browse = "以此目录为浏览根", reference = "将路径插入终端", format = "格式化文件"
     case copyName = "复制名称", copyRelative = "复制项目相对路径", copyAbsolute = "复制路径"
-    case reveal = "在 Finder 中显示", open = "用默认应用打开"
+    case reveal = "在 Finder 中显示", open = "用默认应用打开", independentWindow = "独立窗口打开"
     var id: Self { self }
 
     static func actions(for entry: FileEntry, readOnly: Bool = false) -> [Self] {
@@ -14,6 +14,7 @@ enum FileTreeAction: String, Identifiable {
         }
         if !readOnly { actions.append(.reference) }
         actions += [.copyName, .copyRelative, .copyAbsolute, .reveal]
+        if !directory, !readOnly { actions.append(.independentWindow) }
         if !directory, !readOnly { actions.append(.open) }
         return actions
     }
@@ -27,6 +28,7 @@ enum FileTreeAction: String, Identifiable {
         case .copyName, .copyRelative, .copyAbsolute: return "square.on.square"
         case .reveal: return "folder"
         case .open: return "arrow.up.forward.square"
+        case .independentWindow: return "macwindow"
         }
     }
 }

@@ -1,6 +1,11 @@
 import Foundation
 import Combine
 
+enum WorkspaceAttention: Equatable {
+    case approval
+    case response
+}
+
 @MainActor
 struct WorkspaceSlot: Identifiable {
     let id: UUID
@@ -17,6 +22,18 @@ struct WorkspaceSlot: Identifiable {
     var messages: [SessionMessage] { isCodexTUI ? session.messages : (claude?.messages ?? session.messages) }
     var phase: SessionPhase {
         terminal?.badgePhase ?? claude?.phase ?? session.phase
+    }
+    var attention: WorkspaceAttention? {
+        if claude?.approval != nil || session.approval != nil { return .approval }
+        if session.userInputPrompt != nil || session.mcpElicitationPrompt != nil { return .response }
+        guard let terminal, terminal.badgePhase == .waiting else {
+            return session.phase == .waiting ? .response : nil
+        }
+        let status = terminal.badgeStatus.localizedLowercase
+        if status.contains("授权") || status.contains("permission") || status.contains("approval") {
+            return .approval
+        }
+        return .response
     }
 
     var title: String {
@@ -214,6 +231,7 @@ final class Workspace: ObservableObject {
         Dictionary(order.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
     }
     var selectedSlot: WorkspaceSlot? { slots.first { $0.id == selectedID } }
+    var outputTPS: Double { slots.map { $0.claude?.outputTPS ?? $0.session.outputTPS }.reduce(0, +) }
     var session: Session { selectedSlot?.session ?? browser }
     var codexTUISwitchMessage: String? { codexTUISwitchState.message }
     var shouldShowCodexTUISwitchControl: Bool {
@@ -871,6 +889,51 @@ final class Workspace: ObservableObject {
             if previousNativeSelection == id { previousNativeSelection = nil }
             objectWillChange.send()
         }
+    }
+
+    /// Permanently removes an archived conversation from this project's saved state.
+    /// The conversation is hidden locally so a later history refresh cannot put the
+    /// removed archive row back into the sidebar.
+    func permanentlyDeleteArchivedThread(_ id: String) {
+        guard archivedThreads.contains(id) || archivedSessionEntries[id] != nil else { return }
+        archivedSessionEntries.removeValue(forKey: id)
+        archivedThreads.remove(id)
+        dismissedThreads.insert(id)
+        historyByID.removeValue(forKey: id)
+        historyIndex?.removeAll { $0.id == id }
+        sidebarOrder.removeAll { $0 == id }
+        pendingRestore?.threads.removeAll { $0 == id }
+        pendingRestore?.tabOrder?.removeAll { $0 == id }
+        if pendingRestore?.selectedThread == id { pendingRestore?.selectedThread = nil }
+        if previousNativeSelection == id { previousNativeSelection = nil }
+        objectWillChange.send()
+    }
+
+    /// Sends the native deletion request when this workspace has a live history
+    /// connection, then purges the local archive row after the server confirms it.
+    func permanentlyDeleteArchivedThread(_ id: String, completion: @escaping (String?) -> Void) {
+        guard archivedThreads.contains(id) || archivedSessionEntries[id] != nil else {
+            completion(nil)
+            return
+        }
+        guard browser.canReadHistory else {
+            permanentlyDeleteArchivedThread(id)
+            completion(nil)
+            return
+        }
+        browser.deleteThreadFromHistory(id) { [weak self] problem in
+            guard let self else { completion(problem); return }
+            if problem == nil { self.permanentlyDeleteArchivedThread(id) }
+            completion(problem)
+        }
+    }
+
+    /// Permanently removes an archived terminal from this project's saved state.
+    func permanentlyDeleteArchivedTerminal(_ terminal: SavedTerminal) {
+        let before = archivedTerminals.count
+        archivedTerminals.removeAll { $0 == terminal }
+        guard archivedTerminals.count != before else { return }
+        objectWillChange.send()
     }
 
     func archive(_ entry: SidebarEntry) {

@@ -392,7 +392,10 @@ private struct LiveTerminal: View {
     let onNew: () -> Void
     let canOpenThread: Bool
     @State private var follow = true
+    @State private var isAtLatest = true
     @State private var showPrompts = false
+    @State private var showWarnings = false
+    @State private var warningIndex = 0
     @State private var pendingSubmit: String?
     @StateObject private var skillCompletion = TerminalSkillCompletion()
     @Environment(\.isEnabled) private var enabled
@@ -400,6 +403,7 @@ private struct LiveTerminal: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ScrollViewReader { reader in
+                ZStack(alignment: .bottom) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: max(8, pointSize * 0.60 + typography.lineSpacing(size: pointSize))) {
                         if session.messages.isEmpty && session.errorMessage == nil && session.isResumingHistory {
@@ -433,6 +437,12 @@ private struct LiveTerminal: View {
                         }
                         Color.clear.frame(height: 18).id("output-end")
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.top, 18)
+                        .background {
+                            TranscriptScrollObserver { isAtLatest in
+                                self.isAtLatest = isAtLatest
+                                if follow != isAtLatest { follow = isAtLatest }
+                            }.frame(width: 0, height: 0)
+                        }
                 }
                 .onAppear {
                     guard !session.messages.isEmpty else { return }
@@ -442,7 +452,7 @@ private struct LiveTerminal: View {
                     if follow { scrollToEnd(reader) }
                 }
                 .onChange(of: session.messages.last?.text.utf8.count) { _ in
-                    if follow { scrollToEnd(reader) }
+                    if follow { scrollToEnd(reader, animated: true) }
                 }
                 .onChange(of: session.messages.last?.webPreviews) { _ in
                     if follow { scrollToEnd(reader) }
@@ -456,6 +466,24 @@ private struct LiveTerminal: View {
                 }
                 .onChange(of: follow) { enabled in
                     if enabled { scrollToEnd(reader) }
+                }
+                if !isAtLatest && !session.messages.isEmpty {
+                    Button {
+                        isAtLatest = true
+                        follow = true
+                        scrollToEnd(reader, animated: true)
+                    } label: {
+                        Label("回到最新", systemImage: "arrow.down")
+                            .font(typography.font(size: pointSize * 0.78, weight: .semibold))
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(TerminalInk.raised, in: Capsule())
+                            .overlay(Capsule().strokeBorder(TerminalInk.line))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(TerminalInk.text)
+                    .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
+                    .padding(.bottom, 14).transition(.move(edge: .bottom).combined(with: .opacity))
+                    .accessibilityIdentifier("transcript-return-to-latest")
+                }
                 }
             }
             if session.phase == .running, let started = session.runningSince, session.reconnectStatus == nil {
@@ -610,6 +638,16 @@ private struct LiveTerminal: View {
                             showPrompts = false
                         }
                     }
+                if !session.warnings.isEmpty {
+                    Button { showWarnings = true; warningIndex = max(0, session.warnings.count - 1) } label: {
+                        Label("\(session.warnings.count) 条告警", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(TerminalInk.amber)
+                    }
+                    .help("查看告警  F2")
+                    .popover(isPresented: $showWarnings, arrowEdge: .bottom) {
+                        WarningReviewPanel(warnings: session.warnings, index: $warningIndex)
+                    }
+                }
             }
             .buttonStyle(.plain).font(typography.font(size: max(10, pointSize * 0.65)))
             .foregroundStyle(TerminalInk.subtle).padding(.horizontal, 20).frame(minHeight: 30)
@@ -622,6 +660,12 @@ private struct LiveTerminal: View {
                     .padding(.bottom, 68)
                     .zIndex(3)
             }
+        }
+        .background {
+            TerminalFunctionKeyHandler(enabled: !session.warnings.isEmpty) {
+                warningIndex = max(0, session.warnings.count - 1)
+                showWarnings = true
+            }.frame(width: 0, height: 0)
         }
         .sheet(isPresented: $skillCompletion.feedbackOpen) {
             ComposerFeedbackView(session: session) { skillCompletion.feedbackOpen = false }
@@ -745,10 +789,12 @@ private struct LiveTerminal: View {
         .padding(.horizontal, 14)
     }
 
-    private func scrollToEnd(_ reader: ScrollViewProxy) {
-        reader.scrollTo("output-end", anchor: .bottom)
+    private func scrollToEnd(_ reader: ScrollViewProxy, animated: Bool = false) {
+        if animated { withAnimation(.easeOut(duration: 0.22)) { reader.scrollTo("output-end", anchor: .bottom) } }
+        else { reader.scrollTo("output-end", anchor: .bottom) }
         DispatchQueue.main.async {
-            reader.scrollTo("output-end", anchor: .bottom)
+            if animated { withAnimation(.easeOut(duration: 0.22)) { reader.scrollTo("output-end", anchor: .bottom) } }
+            else { reader.scrollTo("output-end", anchor: .bottom) }
         }
     }
 
@@ -828,6 +874,125 @@ private struct TerminalError: View {
     }
 }
 
+private struct WarningReviewPanel: View {
+    let warnings: [CodexTUIEvent]
+    @Binding var index: Int
+    private var currentIndex: Int { min(max(index, 0), max(0, warnings.count - 1)) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Warnings · \(currentIndex + 1) of \(warnings.count)")
+                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(TerminalInk.amber)
+                Spacer()
+                Button { index = max(0, currentIndex - 1) } label: { Image(systemName: "chevron.left") }
+                    .disabled(currentIndex == 0).accessibilityLabel("上一条告警")
+                Button { index = min(warnings.count - 1, currentIndex + 1) } label: { Image(systemName: "chevron.right") }
+                    .disabled(currentIndex >= warnings.count - 1).accessibilityLabel("下一条告警")
+            }
+            if warnings.indices.contains(currentIndex) {
+                let lines = warnings[currentIndex].text.split(separator: "\n", omittingEmptySubsequences: false)
+                VStack(alignment: .leading, spacing: 7) {
+                    if let title = lines.first { Text(String(title)).fontWeight(.semibold).foregroundStyle(TerminalInk.text) }
+                    Text(lines.dropFirst().joined(separator: "\n"))
+                        .foregroundStyle(TerminalInk.text.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+            }
+        }
+        .padding(14).frame(width: 390, alignment: .leading).background(TerminalInk.panel)
+    }
+}
+
+private struct TranscriptScrollObserver: NSViewRepresentable {
+    let changed: (Bool) -> Void
+
+    final class ObserverView: NSView {
+        var changed: ((Bool) -> Void)?
+        private weak var observedScrollView: NSScrollView?
+        private var tokens: [NSObjectProtocol] = []
+
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); attach() }
+        override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); attach() }
+
+        func attach() {
+            guard window != nil else { return }
+            var candidate: NSView? = superview
+            while let view = candidate, !(view is NSScrollView) { candidate = view.superview }
+            guard let scrollView = candidate as? NSScrollView else { return }
+            guard observedScrollView !== scrollView else { updatePosition(); return }
+            detach()
+            observedScrollView = scrollView
+            scrollView.contentView.postsBoundsChangedNotifications = true
+            tokens.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification,
+                                                                  object: scrollView.contentView, queue: .main) { [weak self] _ in
+                self?.updatePosition()
+            })
+            if let document = scrollView.documentView {
+                document.postsFrameChangedNotifications = true
+                tokens.append(NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification,
+                                                                      object: document, queue: .main) { [weak self] _ in
+                    self?.updatePosition()
+                })
+            }
+            DispatchQueue.main.async { [weak self] in self?.updatePosition() }
+        }
+
+        func updatePosition() {
+            guard let scrollView = observedScrollView,
+                  let document = scrollView.documentView else { return }
+            let visible = document.visibleRect
+            let bottomGap = document.isFlipped
+                ? document.bounds.maxY - visible.maxY
+                : visible.minY - document.bounds.minY
+            changed?(bottomGap <= 28)
+        }
+
+        func detach() {
+            tokens.forEach { NotificationCenter.default.removeObserver($0) }
+            tokens.removeAll()
+            observedScrollView = nil
+        }
+
+        override func removeFromSuperview() { detach(); super.removeFromSuperview() }
+        deinit { detach() }
+    }
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView(); view.changed = changed; return view
+    }
+    func updateNSView(_ view: ObserverView, context: Context) { view.changed = changed; view.attach() }
+}
+
+private struct TerminalFunctionKeyHandler: NSViewRepresentable {
+    let enabled: Bool
+    let action: () -> Void
+    final class Monitor: NSView {
+        var enabled = false
+        var action: (() -> Void)?
+        private var token: Any?
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); restart() }
+        func restart() {
+            if let token { NSEvent.removeMonitor(token); self.token = nil }
+            guard enabled, window != nil else { return }
+            token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, self.enabled, event.keyCode == 120,
+                      event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+                      event.window == nil || event.window === self.window else { return event }
+                self.action?(); return nil
+            }
+        }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        deinit { if let token { NSEvent.removeMonitor(token) } }
+    }
+    func makeNSView(context: Context) -> Monitor {
+        let view = Monitor(); view.enabled = enabled; view.action = action; return view
+    }
+    func updateNSView(_ view: Monitor, context: Context) {
+        view.action = action
+        if view.enabled != enabled { view.enabled = enabled; view.restart() }
+    }
+}
+
 private struct HistoryLoadingRow: View {
     @Environment(\.nativeTerminalType) private var typography
     let projectName: String?
@@ -862,12 +1027,14 @@ private struct HistoryLoadingRow: View {
     }
 }
 
-private struct FileChangeRow: View {
+struct FileChangeRow: View {
     let message: SessionMessage
     @Environment(\.conversationFileChangePreview) private var preview
     @Environment(\.conversationFileChangeOpenDefault) private var openDefault
     @Environment(\.nativeTerminalType) private var typography
-    @AppStorage("oneTheme") private var theme = "Phosphor"
+    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
+    @ObservedObject private var themeAppearance = ThemeAppearance.shared
+    private var theme: String { themeAppearance.previewTheme ?? savedTheme }
 
     private var changes: [FileChangeReference] { message.activity?.fileChanges ?? [] }
     private var tint: Color {
@@ -1004,7 +1171,9 @@ private struct AgentActivityRow: View {
     let targets: [AgentThreadTarget]
     @Environment(\.openChildThread) private var openChild
     @Environment(\.nativeTerminalType) private var typography
-    @AppStorage("oneTheme") private var theme = "Phosphor"
+    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
+    @ObservedObject private var themeAppearance = ThemeAppearance.shared
+    private var theme: String { themeAppearance.previewTheme ?? savedTheme }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1300,7 +1469,8 @@ private struct TerminalEditor: NSViewRepresentable {
         input.commandKey = { code in
             guard enabled else { return false }
             if enableSuggestions && completion.key(code, session: session) { return true }
-            if code == 53, session.phase == .running || session.phase == .waiting {
+            if code == 53, input.window?.firstResponder === input,
+               session.phase == .running || session.phase == .waiting {
                 session.stop()
                 return true
             }

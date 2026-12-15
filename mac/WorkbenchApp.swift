@@ -123,17 +123,19 @@ enum Action: String, CaseIterable {
 
 private let performAction = Notification.Name("local.codexworkbench.performAction")
 private let launchCLI = Notification.Name("local.codexworkbench.launchCLI")
-
 @main
 struct WorkbenchApp: App {
     static let stationWindowID = "station"
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @StateObject private var shared = SharedWorkbenchState()
+    @ObservedObject private var themeAppearance = ThemeAppearance.shared
+    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
 
     init() { NullwavePreferences.importEditorPreferences() }
 
     var body: some Scene {
         Window("Nullwave", id: Self.stationWindowID) {
-            Desktop().preferredColorScheme(.dark)
+            Desktop(shelf: shared.shelf, changes: shared.changes, inspector: shared.inspector, shared: shared).preferredColorScheme(OneStyle.isLight(themeAppearance.previewTheme ?? savedTheme) ? .light : .dark)
         }
         .defaultSize(width: 1340, height: 824)
         .windowStyle(.hiddenTitleBar)
@@ -174,9 +176,20 @@ struct WorkbenchApp: App {
     }
 
     private func item(_ action: Action) -> some View {
-        Button(action.title) { NotificationCenter.default.post(name: performAction, object: action.rawValue) }
+        Button(action.title) {
+            NotificationCenter.default.post(name: performAction, object: action.rawValue)
+        }
             .keyboardShortcut(action.key, modifiers: action.modifiers)
     }
+}
+
+@MainActor
+final class SharedWorkbenchState: ObservableObject {
+    let shelf: ProjectShelf
+    let changes = GitChanges()
+    let inspector = StationInspectorState()
+    @Published var worktreeFileContext: (project: URL, root: URL)?
+    init() { shelf = Desktop.launchShelf() }
 }
 
 private struct WindowChrome: NSViewRepresentable {
@@ -214,11 +227,15 @@ private struct TitleDrag: NSViewRepresentable {
 }
 
 private struct Desktop: View {
-    @StateObject private var shelf = Self.launchShelf()
-    @StateObject private var changes = GitChanges()
+    @ObservedObject var shelf: ProjectShelf
+    @ObservedObject var changes: GitChanges
+    @State private var inspectorState: StationInspectorState
+    @ObservedObject var shared: SharedWorkbenchState
     @StateObject private var sub2APIBilling = Sub2APIBillingMonitor.shared
     @AppStorage("oneRestore") private var restore = true
-    @AppStorage("oneTheme") private var theme = "Phosphor"
+    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
+    @ObservedObject private var themeAppearance = ThemeAppearance.shared
+    private var theme: String { themeAppearance.previewTheme ?? savedTheme }
     @AppStorage("oneBackdrop") private var backdrop = "纯净深色"
     @AppStorage("oneStill") private var still = false
     @State private var detail: StationDestination?
@@ -228,7 +245,6 @@ private struct Desktop: View {
     @AppStorage("nullwave.projectIndexWidth") private var projectIndexWidth = 244.0
     @State private var splitProjects = Set<URL>()
     @State private var splitFraction: CGFloat = 0.33
-    @StateObject private var inspectorState = StationInspectorState()
     @State private var layer: Layer?
     @State private var sidebar = true
     @State private var drafts: [UUID: String] = [:]
@@ -242,6 +258,13 @@ private struct Desktop: View {
     @State private var renameProblem: String?
     @State private var renaming = false
     private var workspace: Workspace { shelf.current }
+
+    init(shelf: ProjectShelf, changes: GitChanges, inspector: StationInspectorState, shared: SharedWorkbenchState) {
+        self.shelf = shelf
+        self.changes = changes
+        _inspectorState = State(initialValue: inspector)
+        self.shared = shared
+    }
     private var draft: Binding<String> {
         let id = workspace.selectedID
         return Binding(get: { id.flatMap { drafts[$0] } ?? "" }, set: { value in
@@ -268,9 +291,10 @@ private struct Desktop: View {
                                        overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
                                        onOverview: { point in toggleDetail(.matrix, from: point) },
                                        onUsage: { point in toggleDetail(.dashboard, from: point) },
-                                       onFiles: { worktreeFileContext = nil; navigate(.files) },
+                                       onFiles: { worktreeFileContext = nil; shared.worktreeFileContext = nil; navigate(.files) },
                                        onWorktreeFiles: { owner, root in
                                            worktreeFileContext = (owner.projectURL ?? root, root)
+                                           shared.worktreeFileContext = worktreeFileContext
                                            shelf.activate(owner)
                                            navigate(.files)
                                        },
@@ -343,6 +367,7 @@ private struct Desktop: View {
         .onChange(of: shelf.snapshot) { _ in shelf.save(enabled: restore) }
         .onChange(of: shelf.current.projectURL) { current in
             if worktreeFileContext?.project != current { worktreeFileContext = nil }
+            if shared.worktreeFileContext?.project != current { shared.worktreeFileContext = nil }
         }
         .onChange(of: restore) { enabled in shelf.save(enabled: enabled) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
@@ -365,7 +390,10 @@ private struct Desktop: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("local.codexworkbench.archiveThread"))) { note in
             guard let id = note.object as? String else { return }
-            shelf.projects.first { $0.slots.contains(where: { $0.nativeID == id }) || $0.history.contains(where: { $0.id == id }) }?.archiveThread(id)
+            let owner = shelf.projects.first { workspace in
+                workspace.slots.contains { $0.nativeID == id } || workspace.history.contains { $0.id == id }
+            }
+            owner?.archiveThread(id)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("local.codexworkbench.deleteThread"))) { note in
             guard let id = note.object as? String else { return }
@@ -375,6 +403,9 @@ private struct Desktop: View {
             if layer != nil { layer = nil }
             else if detail != nil { closeDetail() }
             else if filesOpen { navigate(.terminal) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("nullwave.focusFileIndex"))) { _ in
+            if !filesOpen { navigate(.files) }
         }
     }
 
@@ -494,7 +525,8 @@ private struct Desktop: View {
                 .onTapGesture { layer = nil }
             switch which {
             case .settings:
-                OneSettings(onClose: { layer = nil })
+                OneSettings(onClose: { themeAppearance.previewTheme = nil; layer = nil })
+                    .preferredColorScheme(OneStyle.isLight(themeAppearance.previewTheme ?? savedTheme) ? .light : .dark)
             case .handoff:
                 if let id = workspace.selectedID {
                     HandoffSheet(owner: workspace, slotID: id, start: { tool, brief in
@@ -542,6 +574,15 @@ private struct Desktop: View {
                                  }
                                  layer = nil
                                  navigate(.terminal)
+                             },
+                             deleteProject: { saved in
+                                 shelf.permanentlyDeleteArchivedProject(saved)
+                             },
+                             deleteThread: { saved, thread, completion in
+                                 shelf.permanentlyDeleteArchivedThread(thread, from: saved, completion: completion)
+                             },
+                             deleteTerminal: { saved, terminal in
+                                 shelf.permanentlyDeleteArchivedTerminal(terminal, from: saved)
                              },
                              close: { layer = nil })
                     .padding(20)
@@ -673,6 +714,7 @@ private struct Desktop: View {
             closeDetail()
             let readOnly = root.standardizedFileURL != project.standardizedFileURL
             worktreeFileContext = readOnly ? (project, root) : nil
+            shared.worktreeFileContext = worktreeFileContext
             inspectorState.files(for: root, readOnly: readOnly).requestGitChanges()
             navigate(.files)
         case .sources:
@@ -702,12 +744,14 @@ private struct Desktop: View {
             closeDetail()
             filesOpen = false
             worktreeFileContext = nil
+            shared.worktreeFileContext = nil
             focusConsole()
         case .files:
             if workspace.projectURL == nil {
                 chooseProject()
                 guard workspace.projectURL != nil else { return }
             }
+            closeDetail()
             filesOpen = true
         case .matrix, .dashboard:
             withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
@@ -846,7 +890,7 @@ private struct Desktop: View {
         navigate(.terminal)
     }
 
-    @MainActor private static func launchShelf() -> ProjectShelf {
+    @MainActor fileprivate static func launchShelf() -> ProjectShelf {
         let shelf = ProjectShelf()
         let restore = UserDefaults.standard.object(forKey: "oneRestore") as? Bool ?? true
         let args = ProcessInfo.processInfo.arguments

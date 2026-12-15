@@ -8,6 +8,7 @@ use std::thread;
 
 const STATUS_LIMIT: usize = 4 * 1024 * 1024;
 const DIFF_LIMIT: usize = 512 * 1024;
+const BLAME_LIMIT: usize = 32 * 1024 * 1024;
 const FILE_LIMIT: u64 = 8 * 1024 * 1024;
 type GitResult<T> = Result<T, Box<dyn Error>>;
 
@@ -64,7 +65,7 @@ fn run(cmd: &mut Command, limit: usize, diff: bool, no_index: bool) -> GitResult
     read?;
     if truncated {
         if !diff {
-            return Err("项目变更列表过大，请选择较小的项目目录。".into());
+            return Err("Git 输出超过大小上限。".into());
         }
         output.truncate(limit);
         output.extend_from_slice("\n… 差异较长，此处仅显示前 512 KiB。\n".as_bytes());
@@ -78,6 +79,41 @@ fn run(cmd: &mut Command, limit: usize, diff: bool, no_index: bool) -> GitResult
         return Err(format!("读取 Git 变更失败。{}", message.trim()).into());
     }
     Ok(output)
+}
+
+/// Return one NUL-delimited commit/author/timestamp/subject record per source line.
+/// Git metadata cannot contain NUL, so the compact protocol is unambiguous.
+pub fn blame(project: &Path, path: &Path) -> GitResult<Vec<u8>> {
+    validate_path(project, path)?;
+    let mut cmd = command(project);
+    cmd.args(["blame", "--line-porcelain", "--"]);
+    cmd.arg(path);
+    let output = run(&mut cmd, BLAME_LIMIT, false, false)?;
+    let mut result = Vec::new();
+    let (mut hash, mut author, mut timestamp, mut summary) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for row in output.split(|&b| b == b'\n') {
+        let first = row.split(|&b| b == b' ').next().unwrap_or_default();
+        if matches!(first.len(), 40 | 64) && first.iter().all(u8::is_ascii_hexdigit) {
+            hash = first.to_vec();
+        } else if let Some(value) = row.strip_prefix(b"author ") {
+            author = value.to_vec();
+        } else if let Some(value) = row.strip_prefix(b"author-time ") {
+            timestamp = value.to_vec();
+        } else if let Some(value) = row.strip_prefix(b"summary ") {
+            summary = value.to_vec();
+        } else if row.first() == Some(&b'\t') {
+            result.extend_from_slice(&hash);
+            result.push(0);
+            result.extend_from_slice(&author);
+            result.push(0);
+            result.extend_from_slice(&timestamp);
+            result.push(0);
+            result.extend_from_slice(&summary);
+            result.push(0);
+        }
+    }
+    Ok(result)
 }
 
 fn status_entries(project: &Path, path: &Path) -> GitResult<Vec<u8>> {

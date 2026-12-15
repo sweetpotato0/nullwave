@@ -247,17 +247,18 @@ struct SessionBadgeActions {
 struct WorkspaceSessionBadge: View {
     let slot: WorkspaceSlot
     @ObservedObject var sub2APIBilling = Sub2APIBillingMonitor.shared
+    let outputTPS: Double
     let actions: SessionBadgeActions
     @AppStorage(OnePricing.preferenceKey) private var pricing = Data()
 
     var body: some View {
         Group {
             if let terminal = slot.terminal {
-                TerminalUsageBadge(terminal: terminal, pricing: $pricing, sub2APIBilling: sub2APIBilling, actions: actions)
+                TerminalUsageBadge(terminal: terminal, pricing: $pricing, sub2APIBilling: sub2APIBilling, outputTPS: outputTPS, actions: actions)
             } else if let claude = slot.claude {
-                ClaudeUsageBadge(session: claude, pricing: $pricing, sub2APIBilling: sub2APIBilling, actions: actions)
+                ClaudeUsageBadge(session: claude, pricing: $pricing, sub2APIBilling: sub2APIBilling, outputTPS: outputTPS, actions: actions)
             } else {
-                CodexUsageBadge(session: slot.session, pricing: $pricing, actions: actions)
+                CodexUsageBadge(session: slot.session, pricing: $pricing, outputTPS: outputTPS, actions: actions)
             }
         }
         .id(slot.id)
@@ -271,6 +272,7 @@ struct WorkspaceSessionBadge: View {
 private struct CodexUsageBadge: View {
     @ObservedObject var session: Session
     @Binding var pricing: Data
+    let outputTPS: Double
     let actions: SessionBadgeActions
     @State private var loaded: (thread: String, path: String, log: LogSummary)?
     @State private var visible = false
@@ -281,7 +283,7 @@ private struct CodexUsageBadge: View {
         let metrics = SessionBadgeMetrics(session: session, summary: summary, log: log, custom: pricing)
         SessionStatusCapsule(tool: .codex, title: metrics.model ?? "Codex", source: "Codex", phase: session.phase,
                              status: session.activityStatusText, numbers: metrics, prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
-                             directory: session.projectURL, nativeCodex: true, pricing: $pricing, visible: $visible, actions: actions)
+                             directory: session.projectURL, outputTPS: outputTPS, nativeCodex: true, pricing: $pricing, visible: $visible, actions: actions)
             .task(id: DiskRevision(thread: session.threadID, path: summary?.rolloutPath, open: visible, ready: session.phase == .ready)) {
                 guard let summary, let path = summary.rolloutPath else { loaded = nil; return }
                 let entries = await DashboardIndex.shared.read([summary])
@@ -302,6 +304,7 @@ private struct ClaudeUsageBadge: View {
     @ObservedObject var session: ClaudeSession
     @Binding var pricing: Data
     @ObservedObject var sub2APIBilling: Sub2APIBillingMonitor
+    let outputTPS: Double
     let actions: SessionBadgeActions
     @State private var visible = false
 
@@ -311,7 +314,7 @@ private struct ClaudeUsageBadge: View {
         SessionStatusCapsule(tool: .claude, title: metrics.model ?? "Claude Code", source: "Claude Code",
                              phase: session.phase, status: session.badgeStatusText, numbers: metrics,
                              prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
-                             directory: session.projectURL, pricing: $pricing, visible: $visible, actions: actions)
+                             directory: session.projectURL, outputTPS: outputTPS, pricing: $pricing, visible: $visible, actions: actions)
     }
 
 }
@@ -320,6 +323,7 @@ private struct TerminalUsageBadge: View {
     @ObservedObject var terminal: ToolTerminal
     @Binding var pricing: Data
     @ObservedObject var sub2APIBilling: Sub2APIBillingMonitor
+    let outputTPS: Double
     let actions: SessionBadgeActions
     @State private var visible = false
 
@@ -332,7 +336,7 @@ private struct TerminalUsageBadge: View {
                              phase: terminal.badgePhase, status: terminal.badgeStatus, numbers: metrics,
                              prompts: terminal.tool == .shell || !terminal.prompts.isEmpty ? terminal.prompts.count : nil,
                              directory: terminal.projectURL,
-                             pricing: $pricing, visible: $visible, actions: actions)
+                             outputTPS: outputTPS, pricing: $pricing, visible: $visible, actions: actions)
             .task { await terminal.observeBadgeMetrics() }
     }
 }
@@ -346,6 +350,7 @@ private struct SessionStatusCapsule: View {
     let numbers: SessionBadgeMetrics
     let prompts: Int?
     let directory: URL?
+    let outputTPS: Double
     var nativeCodex = false
     @Binding var pricing: Data
     @Binding var visible: Bool
@@ -374,7 +379,8 @@ private struct SessionStatusCapsule: View {
             HStack(spacing: 6) {
                 SessionStatusMark(phase: phase, tint: tint, dotSize: 6)
                 OneToolGlyph(tool: tool, size: 15).foregroundStyle(CardInk.body)
-                Text(verbatim: title).font(.system(size: 13, weight: .bold)).truncationMode(.tail)
+                Text(verbatim: title).font(.system(size: 13, weight: .bold)).lineLimit(1).truncationMode(.tail)
+                    .fixedSize(horizontal: true, vertical: false)
                 if let effort = numbers.effort {
                     Text(verbatim: effort.uppercased()).font(.system(size: 9, weight: .bold))
                         .padding(.horizontal, 4).padding(.vertical, 1)
@@ -383,14 +389,19 @@ private struct SessionStatusCapsule: View {
                         .fixedSize()
                 }
                 Rectangle().fill(CardInk.muted.opacity(0.24)).frame(width: 1, height: 15)
+                Text("·").foregroundStyle(CardInk.muted)
                 Text(verbatim: SessionBadgeMetrics.compact(numbers.total)).foregroundStyle(CardInk.amber).fixedSize()
                 Text("·").foregroundStyle(CardInk.muted)
                 Text(verbatim: costText).foregroundStyle(CardInk.pink).fixedSize()
                 Text("·").foregroundStyle(CardInk.muted)
                 Text(verbatim: status).foregroundStyle(tint).lineLimit(1)
+                Text(String(format: "%.1ftok/s", locale: Locale(identifier: "en_US_POSIX"), outputTPS))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(NWInk.cyan).fixedSize()
             }
             .lineLimit(1).font(.system(size: 12, weight: .semibold, design: .monospaced))
-            .foregroundStyle(CardInk.blue).padding(.horizontal, 12).frame(height: 30)
+            .foregroundStyle(CardInk.blue).padding(.horizontal, 12)
+            .fixedSize(horizontal: true, vertical: false).frame(height: 30)
             .background(LinearGradient(colors: [OneStyle.ink(0x414a65), OneStyle.ink(0x2c3043)],
                                        startPoint: .leading, endPoint: .trailing), in: Capsule())
             .overlay(Capsule().strokeBorder(CardInk.blue.opacity(visible || hovered ? 0.95 : 0.56)))

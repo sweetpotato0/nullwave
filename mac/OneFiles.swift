@@ -358,6 +358,11 @@ final class FileBrowserState: ObservableObject {
     @Published var saving = false
     @Published var saveError: String?
     @Published var showingDiff = false
+    @Published var gitLensEnabled: Bool
+    @Published private(set) var gitLens: GitLensBlame?
+    private var blameTask: Task<Void, Never>?
+
+    init(gitLensEnabled: Bool = false) { self.gitLensEnabled = gitLensEnabled }
     @Published fileprivate var pendingGitChanges = false
     @Published fileprivate var pendingLink: TranscriptFileRequest?
     @Published fileprivate var linkedDirectory = false
@@ -539,6 +544,9 @@ final class FileBrowserState: ObservableObject {
         selectionRevision = UUID()
         let changed = selection != path
         selection = path
+        gitLens = nil
+        blameTask?.cancel()
+        if gitLensEnabled { loadGitLens(path, root: root) }
         if !reload, let cached = previewCache[path] {
             recentPaths.removeAll { $0 == path }
             recentPaths.append(path)
@@ -587,6 +595,28 @@ final class FileBrowserState: ObservableObject {
             }
         }
     }
+
+    private func loadGitLens(_ path: String, root: URL) {
+        let task = Task {
+            let result = try? await GitChanges.blame(path, in: root)
+            await MainActor.run {
+                guard !Task.isCancelled, selection == path, self.root == root else { return }
+                gitLens = result?.lines.isEmpty == false ? result : nil
+            }
+        }
+        blameTask = task
+    }
+
+    func toggleGitLens() {
+        setGitLensEnabled(!gitLensEnabled)
+    }
+
+    func setGitLensEnabled(_ enabled: Bool) {
+        guard gitLensEnabled != enabled else { return }
+        gitLensEnabled = enabled
+        if gitLensEnabled, let selection, let root { loadGitLens(selection, root: root) }
+        else { blameTask?.cancel(); gitLens = nil }
+    }
 }
 
 struct OneFiles: View {
@@ -595,7 +625,9 @@ struct OneFiles: View {
     let onClose: (() -> Void)?
     let onReference: (String) -> Void
     let onReferenceRange: ((String, Int, Int) -> Void)?
-    @AppStorage("oneTheme") private var theme = "Phosphor"
+    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
+    @ObservedObject private var themeAppearance = ThemeAppearance.shared
+    private var theme: String { themeAppearance.previewTheme ?? savedTheme }
     @OneTypographyPreference private var typography
     @StateObject private var browser: FileBrowserState
     @State private var viewID = UUID()
@@ -606,6 +638,7 @@ struct OneFiles: View {
     private let onOpenFile: ((TranscriptFileLink) -> Void)?
     @State private var linkError: String?
     @AppStorage("nullwave.indexZoomPercent") private var indexZoom = 100
+    @AppStorage("nullwave.plugin.gitLens.enabled") private var gitLensPluginEnabled = false
     @AppStorage("nullwave.fileTreeWidth") private var desiredTreeWidth = 211.0
     @State private var copied = false
     @State private var copyFeedback: Task<Void, Never>?
@@ -629,6 +662,7 @@ struct OneFiles: View {
     @State private var quickLookURL: URL?
     @State private var fileActionError: String?
     @FocusState private var focusedFilePath: String?
+    @FocusState private var fileTreeHasFocus: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var fileSize: CGFloat { typography.pointSize * CGFloat(zoom) / 100 }
@@ -643,7 +677,8 @@ struct OneFiles: View {
                     readOnly: Bool = false, isTabActive: Bool = true, onOpenFile: ((TranscriptFileLink) -> Void)? = nil,
                     onClose: (() -> Void)?, onReference: @escaping (String) -> Void,
                     onReferenceRange: ((String, Int, Int) -> Void)? = nil) {
-        _browser = StateObject(wrappedValue: browser ?? FileBrowserState())
+        let projectBrowser = browser ?? FileBrowserState(gitLensEnabled: UserDefaults.standard.bool(forKey: "nullwave.plugin.gitLens.enabled"))
+        _browser = StateObject(wrappedValue: projectBrowser)
         self.project = project
         self.changes = changes
         self.referenceTarget = referenceTarget
@@ -674,6 +709,8 @@ struct OneFiles: View {
                         filesHeader
                         index(height: box.size.height - 44)
                     }.frame(width: treeWidth)
+                        .focusable()
+                        .focused($fileTreeHasFocus)
                         .background(OneStyle.sidebar(theme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     StationColumnDivider(width: $desiredTreeWidth, visibleWidth: treeWidth, limits: minimum...maximum,
@@ -693,13 +730,20 @@ struct OneFiles: View {
             }
         }
         .coordinateSpace(name: "fileBrowser")
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("nullwave.focusFileIndex"))) { _ in
+            guard isTabActive, showsTree, let window = NSApp.keyWindow else { return }
+            DispatchQueue.main.async {
+                window.makeFirstResponder(nil)
+                if let path = browser.selection { focusedFilePath = path }
+            }
+        }
         .foregroundColor(palette.text)
         .quickLookPreview($quickLookURL)
         .alert("文件操作失败", isPresented: Binding(get: { fileActionError != nil }, set: { if !$0 { fileActionError = nil } })) {
             Button("好") { fileActionError = nil }
         } message: { Text(fileActionError ?? "") }
         .background(OneStyle.background(theme))
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(OneStyle.isLight(theme) ? .light : .dark)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if isTabActive { refresh() }
         }
@@ -722,7 +766,11 @@ struct OneFiles: View {
         .onChange(of: browser.saving) { saving in
             if isTabActive, !saving, let request = browser.pendingLink { browser.requestOpen(request.link) }
         }
-        .onAppear { browser.show(in: viewID) }
+        .onAppear {
+            browser.setGitLensEnabled(gitLensPluginEnabled)
+            browser.show(in: viewID)
+        }
+        .onChange(of: gitLensPluginEnabled) { enabled in browser.setGitLensEnabled(enabled) }
         .onDisappear { copyFeedback?.cancel(); browser.hide(from: viewID) }
         .task(id: isTabActive ? project : nil) {
             guard isTabActive else { browser.hide(from: viewID, keepOpenDocument: true); return }
@@ -818,16 +866,14 @@ struct OneFiles: View {
             }.buttonStyle(.plain).accessibilityLabel("Git 改动").help("Git 改动")
             Spacer(minLength: 0)
             HStack(spacing: 2) {
-                Menu {
-                    Toggle(isOn: $includeHidden) { Label("显示点文件", systemImage: "eye") }
-                    Toggle(isOn: $includeIgnored) { Label("显示 Git 忽略项", systemImage: "eye.slash") }
-                } label: {
-                    Image(systemName: includeHidden || includeIgnored ? "eye.fill" : "eye")
-                        .frame(width: 20, height: 23).contentShape(Rectangle())
+                tool(includeHidden ? "eye.fill" : "eye", includeHidden ? "隐藏点文件" : "显示点文件") {
+                    includeHidden.toggle()
                 }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .font(.system(size: 11)).foregroundColor(fileMuted)
-                .help("文件树显示选项").accessibilityLabel("文件树显示选项")
+                .foregroundColor(includeHidden ? palette.blue : fileMuted)
+                tool(includeIgnored ? "eye.slash.fill" : "eye.slash", includeIgnored ? "隐藏 Git 忽略项" : "显示 Git 忽略项") {
+                    includeIgnored.toggle()
+                }
+                .foregroundColor(includeIgnored ? palette.blue : fileMuted)
                 tool("arrow.clockwise", "刷新文件和改动") { refresh() }
             }
         }
@@ -869,6 +915,8 @@ struct OneFiles: View {
                                 else if browser.rows.isEmpty { Text("目录为空").font(.system(size: 11)).foregroundStyle(fileMuted).padding(12) }
                             }.font(typography.font(size: treeSize))
                         }
+                        .focusable()
+                        .onMoveCommand(perform: moveFileCursor)
                     }
                 }
             } else {
@@ -981,6 +1029,12 @@ struct OneFiles: View {
                 }
                 if singleLine { editingControls(compact: false) }
                 previewOptions
+                if showsTree {
+                    tool("scope", "定位当前文件") {
+                        if let path = browser.selection { focusedFilePath = path }
+                        else { fileTreeHasFocus = true }
+                    }
+                }
                 if let onClose { tool("xmark", "关闭文件窗口", onClose) }
             }.padding(.horizontal, 10).frame(height: singleLine ? 47 : 35)
             if !singleLine {
@@ -1180,6 +1234,28 @@ struct OneFiles: View {
         }
     }
 
+    private func moveFileCursor(_ direction: MoveCommandDirection) {
+        guard !showChanges, direction == .up || direction == .down else { return }
+        let rows = visibleRows
+        guard !rows.isEmpty else { return }
+        let current = focusedFilePath.flatMap { path in rows.firstIndex { $0.path == path } }
+            ?? browser.selection.flatMap { path in rows.firstIndex { $0.path == path } }
+        let next: Int
+        if let current {
+            next = min(rows.count - 1, max(0, current + (direction == .down ? 1 : -1)))
+        } else {
+            next = direction == .down ? 0 : rows.count - 1
+        }
+        let row = rows[next]
+        focusedFilePath = row.path
+        fileTreeHasFocus = false
+        guard !row.directory else { return }
+        navigate {
+            browser.showingDiff = false
+            browser.tap(row, root: project)
+        }
+    }
+
     private func fileRow(_ row: FileEntry) -> some View {
         let selected = row.path == (menuTarget?.path ?? (!showChanges ? browser.selection : nil))
         let hovered = row.path == hoveredPath && menuTarget == nil
@@ -1243,6 +1319,11 @@ struct OneFiles: View {
         }) { point in
             menuPoint = point; menuTarget = row
         }
+        .contextMenu {
+            ForEach(FileTreeAction.actions(for: row, readOnly: readOnly)) { action in
+                Button(action.rawValue, systemImage: action.icon) { perform(action, on: row) }
+            }
+        }
         .padding(.horizontal, 7)
     }
 
@@ -1264,6 +1345,9 @@ struct OneFiles: View {
         case .copyRelative: copy(row.path)
         case .copyAbsolute: copy(url.path)
         case .reveal: NSWorkspace.shared.activateFileViewerSelecting([url])
+        case .independentWindow:
+            guard !row.directory else { return }
+            IndependentProjectFilesWindow.open(project: project)
         case .open:
             NSWorkspace.shared.open(url, configuration: .init()) { _, error in
                 if let error { DispatchQueue.main.async { fileActionError = error.localizedDescription } }
@@ -1322,7 +1406,9 @@ struct OneFiles: View {
     private func fileText(_ text: String, path: String, mode: FileDocumentMode, lines: [FileCodeLine]? = nil) -> some View {
         FileDocumentView(text: text, path: path, mode: mode, lines: lines, typography: typography, size: fileSize,
                          wrap: wrap, tabSize: tabSize, theme: theme, editable: !readOnly && mode == .editor && !browser.saving,
-                         isTabActive: isTabActive, position: browser.documentPosition, linkFocus: browser.linkFocus, onEdit: { browser.draft = $0 }, onReference: { range in
+                         isTabActive: isTabActive, position: browser.documentPosition, linkFocus: browser.linkFocus,
+                         lineAnnotations: mode == .source && browser.gitLensEnabled ? browser.gitLens?.lines : nil,
+                         onEdit: { browser.draft = $0 }, onReference: { range in
             if let onReferenceRange { onReferenceRange(path, range.lowerBound, range.upperBound) }
             else { onReference(path) }
         }).id(path)

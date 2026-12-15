@@ -15,6 +15,36 @@ struct GitChangeSummary: Equatable {
     static let empty = Self(count: 0, additions: 0, deletions: 0)
 }
 
+struct GitLensBlame: Equatable {
+    struct Line: Equatable { let hash: String; let author: String; let date: String; let summary: String }
+    let lines: [Line?]
+
+    init(encoded: Data) throws {
+        guard !encoded.isEmpty else { lines = []; return }
+        let payload = encoded.last == 0 ? encoded.dropLast() : encoded[...]
+        let fields = payload.split(separator: 0, omittingEmptySubsequences: false)
+        guard fields.count.isMultiple(of: 4) else { throw CocoaError(.fileReadCorruptFile) }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd"
+        var lines: [Line?] = []
+        lines.reserveCapacity(fields.count / 4)
+        for index in stride(from: 0, to: fields.count, by: 4) {
+            let hash = String(decoding: fields[index], as: UTF8.self)
+            let author = String(decoding: fields[index + 1], as: UTF8.self)
+            guard (hash.count == 40 || hash.count == 64), !author.isEmpty,
+                  let timestamp = Int64(String(decoding: fields[index + 2], as: UTF8.self)) else {
+                lines.append(nil)
+                continue
+            }
+            let date = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(timestamp)))
+            lines.append(Line(hash: hash, author: author, date: date,
+                              summary: String(decoding: fields[index + 3], as: UTF8.self)))
+        }
+        self.lines = lines
+    }
+}
+
 struct DiffLineCounts {
     var added = 0
     var removed = 0
@@ -140,6 +170,11 @@ final class GitChanges: ObservableObject {
         let counts = String(decoding: bytes, as: UTF8.self).split(separator: " ").compactMap { Int($0) }
         guard counts.count == 3 else { throw CocoaError(.fileReadCorruptFile) }
         return GitChangeSummary(count: counts[0], additions: counts[1], deletions: counts[2])
+    }
+
+    static func blame(_ path: String, in project: URL) async throws -> GitLensBlame {
+        let data = try await invoke("git-blame", project: project, input: Data(path.utf8))
+        return try GitLensBlame(encoded: data)
     }
 
     private nonisolated static func invoke(_ command: String, project: URL, input: Data? = nil) async throws -> Data {
