@@ -34,6 +34,38 @@ enum TranscriptImageTests {
         precondition(user.text == "Review" && user.images == [local, .url(dataURL)])
         let imageOnly = message("userMessage", ["content": [["type": "image", "url": dataURL]]])
         precondition(imageOnly.text.isEmpty && imageOnly.images == [.url(dataURL)])
+        let prompt = "查看 @\"docs/First file.swift\"#L4-L8 和 @data.zip https://example.org/guide.swift。"
+        let manifest = """
+        # Files mentioned by the user:
+
+        ## Screen Capture.png: \(file.path)
+        Image attachment: true
+
+        ## My request:
+        \(prompt)
+        """
+        let mixed = message("userMessage", ["content": [["type": "text", "text": manifest],
+                                                       ["type": "image", "url": dataURL]]])
+        let older = SessionMessage(id: "older", role: "user", text: "[文档](https://example.org/docs) @data.zip")
+        let reply = SessionMessage(id: "reply", role: "assistant", text: "https://example.org/reply @ignored.swift")
+        let prompts = [older, mixed, reply]
+        let sources = await ConversationSource.load(prompts, project: directory)
+        precondition(mixed.text == prompt && mixed.images.count == 1)
+        precondition(sources.map(\.title) == ["Screen Capture.png", "First file.swift · L4–8", "data.zip",
+                                             "example.org", "example.org"])
+        precondition(sources.first?.detail == file.path && sources[3].detail == "https://example.org/guide.swift")
+        guard case .file(let link) = sources[1].target else { preconditionFailure("Missing file reference") }
+        precondition(link.location?.line == 4 && link.location?.endLine == 8)
+        let compact = await ConversationSource.load(prompts, project: directory, limit: 3)
+        precondition(compact.map(\.id) == sources.prefix(3).map(\.id))
+        let tabs = ConversationTabs(project: directory)
+        tabs.openSources()
+        tabs.openFile(link)
+        tabs.openSources()
+        precondition(tabs.items.count == 2 && tabs.selectedID == "sources")
+        tabs.close("sources")
+        precondition(tabs.selectedID == "file:docs/First file.swift")
+        print("PASS conversation sources, image manifest, web links, file ranges, deduplication and tab reuse")
         precondition(message("imageView", ["path": file.path]).images == [local])
         let created = message("imageGeneration", ["status": "completed", "savedPath": file.path, "result": ""])
         precondition(created.images == [local])

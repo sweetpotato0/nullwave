@@ -7,14 +7,16 @@ struct ComposerImage: Identifiable {
     let id = UUID()
     let name: String
     let dataURL: String
+    let sourceURL: URL?
 
-    init(name: String, data: Data) throws {
+    init(name: String, data: Data, sourceURL: URL? = nil) throws {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetCount(source) > 0, let identifier = CGImageSourceGetType(source),
               let type = UTType(identifier as String), type.conforms(to: .image) else {
             throw CocoaError(.fileReadCorruptFile)
         }
         self.name = name
+        self.sourceURL = sourceURL
         if [.png, .jpeg, .gif, .webP].contains(type), let mime = type.preferredMIMEType {
             dataURL = "data:" + mime + ";base64," + data.base64EncodedString()
         } else {
@@ -60,7 +62,8 @@ final class ComposerImageDraft: ObservableObject {
         guard !urls.isEmpty else { return }
         prepare {
             try urls.map { url in
-                try ComposerImage(name: url.lastPathComponent, data: Data(contentsOf: url, options: .mappedIfSafe))
+                try ComposerImage(name: url.lastPathComponent, data: Data(contentsOf: url, options: .mappedIfSafe),
+                                  sourceURL: url)
             }
         }
     }

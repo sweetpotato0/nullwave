@@ -19,7 +19,7 @@ struct ConversationInspector<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        ConversationTabSplit(session: workspace.session, tabs: files.tabs(for: workspace),
+        ConversationTabSplit(session: workspace.session, slot: workspace.selectedSlot, tabs: files.tabs(for: workspace),
                              referenceTarget: workspace.selectedSlot?.tool.title ?? "Codex",
                              onReference: onReference, onReferenceRange: onReferenceRange, content: content)
     }
@@ -27,6 +27,7 @@ struct ConversationInspector<Content: View>: View {
 
 private struct ConversationTabSplit<Content: View>: View {
     let session: Session
+    let slot: WorkspaceSlot?
     @ObservedObject var tabs: ConversationTabs
     let referenceTarget: String
     let onReference: (String) -> Void
@@ -117,6 +118,11 @@ private struct ConversationTabSplit<Content: View>: View {
                     let active = tabs.selectedID == tab.id
                     Group {
                         switch tab.content {
+                        case .sources:
+                            if let slot, let root = slot.workingDirectory ?? project {
+                                ConversationSourceList(prompts: slot.promptMessages, project: root, compact: false,
+                                                       openFile: tabs.openFile)
+                            }
                         case .thread(let id):
                             ChildTranscriptView(session: session, agentID: id, path: tab.path, isActive: active,
                                                 follow: tab.followsOutput, onClose: { tabs.close(tab.id) })
@@ -209,6 +215,8 @@ private struct ConversationTabBar: View {
             Button { tabs.select(tab.id) } label: {
                 HStack(spacing: 6) {
                     switch tab.content {
+                    case .sources:
+                        Image(systemName: "link").font(.system(size: 11))
                     case .file:
                         FileTypeIcon(icon: .resolve(tab.path), palette: FileSyntaxPalette(theme), size: 14)
                     case .thread:

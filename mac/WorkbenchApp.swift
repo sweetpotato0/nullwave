@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import SwiftUI
+import UniformTypeIdentifiers
 
 private enum StationDestination: Equatable { case terminal, matrix, dashboard, files }
 private enum Layer { case settings, palette, newProject, prompts, wheel, sessionMenu, rename, handoff, archive }
@@ -259,7 +260,7 @@ private struct Desktop: View {
                     OneTopBar(shelf: shelf, workspace: workspace, sub2APIBilling: sub2APIBilling, sidebar: sidebar,
                               overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
                               onPrompts: { show(.prompts) }, onHandoff: openHandoff,
-                              onDashboard: { navigate(.dashboard) }, run: run)
+                              onDashboard: { navigate(.dashboard) }, run: run, onSummary: showSummaryItem)
                         .background(TitleDrag())
                     HStack(spacing: 0) {
                         if sidebar {
@@ -664,6 +665,36 @@ private struct Desktop: View {
             if case .prompts = choice { layer = .prompts } else { openHandoff() }
         }
     }
+
+    private func showSummaryItem(_ item: ConversationSummaryAction) {
+        guard let project = workspace.projectURL, let slot = workspace.selectedSlot else { return }
+        switch item {
+        case .changes(let root):
+            closeDetail()
+            let readOnly = root.standardizedFileURL != project.standardizedFileURL
+            worktreeFileContext = readOnly ? (project, root) : nil
+            inspectorState.files(for: root, readOnly: readOnly).requestGitChanges()
+            navigate(.files)
+        case .sources:
+            navigate(.terminal)
+            inspectorState.tabs(for: workspace).openSources()
+        case .file(let link):
+            navigate(.terminal)
+            inspectorState.tabs(for: workspace).openFile(link)
+        case .add:
+            navigate(.terminal)
+            let panel = NSOpenPanel()
+            panel.allowsMultipleSelection = true
+            panel.begin { response in
+                guard response == .OK, isCurrent(slot) else { return }
+                let images = panel.urls.filter { UTType(filenameExtension: $0.pathExtension)?.conforms(to: .image) == true }
+                if !images.isEmpty { slot.session.imageDraft.addFiles(images) }
+                let files = panel.urls.filter { !images.contains($0) }.map { ComposerFileReference.text($0.path) }
+                if !files.isEmpty { insertReference(files.joined(separator: " "), into: slot.id) }
+            }
+        }
+    }
+
     private func navigate(_ target: StationDestination) {
         layer = nil
         switch target {

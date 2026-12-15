@@ -8,6 +8,7 @@ final class ConversationTabs: ObservableObject {
         enum Content {
             case thread(String)
             case file(FileBrowserState, GitChanges)
+            case sources
         }
 
         let id: String
@@ -28,6 +29,13 @@ final class ConversationTabs: ObservableObject {
     init(project: URL?) { self.project = project }
 
     var selected: Tab? { items.first { $0.id == selectedID } }
+
+    func openSources() {
+        if !items.contains(where: { $0.id == "sources" }) {
+            items.append(Tab(id: "sources", path: "来源", content: .sources))
+        }
+        select("sources")
+    }
 
     func openThread(_ id: String, path: String) {
         let pathKey = "thread-path:" + path

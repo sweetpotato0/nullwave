@@ -11,6 +11,7 @@ struct OneTopBar: View {
     let onHandoff: () -> Void
     let onDashboard: () -> Void
     let run: (Action) -> Void
+    var onSummary: ((ConversationSummaryAction) -> Void)?
 
     var body: some View {
         GeometryReader { proxy in
@@ -75,6 +76,11 @@ struct OneTopBar: View {
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("更多操作").help("更多操作")
+            }
+            if let onSummary, let slot = workspace.selectedSlot,
+               let root = slot.workingDirectory ?? workspace.projectURL {
+                ConversationSummaryButton(slot: slot, project: root, onAction: onSummary)
+                    .id(slot.id)
             }
         }.fixedSize()
     }

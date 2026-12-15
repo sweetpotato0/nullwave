@@ -70,6 +70,8 @@ struct SessionMessage: Identifiable, Equatable {
     var text: String
     var activity: SessionActivity? = nil
     var images: [TranscriptImage] = []
+    var sourceFiles: [String] = []
+    var imagePaths: [String] = []
     // Only explicit image inspections share a disclosure, never user attachments or generated images.
     var imageViewTurn: String? = nil
     var webPreviews: [URL] = []
@@ -1541,7 +1543,8 @@ final class Session: ObservableObject {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSend, let threadID, !prompt.isEmpty || !images.isEmpty else { return }
         let userID = UUID().uuidString.lowercased()
-        let message = SessionMessage(id: userID, role: "user", text: prompt, images: images.map { .url($0.dataURL) })
+        let message = SessionMessage(id: userID, role: "user", text: prompt, images: images.map { .url($0.dataURL) },
+                                     sourceFiles: skills.map(\.path), imagePaths: images.map { $0.sourceURL?.path ?? $0.name })
         outgoingMessage = message
         upsert(message)
         let input = makeTurnInput(prompt, skills: skills, mentions: mentions, images: images)
@@ -2540,6 +2543,8 @@ final class Session: ObservableObject {
         }
         var role = "tool"
         var text: String
+        var sourceFiles = [String]()
+        var imagePaths = [String]()
         switch type {
         case "userMessage":
             role = "user"
@@ -2548,16 +2553,21 @@ final class Session: ObservableObject {
                 let kind = part["type"] as? String ?? "附件"
                 switch kind {
                 case "skill", "mention", "image", "localImage", "inputImage", "input_image": return nil
+                case "file", "input_file": return part["text"] as? String ?? part["name"] as? String
                 default: return (part["text"] as? String) ?? (part["path"] as? String) ?? "[\(kind)]"
                 }
             }.joined(separator: "\n")
-            text = images.isEmpty ? body : TranscriptImage.requestText(body)
+            let request = ConversationSource.request(body, content: content, hasImages: !images.isEmpty)
+            text = request.text
+            sourceFiles = request.files
+            imagePaths = request.imagePaths
             if text.isEmpty {
                 text = content.compactMap { part -> String? in
                     guard let kind = part["type"] as? String, kind == "mention" || kind == "skill",
                           let name = part["name"] as? String else { return nil }
                     return (kind == "mention" ? "@" : "$") + name
                 }.joined(separator: " ")
+                if text.isEmpty, images.isEmpty { text = sourceFiles.map(ComposerFileReference.text).joined(separator: " ") }
             }
         case "agentMessage":
             guard !TranscriptWebPreview.isCompletion(item) else { return nil }
@@ -2585,20 +2595,25 @@ final class Session: ObservableObject {
         }
         guard !text.isEmpty || !images.isEmpty else { return nil }
         if role == "tool", type != "imageGeneration", let state = item["status"] as? String { text = "[" + state + "] " + text }
-        return SessionMessage(id: key, role: role, text: text, images: images)
+        return SessionMessage(id: key, role: role, text: text, images: images,
+                              sourceFiles: sourceFiles, imagePaths: imagePaths)
     }
 
     private func render(_ item: Object, turn: String, backgroundExit: Bool = false) {
         guard let id = item["id"] as? String else { return }
         let key = turn + ":" + id
         let previous = messageIndex[key].flatMap { messages[$0].activity }
-        guard let message = projectItem(item, turn: turn, previous: previous, backgroundExit: backgroundExit) else {
+        guard var message = projectItem(item, turn: turn, previous: previous, backgroundExit: backgroundExit) else {
             if TranscriptWebPreview.isCompletion(item), let i = messageIndex.removeValue(forKey: key) {
                 messages.remove(at: i)
                 for index in i..<messages.count { messageIndex[messages[index].id] = index }
                 markTranscriptChanged(from: i)
             }
             return
+        }
+        if message.role == "user", !message.images.isEmpty, message.imagePaths.isEmpty,
+           let previous = transcriptMessage(id: key) ?? outgoingMessage, previous.images == message.images {
+            message.imagePaths = previous.imagePaths
         }
         if message.role == "user", let sent = outgoingMessage,
            (item["clientId"] as? String == sent.id || message.text == sent.text),

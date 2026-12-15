@@ -358,6 +358,7 @@ final class FileBrowserState: ObservableObject {
     @Published var saving = false
     @Published var saveError: String?
     @Published var showingDiff = false
+    @Published fileprivate var pendingGitChanges = false
     @Published fileprivate var pendingLink: TranscriptFileRequest?
     @Published fileprivate var linkedDirectory = false
     @Published fileprivate var linkedPath: String?
@@ -431,7 +432,13 @@ final class FileBrowserState: ObservableObject {
     }
 
     func requestOpen(_ link: TranscriptFileLink) {
+        pendingGitChanges = false
         pendingLink = TranscriptFileRequest(link: link)
+    }
+
+    func requestGitChanges() {
+        pendingLink = nil
+        pendingGitChanges = true
     }
 
     fileprivate func openDocument(_ path: String, root: URL) {
@@ -603,14 +610,12 @@ struct OneFiles: View {
     @State private var copied = false
     @State private var copyFeedback: Task<Void, Never>?
     @State private var rootOpen = true
-    @State private var filesOpen = true
     @State private var branch: String?
     @State private var includeHidden = false
     @State private var includeIgnored = false
     @AppStorage("nullwave.fileWordWrap") private var wrap = true
     @AppStorage("nullwave.editorTabSize") private var tabSize = 4
     @AppStorage("nullwave.filePreviewZoom") private var zoom = 100
-    @State private var gitOpen = false
     @State private var pendingAction: (() -> Void)?
     @State private var askDiscard = false
     private struct BranchRequest: Equatable {
@@ -709,6 +714,11 @@ struct OneFiles: View {
                 await openReference(request)
             }
         }
+        .task(id: isTabActive && browser.pendingGitChanges && !browser.saving) {
+            guard isTabActive, browser.pendingGitChanges, !browser.saving else { return }
+            browser.pendingGitChanges = false
+            showGitChanges()
+        }
         .onChange(of: browser.saving) { saving in
             if isTabActive, !saving, let request = browser.pendingLink { browser.requestOpen(request.link) }
         }
@@ -761,8 +771,6 @@ struct OneFiles: View {
             linkError = nil
             let open = {
                 rootOpen = true
-                filesOpen = true
-                gitOpen = false
                 browser.showingDiff = false
                 browser.linkedDirectory = directory
                 if path.split(separator: "/").contains(where: { $0.hasPrefix(".") }) { includeHidden = true }
@@ -785,30 +793,27 @@ struct OneFiles: View {
     private func activate() {
         if showsTree || browser.linkedDirectory, browser.root != project {
             browser.browse("", root: project)
-            changes.refresh(project, selectFirst: false)
+            changes.refresh(project, selectFirst: showChanges)
         } else if browser.pendingLink == nil {
             refresh()
+        }
+    }
+
+    private func showGitChanges() {
+        navigate {
+            browser.showingDiff = true
+            changes.refresh(project, selectFirst: true, preferredID: browser.selectedDiffID)
         }
     }
 
     private var filesHeader: some View {
         HStack(spacing: 7) {
             Button {
-                navigate {
-                    filesOpen = true
-                    gitOpen = false
-                    browser.showingDiff = false
-                }
+                navigate { browser.showingDiff = false }
             } label: {
                 sectionTab(icon: "folder", count: browser.rows.count, active: !showChanges)
             }.buttonStyle(.plain).accessibilityLabel("项目文件").help("项目文件")
-            Button {
-                navigate {
-                    filesOpen = false
-                    gitOpen = true
-                    browser.showingDiff = true
-                }
-            } label: {
+            Button(action: showGitChanges) {
                 sectionTab(icon: "arrow.triangle.branch", count: nil, active: showChanges)
             }.buttonStyle(.plain).accessibilityLabel("Git 改动").help("Git 改动")
             Spacer(minLength: 0)
@@ -851,14 +856,9 @@ struct OneFiles: View {
     }
 
     private func index(height: CGFloat) -> some View {
-        let showFiles = filesOpen || !gitOpen
-        let showGit = gitOpen
         let available = max(34, height - 8)
-        let rowsHeight = min(max(40, height * 0.32), CGFloat(max(1, changes.files.count)) * (25 * treeScale + 1) + 13)
-        let gitHeight = showFiles && showGit ? min(max(84, height * 0.34), rowsHeight + 42) : available
-        let filesHeight = showFiles && showGit ? max(34, height - gitHeight - 8) : available
         return VStack(alignment: .leading, spacing: 8) {
-            if showFiles {
+            if !showChanges {
                 VStack(alignment: .leading, spacing: 0) {
                     fileSectionHeader
                     if rootOpen {
@@ -870,11 +870,8 @@ struct OneFiles: View {
                             }.font(typography.font(size: treeSize))
                         }
                     }
-                }.padding(7).frame(height: filesHeight, alignment: .topLeading)
-                    .background(OneStyle.sidebar(theme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.muted.opacity(0.18)))
-            }
-            if showGit {
+                }
+            } else {
                 VStack(alignment: .leading, spacing: 0) {
                     gitSectionHeader
                     ScrollView {
@@ -886,11 +883,12 @@ struct OneFiles: View {
                             ForEach(changes.files) { file in changeRow(file) }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
-                }.padding(7).frame(height: gitHeight, alignment: .topLeading)
-                    .background(OneStyle.sidebar(theme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.muted.opacity(0.18)))
+                }
             }
         }
+        .padding(7).frame(height: available, alignment: .topLeading)
+        .background(OneStyle.sidebar(theme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.muted.opacity(0.18)))
         .padding(.horizontal, 7)
         .padding(.vertical, 6)
     }
@@ -931,8 +929,6 @@ struct OneFiles: View {
 
     private var gitSectionHeader: some View {
         Button {
-            gitOpen = false
-            filesOpen = true
             browser.showingDiff = false
         } label: {
             HStack(spacing: 7) {
@@ -1136,7 +1132,7 @@ struct OneFiles: View {
         }
         refreshBranch += 1
         browser.refresh(project, preserve: true)
-        changes.refresh(project, selectFirst: false, preferredID: browser.showingDiff ? browser.selectedDiffID : nil)
+        changes.refresh(project, selectFirst: showChanges, preferredID: showChanges ? browser.selectedDiffID : nil)
     }
     private func tool(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: icon).frame(width: 20, height: 23).contentShape(Rectangle()) }
