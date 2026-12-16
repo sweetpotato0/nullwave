@@ -11,6 +11,7 @@ final class ToolTerminal: ObservableObject {
     let createdAt = Date()
     let id: UUID
     @Published private(set) var isRunning = false
+    @Published private(set) var lastActivityAt: Date?
     @Published private(set) var statusText = "准备连接"
     @Published private(set) var preview = ""
     @Published private(set) var prompts: [String] = []
@@ -83,6 +84,10 @@ final class ToolTerminal: ObservableObject {
                     if report?.version != badgeRead?.version {
                         objectWillChange.send()
                         badgeRead = report
+                        if let report, case let .codex(thread, _, _, _) = report.source,
+                           let date = thread.updatedAt {
+                            markActivity(at: date)
+                        }
                     }
                 }
             }
@@ -120,6 +125,7 @@ final class ToolTerminal: ObservableObject {
         source.setCancelHandler { Darwin.close(fd) }
         source.setEventHandler { [weak self] in
             guard let self, self.observedActivityFile == url else { return }
+            self.markActivity()
             if let flags = self.activitySource?.data, !flags.intersection([.rename, .delete]).isEmpty {
                 self.watchActivity(nil)
             }
@@ -439,7 +445,10 @@ final class ToolTerminal: ObservableObject {
         processStarted = launchTime
         badgePhase = .ready
         isRunning = true
-        if let argumentPrompt { prompts.append(argumentPrompt) }
+        if let argumentPrompt {
+            markActivity(at: launchTime)
+            prompts.append(argumentPrompt)
+        }
         statusText = "就绪"
         if let claudeObserver { watchActivity(claudeObserver) }
         queueActivityRefresh()
@@ -728,6 +737,7 @@ final class ToolTerminal: ObservableObject {
             if !closed, !text.isEmpty { launchDraft = (launchDraft ?? "") + text }
             return
         }
+        if submitted, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { markActivity() }
         let filtered = String(text.unicodeScalars.filter { $0.value >= 32 && $0.value != 127 || $0 == "\n" || $0 == "\r" || $0 == "\t" })
         let safe = tool == .shell ? filtered.components(separatedBy: .newlines).joined(separator: " ").replacingOccurrences(of: "\t", with: " ") : filtered
         guard ready else {
@@ -746,8 +756,14 @@ final class ToolTerminal: ObservableObject {
         guard tool == .shell, pieces.count == 2, pieces[0] == sessionToken, pieces[1].count <= 44_000,
               let bytes = Data(base64Encoded: String(pieces[1])), let line = String(data: bytes, encoding: .utf8),
               !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        markActivity()
         prompts.append(line)
         if prompts.count > 500 { prompts.removeFirst(prompts.count-500) }
+    }
+
+    private func markActivity(at date: Date = Date()) {
+        guard date > (lastActivityAt ?? .distantPast) else { return }
+        lastActivityAt = date
     }
 
     fileprivate var webView: WKWebView? { renderer?.web }

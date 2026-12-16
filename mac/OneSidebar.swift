@@ -206,7 +206,9 @@ struct OneSidebar: View {
                 let title = cliThread.flatMap { $0.title.isEmpty ? nil : $0.title } ?? slot.title
                 return SidebarSessionItem(
                     entry: entry, id: entry.id, title: title, tool: slot.tool, presentation: CodexPresentation(slot: slot),
-                    model: model, date: slot.claude?.lastUpdatedAt ?? nativeDate ?? cliThread?.updatedAt ?? slot.terminal?.createdAt,
+                    model: model,
+                    date: [slot.terminal?.lastActivityAt, slot.claude?.lastUpdatedAt, nativeDate, cliThread?.updatedAt]
+                        .compactMap { $0 }.max(),
                     state: slot.activityStatusText, attention: slot.attention,
                     phase: phase, statusColor: statusColor, selected: selectedID == entry.id
                 )

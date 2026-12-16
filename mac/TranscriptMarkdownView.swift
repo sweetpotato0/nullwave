@@ -222,16 +222,16 @@ final class TranscriptMarkdownDocument {
     }
 
     // History opens at the end. Warm the same cache visible rows read on the first layout.
-    static func prewarm(_ source: String) {
+    static func prewarm(_ source: String, theme: String) {
         let document = resolve(source, previous: nil)
         for block in document.blocks.suffix(16).reversed() {
             guard !Task.isCancelled else { return }
             switch block {
             case .text(let text), .heading(_, let text), .list(_, _, let text), .quote(let text):
-                _ = styled(text)
+                _ = styled(text, theme: theme)
             case .table(let rows, _):
                 for row in rows.suffix(8) {
-                    for cell in row.prefix(12) { _ = styled(cell) }
+                    for cell in row.prefix(12) { _ = styled(cell, theme: theme) }
                 }
             case .code, .separator, .spacing: break
             }

@@ -13,7 +13,7 @@ enum SessionPhase: String {
 struct SessionThread: Identifiable, Codable, Equatable {
     let id: String
     var title: String
-    let updatedAt: Date?
+    var updatedAt: Date?
     var createdAt: Date? = nil
     var rolloutPath: String? = nil
     var forkedFromID: String? = nil
@@ -144,10 +144,11 @@ final class HistoryMarkdownWarmup {
         cancel()
         let sources = Array(candidates.lazy.filter { (256...131_072).contains($0.utf8.count) }.prefix(2))
         guard !sources.isEmpty else { return }
+        let theme = ThemeAppearance.shared.effectiveTheme
         task = Task.detached(priority: .userInitiated) {
             for source in sources {
                 guard !Task.isCancelled else { return }
-                TranscriptMarkdownDocument.prewarm(source)
+                TranscriptMarkdownDocument.prewarm(source, theme: theme)
             }
         }
     }
@@ -1150,6 +1151,13 @@ final class Session: ObservableObject {
         threads.insert(summary, at: 0)
     }
 
+    private func markThreadActivity(at date: Date = Date()) {
+        guard let threadID, let index = threads.firstIndex(where: { $0.id == threadID }) else { return }
+        var thread = threads[index]
+        thread.updatedAt = max(thread.updatedAt ?? date, date)
+        threads[index] = thread
+    }
+
     private func loadApprovalBoundaries(for thread: String) {
         // An approval is a live server request. ThreadItem history only keeps its outcome.
         approvalItems = Set(UserDefaults.standard.stringArray(forKey: "commandApprovalItems." + thread) ?? [])
@@ -1600,6 +1608,7 @@ final class Session: ObservableObject {
     func send(_ text: String, skills: [InlineSkill] = [], mentions: [InlineSkill] = [], images: [ComposerImage] = []) {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSend, let threadID, !prompt.isEmpty || !images.isEmpty else { return }
+        markThreadActivity()
         let userID = UUID().uuidString.lowercased()
         let message = SessionMessage(id: userID, role: "user", text: prompt, images: images.map { .url($0.dataURL) },
                                      sourceFiles: skills.map(\.path), imagePaths: images.map { $0.sourceURL?.path ?? $0.name })
@@ -2152,6 +2161,7 @@ final class Session: ObservableObject {
             // The start RPC reserves the turn ID before Codex installs its interrupt handler.
             // Only the notification confirms that an immediate Stop can be delivered.
             confirmedTurn = turnID
+            markThreadActivity()
             outputTPSTracker.begin(at: Self.startTime(turn) ?? Date())
             activeTurnOutputTokens = nil
             if runningSince == nil { runningSince = Self.startTime(turn) }
@@ -2159,6 +2169,7 @@ final class Session: ObservableObject {
             if stopRequested { interrupt(turnID) }
         case "turn/completed":
             flushText()
+            markThreadActivity()
             outputTPSTracker.finish(accurateTokenCount: activeTurnOutputTokens)
             reconnectStatus = nil
             endOperations()

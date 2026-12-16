@@ -345,6 +345,102 @@ private struct TerminalUsageBadge: View {
     }
 }
 
+private struct SessionStatusMetrics: View {
+    let total: Int?
+    let cost: String
+    let status: String
+    let tint: Color
+    let outputTPS: Double
+    let outputTPSIsEstimated: Bool
+
+    private var totalText: String { SessionBadgeMetrics.compact(total) }
+    private var speedText: String {
+        let estimateMarker = outputTPSIsEstimated ? "~" : ""
+        let rate = String(format: "%.1ftok/s", locale: Locale(identifier: "en_US_POSIX"), outputTPS)
+        return estimateMarker + rate
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text("·").foregroundStyle(CardInk.muted)
+            Text(verbatim: totalText).foregroundStyle(CardInk.amber).fixedSize()
+            Text("·").foregroundStyle(CardInk.muted)
+            Text(verbatim: cost).foregroundStyle(CardInk.pink).fixedSize()
+            Text("·").foregroundStyle(CardInk.muted)
+            Text(verbatim: status).foregroundStyle(tint).lineLimit(1)
+            Text(verbatim: speedText)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(NWInk.cyan).fixedSize()
+        }
+        .lineLimit(1)
+    }
+}
+
+private struct SessionStatusCapsuleLabel: View {
+    let tool: WorkbenchTool
+    let title: String
+    let phase: SessionPhase
+    let status: String
+    let tint: Color
+    let effort: String?
+    let total: Int?
+    let cost: String
+    let outputTPS: Double
+    let outputTPSIsEstimated: Bool
+    let fraction: Double?
+    let visible: Bool
+    let hovered: Bool
+
+    @ViewBuilder
+    private var effortBadge: some View {
+        if let effort {
+            Text(verbatim: effort.uppercased()).font(.system(size: 9, weight: .bold))
+                .padding(.horizontal, 4).padding(.vertical, 1)
+                .background(CardInk.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(CardInk.blue.opacity(0.48), lineWidth: 0.8))
+                .fixedSize()
+        }
+    }
+
+    private var contents: some View {
+        HStack(spacing: 6) {
+            SessionStatusMark(phase: phase, tint: tint, dotSize: 6)
+            OneToolGlyph(tool: tool, size: 15).foregroundStyle(CardInk.body)
+            Text(verbatim: title).font(.system(size: 13, weight: .bold)).lineLimit(1).truncationMode(.tail)
+                .fixedSize(horizontal: true, vertical: false)
+            effortBadge
+            Rectangle().fill(CardInk.muted.opacity(0.24)).frame(width: 1, height: 15)
+            SessionStatusMetrics(total: total, cost: cost, status: status, tint: tint,
+                                 outputTPS: outputTPS, outputTPSIsEstimated: outputTPSIsEstimated)
+        }
+    }
+
+    private var capsule: some View {
+        contents
+            .lineLimit(1).font(.system(size: 12, weight: .semibold, design: .monospaced))
+            .foregroundStyle(CardInk.blue).padding(.horizontal, 12)
+            .fixedSize(horizontal: true, vertical: false).frame(height: 30)
+            .background(LinearGradient(colors: [OneStyle.ink(0x414a65), OneStyle.ink(0x2c3043)],
+                                       startPoint: .leading, endPoint: .trailing), in: Capsule())
+            .overlay(Capsule().strokeBorder(CardInk.blue.opacity(visible || hovered ? 0.95 : 0.56)))
+            .shadow(color: CardInk.blue.opacity(hovered ? 0.19 : 0), radius: 4)
+    }
+
+    @ViewBuilder
+    private var contextBar: some View {
+        if let fraction {
+            SessionContextBar(fraction: fraction).padding(.horizontal, 9)
+        }
+    }
+
+    var body: some View {
+        capsule
+            .padding(.bottom, fraction == nil ? 0 : 11)
+            .overlay(alignment: .bottom) { contextBar }
+            .contentShape(Rectangle())
+    }
+}
+
 private struct SessionStatusCapsule: View {
     let tool: WorkbenchTool
     let title: String
@@ -381,44 +477,10 @@ private struct SessionStatusCapsule: View {
 
     var body: some View {
         Button { visible.toggle() } label: {
-            HStack(spacing: 6) {
-                SessionStatusMark(phase: phase, tint: tint, dotSize: 6)
-                OneToolGlyph(tool: tool, size: 15).foregroundStyle(CardInk.body)
-                Text(verbatim: title).font(.system(size: 13, weight: .bold)).lineLimit(1).truncationMode(.tail)
-                    .fixedSize(horizontal: true, vertical: false)
-                if let effort = numbers.effort {
-                    Text(verbatim: effort.uppercased()).font(.system(size: 9, weight: .bold))
-                        .padding(.horizontal, 4).padding(.vertical, 1)
-                        .background(CardInk.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
-                        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(CardInk.blue.opacity(0.48), lineWidth: 0.8))
-                        .fixedSize()
-                }
-                Rectangle().fill(CardInk.muted.opacity(0.24)).frame(width: 1, height: 15)
-                Text("·").foregroundStyle(CardInk.muted)
-                Text(verbatim: SessionBadgeMetrics.compact(numbers.total)).foregroundStyle(CardInk.amber).fixedSize()
-                Text("·").foregroundStyle(CardInk.muted)
-                Text(verbatim: costText).foregroundStyle(CardInk.pink).fixedSize()
-                Text("·").foregroundStyle(CardInk.muted)
-                Text(verbatim: status).foregroundStyle(tint).lineLimit(1)
-                Text((outputTPSIsEstimated ? "~" : "") + String(format: "%.1ftok/s", locale: Locale(identifier: "en_US_POSIX"), outputTPS))
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(NWInk.cyan).fixedSize()
-            }
-            .lineLimit(1).font(.system(size: 12, weight: .semibold, design: .monospaced))
-            .foregroundStyle(CardInk.blue).padding(.horizontal, 12)
-            .fixedSize(horizontal: true, vertical: false).frame(height: 30)
-            .background(LinearGradient(colors: [OneStyle.ink(0x414a65), OneStyle.ink(0x2c3043)],
-                                       startPoint: .leading, endPoint: .trailing), in: Capsule())
-            .overlay(Capsule().strokeBorder(CardInk.blue.opacity(visible || hovered ? 0.95 : 0.56)))
-            .shadow(color: CardInk.blue.opacity(hovered ? 0.19 : 0), radius: 4)
-            .padding(.bottom, numbers.fraction == nil ? 0 : 11)
-            .overlay(alignment: .bottom) {
-                if let fraction = numbers.fraction {
-                    SessionContextBar(fraction: fraction)
-                        .padding(.horizontal, 9)
-                }
-            }
-            .contentShape(Rectangle())
+            SessionStatusCapsuleLabel(tool: tool, title: title, phase: phase, status: status, tint: tint,
+                                      effort: numbers.effort, total: numbers.total, cost: costText,
+                                      outputTPS: outputTPS, outputTPSIsEstimated: outputTPSIsEstimated,
+                                      fraction: numbers.fraction, visible: visible, hovered: hovered)
         }
         .help(([[numbers.costDetail, contextLabel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
                 outputTPSIsEstimated ? "本轮平均输出速度为流式文本估算值" : "本轮平均输出速度基于 CLI 报告的 Token 数"]
