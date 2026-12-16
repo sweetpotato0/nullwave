@@ -1,5 +1,6 @@
 mod codex;
 mod git;
+mod search;
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -11,7 +12,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [action, flag, directory] = args.as_slice() else {
         return Err(
-            "Usage: workbench-core <codex|codex-path|status|git-summary|diff|git-blame|git-history|git-graph|git-commit|git-commit-file|git-snapshot|git-files|git-compare> --project DIRECTORY"
+            "Usage: workbench-core <codex|codex-path|status|git-summary|diff|git-blame|git-history|git-graph|git-commit|git-commit-file|git-snapshot|git-files|git-compare|file-search|content-search> --project DIRECTORY"
                 .into(),
         );
     };
@@ -102,6 +103,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Err("请提供两个提交编号。".into());
             }
             git::compare(&project, fields[0], fields[1], None)?
+        }
+        Some("file-search") | Some("content-search") => {
+            let mut input = Vec::new();
+            io::stdin().take(4097).read_to_end(&mut input)?;
+            if input.len() > 4096 || input.contains(&0) {
+                return Err("搜索内容无效。".into());
+            }
+            let query = std::str::from_utf8(&input)?;
+            if action == OsStr::new("file-search") {
+                search::files(&project, query)?
+            } else {
+                search::content(&project, query)?
+            }
         }
         _ => return Err("未知的工作台操作。".into()),
     };

@@ -268,6 +268,32 @@ final class GitChanges: ObservableObject {
         return String(decoding: try await invoke("git-commit-file", project: project, input: input), as: UTF8.self)
     }
 
+    static func searchFiles(_ query: String, in project: URL) async throws -> [String] {
+        let data = try await invoke("file-search", project: project, input: Data(query.utf8))
+        return Self.fields(data).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    static func searchContent(_ query: String, in project: URL) async throws -> [(String, Int, String)] {
+        let fields = Self.fields(try await invoke("content-search", project: project, input: Data(query.utf8)))
+        return stride(from: 0, to: fields.count - fields.count % 3, by: 3).compactMap { i in
+            guard let line = Int(String(decoding: fields[i + 1], as: UTF8.self)) else { return nil }
+            return (String(decoding: fields[i], as: UTF8.self), line, String(decoding: fields[i + 2], as: UTF8.self))
+        }
+    }
+
+    private static func fields(_ data: Data) -> [Data] {
+        var fields = [Data](), cursor = 0
+        while cursor < data.count {
+            guard let colon = data[cursor...].firstIndex(of: 58), colon > cursor,
+                  let size = Int(String(decoding: data[cursor..<colon], as: UTF8.self)) else { break }
+            let start = colon + 1
+            guard size <= data.count - start else { break }
+            fields.append(data[start..<(start + size)])
+            cursor = start + size
+        }
+        return fields
+    }
+
     private nonisolated static func invoke(_ command: String, project: URL, input: Data? = nil) async throws -> Data {
         try await Task.detached(priority: .userInitiated) {
             guard let binary = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("workbench-core") else {

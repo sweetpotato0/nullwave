@@ -120,6 +120,7 @@ final class FileDocumentContainer: NSView {
 }
 
 final class FileDocumentPosition {
+    var requestedLine: Int?
     fileprivate struct Bookmark {
         let path: String
         let mode: FileDocumentMode
@@ -318,6 +319,11 @@ struct FileDocumentView: NSViewRepresentable {
         let newReference = last?.linkFocus?.id != linkFocus?.id || last?.mode != mode || last?.path != path
         let focusChanged = newReference || last?.text != text
         if focusChanged { host.focusLine(at: nil) }
+        if let requestedLine = position?.requestedLine, focusChanged, mode == .editor || mode == .source {
+            position?.requestedLine = nil
+            let line = min(max(0, requestedLine - 1), view.lineIndex.starts.count - 1)
+            if !view.lineIndex.starts.isEmpty { host.focusLine(at: view.lineIndex.starts[line]) }
+        }
         if focusChanged, let previous = coordinator.highlightedLink {
             let current = NSIntersectionRange(previous, NSRange(location: 0, length: view.textStorage?.length ?? 0))
             view.layoutManager?.removeTemporaryAttribute(.backgroundColor, forCharacterRange: current)

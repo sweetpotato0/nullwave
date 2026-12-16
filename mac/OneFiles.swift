@@ -649,6 +649,14 @@ struct OneFiles: View {
     @State private var branch: String?
     @State private var includeHidden = false
     @State private var includeIgnored = false
+    @State private var searchMode = 0
+    @State private var searchQuery = ""
+    @State private var fileMatches: [String] = []
+    @State private var contentMatches: [(path: String, line: Int, text: String)] = []
+    @State private var searchError: String?
+    @State private var searchRevision = UUID()
+    @State private var searchTask: Task<Void, Never>?
+    @FocusState private var searchFieldFocused: Bool
     @AppStorage("nullwave.fileWordWrap") private var wrap = true
     @AppStorage("nullwave.editorTabSize") private var tabSize = 4
     @AppStorage("nullwave.filePreviewZoom") private var zoom = 100
@@ -741,6 +749,9 @@ struct OneFiles: View {
                 if let path = browser.selection { focusedFilePath = path }
             }
         }
+        .onChange(of: searchQuery) { _ in runSearch() }
+        .onChange(of: searchMode) { _ in runSearch() }
+        .onDisappear { searchTask?.cancel() }
         .foregroundColor(palette.text)
         .quickLookPreview($quickLookURL)
         .alert("文件操作失败", isPresented: Binding(get: { fileActionError != nil }, set: { if !$0 { fileActionError = nil } })) {
@@ -879,6 +890,9 @@ struct OneFiles: View {
                 sectionTab(icon: "arrow.triangle.branch", count: nil, active: showChanges)
             }.buttonStyle(.plain).accessibilityLabel("Git 改动").help("Git 改动")
             Spacer(minLength: 0)
+            tool("magnifyingglass", "搜索文件或内容") {
+                searchMode = 0; searchFieldFocused = true
+            }
             HStack(spacing: 2) {
                 tool(includeHidden ? "eye.fill" : "eye", includeHidden ? "隐藏点文件" : "显示点文件") {
                     includeHidden.toggle()
@@ -921,6 +935,7 @@ struct OneFiles: View {
             if !showChanges {
                 VStack(alignment: .leading, spacing: 0) {
                     fileSectionHeader
+                    searchPanel
                     if rootOpen {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 1) {
@@ -953,6 +968,88 @@ struct OneFiles: View {
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.muted.opacity(0.18)))
         .padding(.horizontal, 7)
         .padding(.vertical, 6)
+    }
+
+    private var searchPanel: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: "magnifyingglass").font(.system(size: 10)).foregroundStyle(fileMuted)
+                TextField(searchMode == 0 ? "搜索文件名" : "搜索文件内容", text: $searchQuery)
+                    .textFieldStyle(.plain).font(.system(size: 11)).focused($searchFieldFocused)
+                    .onSubmit { if searchMode == 0, let first = fileMatches.first { openSearchFile(first) } }
+                    .accessibilityLabel(searchMode == 0 ? "搜索文件名" : "搜索文件内容")
+                if !searchQuery.isEmpty { Button { searchQuery = "" } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }
+                Picker("搜索类型", selection: $searchMode) {
+                    Text("文件").tag(0); Text("内容").tag(1)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 94).controlSize(.small)
+            }
+            if !searchQuery.isEmpty {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if let searchError { Text(searchError).font(.system(size: 10)).foregroundStyle(palette.pink).padding(6) }
+                        else if searchMode == 0 {
+                            ForEach(fileMatches, id: \.self) { path in
+                                Button { openSearchFile(path) } label: {
+                                    HStack(spacing: 5) { Image(systemName: "doc").foregroundStyle(palette.blue); Text(path).lineLimit(1).truncationMode(.middle) }
+                                        .font(.system(size: 10)).frame(maxWidth: .infinity, alignment: .leading).padding(5)
+                                }.buttonStyle(.plain)
+                            }
+                        } else {
+                            ForEach(Array(contentMatches.enumerated()), id: \.offset) { _, hit in
+                                Button { openSearchHit(hit) } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(hit.path):\(hit.line)").font(NWInk.mono(9, .medium)).foregroundStyle(palette.blue).lineLimit(1)
+                                        Text(hit.text).font(.system(size: 10)).foregroundStyle(palette.text).lineLimit(2)
+                                    }.frame(maxWidth: .infinity, alignment: .leading).padding(5)
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                        if searchError == nil && searchMode == 0 && fileMatches.isEmpty { Text("没有匹配文件").font(.system(size: 10)).foregroundStyle(fileMuted).padding(6) }
+                        if searchError == nil && searchMode == 1 && contentMatches.isEmpty { Text("没有内容匹配").font(.system(size: 10)).foregroundStyle(fileMuted).padding(6) }
+                    }
+                }.frame(maxHeight: 180)
+            }
+        }.padding(.horizontal, 5).padding(.vertical, 5)
+    }
+
+    private func runSearch() {
+        searchTask?.cancel(); let revision = UUID(); searchRevision = revision
+        fileMatches = []; contentMatches = []; searchError = nil
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        let root = project, mode = searchMode
+        searchTask = Task {
+            do {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                if mode == 0 {
+                    let result = try await GitChanges.searchFiles(query, in: root)
+                    guard !Task.isCancelled, searchRevision == revision else { return }
+                    fileMatches = result
+                } else {
+                    let result = try await GitChanges.searchContent(query, in: root)
+                    guard !Task.isCancelled, searchRevision == revision else { return }
+                    contentMatches = result.map { (path: $0.0, line: $0.1, text: $0.2) }
+                }
+            } catch {
+                guard !Task.isCancelled, searchRevision == revision else { return }
+                searchError = error.localizedDescription
+            }
+        }
+    }
+
+    private func openSearchFile(_ path: String) {
+        navigate {
+            browser.showingDiff = false; searchQuery = ""; rootOpen = true
+            browser.revealFile(path, root: project)
+        }
+    }
+
+    private func openSearchHit(_ hit: (path: String, line: Int, text: String)) {
+        navigate {
+            browser.showingDiff = false; searchQuery = ""; rootOpen = true
+            browser.documentPosition.requestedLine = hit.line
+            browser.revealFile(hit.path, root: project)
+        }
     }
 
     private var fileSectionHeader: some View {
