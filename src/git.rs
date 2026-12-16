@@ -9,8 +9,43 @@ use std::thread;
 const STATUS_LIMIT: usize = 4 * 1024 * 1024;
 const DIFF_LIMIT: usize = 512 * 1024;
 const BLAME_LIMIT: usize = 32 * 1024 * 1024;
+const HISTORY_LIMIT: usize = 2 * 1024 * 1024;
 const FILE_LIMIT: u64 = 8 * 1024 * 1024;
 type GitResult<T> = Result<T, Box<dyn Error>>;
+
+fn append_field(output: &mut Vec<u8>, field: &[u8]) {
+    output.extend_from_slice(field.len().to_string().as_bytes());
+    output.push(b':');
+    output.extend_from_slice(field);
+}
+
+#[cfg(test)]
+fn length_prefixed_fields(input: &[u8]) -> GitResult<Vec<Vec<u8>>> {
+    let mut fields = Vec::new();
+    let mut offset = 0;
+    while offset < input.len() {
+        let colon = input[offset..]
+            .iter()
+            .position(|byte| *byte == b':')
+            .ok_or("长度前缀无效。")?
+            + offset;
+        if colon == offset
+            || colon - offset > 10
+            || !input[offset..colon].iter().all(u8::is_ascii_digit)
+        {
+            return Err("长度前缀无效。".into());
+        }
+        let size = std::str::from_utf8(&input[offset..colon])?.parse::<usize>()?;
+        let start = colon + 1;
+        let end = start
+            .checked_add(size)
+            .filter(|end| *end <= input.len())
+            .ok_or("长度前缀超出范围。")?;
+        fields.push(input[start..end].to_vec());
+        offset = end;
+    }
+    Ok(fields)
+}
 
 fn command(project: &Path) -> Command {
     let mut cmd = Command::new("/usr/bin/git");
@@ -34,6 +69,31 @@ fn command(project: &Path) -> Command {
         .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null());
     cmd
+}
+
+fn resolve_commit(project: &Path, revision: &str) -> GitResult<String> {
+    if revision.is_empty()
+        || revision.len() > 128
+        || revision.starts_with('-')
+        || revision.contains("..")
+        || revision
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || b"._/-".contains(&b)))
+    {
+        return Err("提交或分支名称无效。".into());
+    }
+    let mut cmd = command(project);
+    cmd.args(["rev-parse", "--verify", "--end-of-options"])
+        .arg(format!("{revision}^{{commit}}"));
+    let resolved = String::from_utf8(run(&mut cmd, 256, false, false)?)?
+        .trim()
+        .to_owned();
+    if !(resolved.len() == 40 || resolved.len() == 64)
+        || !resolved.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("找不到指定的提交或分支。".into());
+    }
+    Ok(resolved)
 }
 
 // Read both pipes concurrently. Stop Git when a large repository or diff reaches the cap.
@@ -114,6 +174,127 @@ pub fn blame(project: &Path, path: &Path) -> GitResult<Vec<u8>> {
         }
     }
     Ok(result)
+}
+
+pub fn history(project: &Path, path: &Path) -> GitResult<Vec<u8>> {
+    validate_path(project, path)?;
+    let mut cmd = command(project);
+    cmd.args([
+        "log",
+        "-n",
+        "200",
+        "--format=%H%x00%an%x00%at%x00%s%x1e",
+        "--follow",
+        "--",
+    ])
+    .arg(path);
+    let raw = run(&mut cmd, HISTORY_LIMIT, false, false)?;
+    let mut result = Vec::new();
+    for entry in raw.split(|byte| *byte == 0x1e) {
+        let entry = entry.strip_prefix(b"\n").unwrap_or(entry);
+        let entry = entry.strip_suffix(b"\n").unwrap_or(entry);
+        if entry.is_empty() {
+            continue;
+        }
+        for field in entry.split(|byte| *byte == 0) {
+            append_field(&mut result, field);
+        }
+    }
+    Ok(result)
+}
+
+pub fn graph(project: &Path) -> GitResult<Vec<u8>> {
+    let mut cmd = command(project);
+    cmd.args([
+        "log",
+        "--all",
+        "--topo-order",
+        "-n",
+        "300",
+        "--format=%H%x00%P%x00%an%x00%at%x00%s%x00%D%x1e",
+    ]);
+    let raw = run(&mut cmd, HISTORY_LIMIT, false, false)?;
+    let mut result = Vec::new();
+    for entry in raw.split(|byte| *byte == 0x1e) {
+        let entry = entry.strip_prefix(b"\n").unwrap_or(entry);
+        let entry = entry.strip_suffix(b"\n").unwrap_or(entry);
+        if entry.is_empty() {
+            continue;
+        }
+        for field in entry.split(|byte| *byte == 0) {
+            append_field(&mut result, field);
+        }
+    }
+    Ok(result)
+}
+
+pub fn snapshot(project: &Path, revision: &str, path: &Path) -> GitResult<Vec<u8>> {
+    let revision = resolve_commit(project, revision)?;
+    validate_path(project, path)?;
+    let mut cmd = command(project);
+    cmd.args(["show", "--no-ext-diff", "--no-textconv"])
+        .arg(format!("{revision}:{}", path.display()));
+    run(&mut cmd, DIFF_LIMIT, true, false)
+}
+
+pub fn changed_files(project: &Path, revision: &str) -> GitResult<Vec<u8>> {
+    let revision = resolve_commit(project, revision)?;
+    let mut cmd = command(project);
+    cmd.args([
+        "diff-tree",
+        "--root",
+        "--no-commit-id",
+        "--name-status",
+        "-r",
+        "-z",
+        &revision,
+    ]);
+    run(&mut cmd, STATUS_LIMIT, false, false)
+}
+
+pub fn commit_diff(project: &Path, revision: &str, path: Option<&Path>) -> GitResult<Vec<u8>> {
+    let revision = resolve_commit(project, revision)?;
+    if let Some(path) = path {
+        validate_path(project, path)?;
+    }
+    let mut cmd = command(project);
+    cmd.args([
+        "show",
+        "--format=fuller",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--submodule=short",
+        &revision,
+        "--",
+    ]);
+    if let Some(path) = path {
+        cmd.arg(path);
+    }
+    run(&mut cmd, DIFF_LIMIT, true, false)
+}
+
+pub fn compare(project: &Path, base: &str, head: &str, path: Option<&Path>) -> GitResult<Vec<u8>> {
+    let base = resolve_commit(project, base)?;
+    let head = resolve_commit(project, head)?;
+    if let Some(path) = path {
+        validate_path(project, path)?;
+    }
+    let mut cmd = command(project);
+    cmd.args([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--submodule=short",
+        &base,
+        &head,
+        "--",
+    ]);
+    if let Some(path) = path {
+        cmd.arg(path);
+    }
+    run(&mut cmd, DIFF_LIMIT, true, false)
 }
 
 fn status_entries(project: &Path, path: &Path) -> GitResult<Vec<u8>> {
@@ -322,4 +503,101 @@ pub fn diff(project: &Path, path: &Path) -> GitResult<Vec<u8>> {
         section(&mut result, title, &preview);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "nullwave-git-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn git(&self, args: &[&str]) -> String {
+            let output = Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(&self.0)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+        fn commit(&self, message: &str) -> String {
+            self.git(&["add", "--", "."]);
+            self.git(&["commit", "-m", message, "--quiet"]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn history_graph_commit_files_snapshot_and_compare_share_safe_refs() {
+        let repo = Fixture::new();
+        repo.git(&["init", "--quiet"]);
+        repo.git(&["config", "user.name", "GitLens Test"]);
+        repo.git(&["config", "user.email", "gitlens@example.invalid"]);
+        fs::write(repo.0.join("file.txt"), "before\n").unwrap();
+        let first = repo.commit("initial");
+        fs::write(repo.0.join("file.txt"), "before\nafter\n").unwrap();
+        let second = repo.commit("update");
+
+        let graph = graph(&repo.0).unwrap();
+        let graph_fields = length_prefixed_fields(&graph).unwrap();
+        assert_eq!(
+            graph_fields.len(),
+            12,
+            "{:?}",
+            graph_fields
+                .iter()
+                .map(|f| String::from_utf8_lossy(f))
+                .collect::<Vec<_>>()
+        );
+
+        let history = history(&repo.0, Path::new("file.txt")).unwrap();
+        assert_eq!(length_prefixed_fields(&history).unwrap().len(), 8);
+
+        let files = changed_files(&repo.0, &second).unwrap();
+        assert_eq!(
+            files
+                .split(|byte| *byte == 0)
+                .filter(|field| !field.is_empty())
+                .count(),
+            2
+        );
+        assert_eq!(
+            snapshot(&repo.0, &first, Path::new("file.txt")).unwrap(),
+            b"before\n"
+        );
+        assert!(String::from_utf8(
+            commit_diff(&repo.0, &second, Some(Path::new("file.txt"))).unwrap()
+        )
+        .unwrap()
+        .contains("+after"));
+        assert!(
+            String::from_utf8(compare(&repo.0, &first, &second, None).unwrap())
+                .unwrap()
+                .contains("+after")
+        );
+        assert!(resolve_commit(&repo.0, "--help").is_err());
+        assert!(validate_path(&repo.0, Path::new("../escape")).is_err());
+    }
 }

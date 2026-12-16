@@ -46,6 +46,22 @@ struct FileDocumentLines {
 /// sibling of the scroll view for VoiceOver and keyboard focus to reach it.
 final class FileDocumentContainer: NSView {
     let scroll = NSScrollView()
+    private var blamePopover: NSPopover?
+
+    func showBlame(_ line: GitLensBlame.Line) {
+        let content = NSViewController()
+        let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 360, height: 120))
+        text.isEditable = false
+        text.drawsBackground = false
+        text.string = "\(line.summary)\n\n作者：\(line.author)\n提交：\(line.hash)\n日期：\(line.date)"
+        content.view = text
+        content.preferredContentSize = NSSize(width: 390, height: 130)
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = content
+        popover.show(relativeTo: NSRect(x: 0, y: 0, width: 1, height: 1), of: scroll.documentView ?? self, preferredEdge: .maxY)
+        blamePopover = popover
+    }
     private var referenceOffset: Int?
     private var placedAt: (size: NSSize, y: CGFloat)?
 
@@ -129,6 +145,7 @@ struct FileDocumentView: NSViewRepresentable {
     var position: FileDocumentPosition?
     let linkFocus: TranscriptFileRequest?
     var lineAnnotations: [GitLensBlame.Line?]?
+    var onBlameClick: ((GitLensBlame.Line) -> Void)?
     let onEdit: (String) -> Void
     let onReference: (ClosedRange<Int>) -> Void
     @Environment(\.openURL) var openURL
@@ -189,6 +206,9 @@ struct FileDocumentView: NSViewRepresentable {
         view.isAutomaticSpellingCorrectionEnabled = false
         scroll.documentView = view
         view.installSelectionAction(in: scroll, overlay: host)
+        view.onBlameClick = { [weak host] line in
+            host?.showBlame(line)
+        }
         return host
     }
 
@@ -204,6 +224,7 @@ struct FileDocumentView: NSViewRepresentable {
         let coordinator = context.coordinator
         let last = coordinator.last
         coordinator.owner = self
+        view.onBlameClick = { [weak host] line in host?.showBlame(line) }
         if !isTabActive {
             if let window = view.window, window.firstResponder === view {
                 window.makeFirstResponder(nil)

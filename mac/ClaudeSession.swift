@@ -28,6 +28,7 @@ final class ClaudeSession: ObservableObject {
     @Published private(set) var loading = false
     @Published private(set) var runningSince: Date?
     var outputTPS: Double { outputTPSTracker.rate() }
+    var outputTPSIsEstimated: Bool { outputTPSTracker.estimated }
     private var outputTPSTracker = OutputTPSTracker()
     @Published private(set) var lastUpdatedAt: Date?
     @Published private(set) var approval: ClaudeApproval?
@@ -212,7 +213,7 @@ final class ClaudeSession: ObservableObject {
         assistantID = ""
         textBlocks.removeAll()
         receivedAssistantText = false
-        outputTPSTracker.reset()
+        outputTPSTracker.begin(at: Date())
         runningSince = Date()
         isRunning = true
         status = .working
@@ -310,7 +311,7 @@ final class ClaudeSession: ObservableObject {
         queue = []
         runningSince = nil
         isRunning = false
-        outputTPSTracker.reset()
+        outputTPSTracker.finish()
     }
 
     private func finished(_ code: Int32, diagnostic: String) {
@@ -320,7 +321,7 @@ final class ClaudeSession: ObservableObject {
         approval = nil
         queue = []
         runningSince = nil
-        outputTPSTracker.reset()
+        outputTPSTracker.finish()
         lastUpdatedAt = Date()
         if canceled {
             put(SessionMessage(id: UUID().uuidString, role: "interrupted", text: "Conversation interrupted"))
@@ -372,6 +373,7 @@ final class ClaudeSession: ObservableObject {
             guard row["parent_tool_use_id"] as? String == nil else { return }
             hadResult = true
             failedResult = row["is_error"] as? Bool == true || row["subtype"] as? String != "success"
+            outputTPSTracker.finish(accurateTokenCount: ledger.turnOutputTokens)
             if !canceled {
                 let output = row["result"] as? String ?? (row["errors"] as? [String])?.joined(separator: "\n") ?? ""
                 if failedResult {
@@ -385,7 +387,6 @@ final class ClaudeSession: ObservableObject {
             queue.removeAll()
             approval = nil
             runningSince = nil
-            outputTPSTracker.reset()
             status = canceled ? .stopped : (failedResult ? .failed : .ready)
             closeInput()
         default: break

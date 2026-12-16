@@ -607,12 +607,11 @@ final class FileBrowserState: ObservableObject {
         blameTask = task
     }
 
-    func toggleGitLens() {
-        setGitLensEnabled(!gitLensEnabled)
-    }
-
     func setGitLensEnabled(_ enabled: Bool) {
-        guard gitLensEnabled != enabled else { return }
+        if gitLensEnabled == enabled {
+            if enabled, gitLens == nil, let selection, let root { loadGitLens(selection, root: root) }
+            return
+        }
         gitLensEnabled = enabled
         if gitLensEnabled, let selection, let root { loadGitLens(selection, root: root) }
         else { blameTask?.cancel(); gitLens = nil }
@@ -639,6 +638,10 @@ struct OneFiles: View {
     @State private var linkError: String?
     @AppStorage("nullwave.indexZoomPercent") private var indexZoom = 100
     @AppStorage("nullwave.plugin.gitLens.enabled") private var gitLensPluginEnabled = false
+    @AppStorage("nullwave.plugin.gitLens.blame") private var gitLensBlameEnabled = true
+    @AppStorage("nullwave.plugin.gitLens.history") private var gitLensHistoryEnabled = true
+    @AppStorage("nullwave.plugin.gitLens.compare") private var gitLensCompareEnabled = true
+    @AppStorage("nullwave.plugin.gitLens.graph") private var gitLensGraphEnabled = true
     @AppStorage("nullwave.fileTreeWidth") private var desiredTreeWidth = 211.0
     @State private var copied = false
     @State private var copyFeedback: Task<Void, Never>?
@@ -661,6 +664,7 @@ struct OneFiles: View {
     @State private var hoveredPath: String?
     @State private var quickLookURL: URL?
     @State private var fileActionError: String?
+    @State private var gitLensSheet: GitLensSheetRoute?
     @FocusState private var focusedFilePath: String?
     @FocusState private var fileTreeHasFocus: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -742,6 +746,16 @@ struct OneFiles: View {
         .alert("文件操作失败", isPresented: Binding(get: { fileActionError != nil }, set: { if !$0 { fileActionError = nil } })) {
             Button("好") { fileActionError = nil }
         } message: { Text(fileActionError ?? "") }
+        .sheet(item: $gitLensSheet) { route in
+            switch route {
+            case .history(let path): GitLensHistorySheet(project: project, path: path).frame(minWidth: 720, minHeight: 480)
+            case .graph: GitLensGraphSheet(project: project).frame(minWidth: 980, minHeight: 640)
+            case .compare(let base): GitLensCompareSheet(project: project, base: base).frame(minWidth: 780, minHeight: 520)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .gitLensCompare)) { notification in
+            if let hash = notification.object as? String { gitLensSheet = .compare(hash) }
+        }
         .background(OneStyle.background(theme))
         .preferredColorScheme(OneStyle.isLight(theme) ? .light : .dark)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -1101,6 +1115,12 @@ struct OneFiles: View {
                 }
             }.disabled(copyText == nil)
         }
+        if gitLensPluginEnabled && gitLensHistoryEnabled && !showChanges && browser.draft == nil && path != nil {
+            fileButton("提交历史", icon: "clock.arrow.circlepath", compact: compact) { if let path { gitLensSheet = .history(path) } }
+        }
+        if gitLensPluginEnabled && gitLensGraphEnabled {
+            fileButton("提交图", icon: "point.3.connected.trianglepath.dotted", compact: compact) { gitLensSheet = .graph }
+        }
         fileButton("抛给 " + referenceTarget, icon: "at", compact: compact, accent: palette.blue) {
             if let path { onReference(path) }
         }.disabled(path == nil)
@@ -1407,7 +1427,7 @@ struct OneFiles: View {
         FileDocumentView(text: text, path: path, mode: mode, lines: lines, typography: typography, size: fileSize,
                          wrap: wrap, tabSize: tabSize, theme: theme, editable: !readOnly && mode == .editor && !browser.saving,
                          isTabActive: isTabActive, position: browser.documentPosition, linkFocus: browser.linkFocus,
-                         lineAnnotations: mode == .source && browser.gitLensEnabled ? browser.gitLens?.lines : nil,
+                         lineAnnotations: mode == .source && browser.gitLensEnabled && gitLensBlameEnabled ? browser.gitLens?.lines : nil,
                          onEdit: { browser.draft = $0 }, onReference: { range in
             if let onReferenceRange { onReferenceRange(path, range.lowerBound, range.upperBound) }
             else { onReference(path) }
@@ -1444,6 +1464,243 @@ struct OneFiles: View {
     }
 }
 
+private enum GitLensSheetRoute: Identifiable {
+    case history(String), graph, compare(String)
+    var id: String {
+        switch self { case .history(let path): return "history:\(path)"; case .graph: return "graph"; case .compare(let hash): return "compare:\(hash)" }
+    }
+}
+
+private struct GitLensCompareSheet: View {
+    let project: URL
+    let base: String
+    @State private var target = "HEAD"
+    @State private var diff = ""
+    @State private var error: String?
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("提交比较").font(.headline)
+                Text(base.prefix(7)).font(.system(.caption, design: .monospaced))
+                Image(systemName: "arrow.left.arrow.right")
+                TextField("目标提交或 HEAD", text: $target).textFieldStyle(.roundedBorder).frame(width: 220)
+                Button("比较") { Task { await compare() } }.keyboardShortcut(.defaultAction)
+                Spacer()
+            }.padding(12)
+            Divider()
+            if let error { Text(error).foregroundStyle(.red).padding() }
+            ScrollView { Text(diff.isEmpty ? "输入目标提交后开始比较。" : diff).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(14) }
+        }.task { await compare() }
+    }
+    private func compare() async {
+        do { diff = try await GitChanges.compare(base, target, in: project); error = nil }
+        catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct GitLensHistorySheet: View {
+    let project: URL
+    let path: String
+    @State private var rows: [GitCommit] = []
+    @State private var selected: GitCommit.ID?
+    @State private var detail = ""
+    @State private var snapshot = ""
+    @State private var loading = true
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("文件提交历史").font(.headline).padding(.horizontal, 12).padding(.top, 12)
+                Text(path).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).padding(.horizontal, 12)
+                List(rows, selection: $selected) { row in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(row.subject).lineLimit(2)
+                        Text("\(row.author) · \(row.date) · \(row.hash.prefix(7))").font(.caption).foregroundStyle(.secondary)
+                    }.tag(row.id)
+                }.frame(minWidth: 280)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(rows.first(where: { $0.id == selected })?.subject ?? "提交详情").font(.headline).lineLimit(1)
+                    Spacer()
+                    if let selected { Button("复制 SHA") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(selected, forType: .string) } }
+                    Button("比较此版本") { if let selected { NotificationCenter.default.post(name: .gitLensCompare, object: selected) } }
+                }.padding(12)
+                Picker("显示", selection: $showSnapshot) {
+                    Text("提交详情与 Diff").tag(false)
+                    Text("文件历史版本").tag(true)
+                }.pickerStyle(.segmented).padding(.horizontal, 12)
+                ScrollView { Text(showSnapshot ? snapshot : detail).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(14) }
+            }
+        }
+        .task { await load() }
+        .onChange(of: selected) { hash in if let hash { Task { await inspect(hash) } } }
+    }
+    @State private var showSnapshot = false
+    private func load() async {
+        defer { loading = false }
+        rows = (try? await GitChanges.fileHistory(path, in: project)) ?? []
+        if let first = rows.first { selected = first.id; await inspect(first.id) }
+    }
+    private func inspect(_ hash: String) async {
+        async let commit = GitChanges.commit(hash, in: project)
+        async let file = GitChanges.snapshot(hash, path: path, in: project)
+        detail = (try? await commit) ?? "无法读取提交详情。"
+        snapshot = (try? await file) ?? "该提交没有此文件的快照。"
+    }
+}
+
+extension Notification.Name { static let gitLensCompare = Notification.Name("nullwave.gitLens.compare") }
+
+private struct GitLensGraphSheet: View {
+    let project: URL
+    @State private var commits: [GitCommit] = []
+    @State private var selectedHash: String?
+    @State private var files: [ChangedFile] = []
+    @State private var selectedFile: ChangedFile?
+    @State private var diff = ""
+    @State private var query = ""
+    @State private var error: String?
+    @State private var leftWidth: CGFloat = 260
+    @State private var middleWidth: CGFloat = 250
+    private var selectedCommit: GitCommit? { commits.first { $0.hash == selectedHash } }
+    private var visible: [GitCommit] { commits.filter { query.isEmpty || "\($0.subject) \($0.author) \($0.hash) \($0.refs)".localizedCaseInsensitiveContains(query) } }
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Image(systemName: "point.3.connected.trianglepath.dotted").foregroundStyle(.green)
+                Text("GitLens · 提交图").font(.headline)
+                Text(project.lastPathComponent).foregroundStyle(.secondary)
+                Spacer()
+                TextField("搜索提交、作者或 SHA", text: $query).textFieldStyle(.roundedBorder).frame(width: 250)
+                Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }.help("刷新")
+            }.padding(12)
+            Divider()
+            GeometryReader { geometry in
+                HStack(spacing: 0) {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(visible) { commit in
+                            Button { select(commit) } label: {
+                                HStack(spacing: 8) {
+                                    VStack(spacing: 0) {
+                                        Rectangle().fill(.teal.opacity(0.55)).frame(width: 2, height: 8)
+                                        Circle().stroke(.teal, lineWidth: 2).frame(width: 9, height: 9)
+                                        Rectangle().fill(.teal.opacity(0.55)).frame(width: 2, height: 8)
+                                    }.frame(width: 12)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(commit.subject).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                        HStack(spacing: 4) {
+                                            Text(commit.author).lineLimit(1); Text(commit.date).lineLimit(1)
+                                            if !commit.refs.isEmpty { Text(commit.refs).foregroundStyle(.green).lineLimit(1) }
+                                            Spacer(minLength: 2); Text(commit.hash.prefix(7)).monospaced()
+                                        }.font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                }.padding(.horizontal, 7).padding(.vertical, 7)
+                                    .contentShape(Rectangle())
+                                    .background(selectedHash == commit.hash ? Color.accentColor.opacity(0.24) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(commit.subject), \(commit.author), \(commit.hash.prefix(7))")
+                        }
+                    }.padding(5)
+                }.frame(width: leftWidth)
+                    .overlay(ResizeHandle { delta in leftWidth = min(max(220, leftWidth + delta), max(220, geometry.size.width - middleWidth - 360)) }, alignment: .trailing)
+                VStack(alignment: .leading, spacing: 0) {
+                    if let commit = selectedCommit {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(commit.subject).font(.headline).lineLimit(1)
+                                Text("\(commit.author) · \(commit.date) · \(commit.hash)").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("复制 SHA") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(commit.hash, forType: .string) }
+                            if UserDefaults.standard.bool(forKey: "nullwave.plugin.gitLens.compare") {
+                                Button("比较此提交") { NotificationCenter.default.post(name: .gitLensCompare, object: commit.hash) }
+                            }
+                        }.padding(12)
+                        Divider()
+                        HStack(spacing: 0) {
+                            ScrollView {
+                                LazyVStack(spacing: 0) {
+                                    ForEach(files) { file in
+                                        Button { select(file) } label: {
+                                            HStack(spacing: 8) {
+                                                Text(file.status).foregroundStyle(.orange).frame(width: 15)
+                                                Text(file.path).lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
+                                            }
+                                            .font(.system(size: 12))
+                                            .padding(.horizontal, 9).frame(height: 32)
+                                            .contentShape(Rectangle())
+                                            .background(selectedFile?.id == file.id ? Color.accentColor.opacity(0.20) : .clear)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .overlay(alignment: .bottom) { Rectangle().fill(Color.secondary.opacity(0.16)).frame(height: 1) }
+                                    }
+                                }
+                            }.frame(width: middleWidth)
+                            Divider()
+                            ScrollView { DiffCodeView(text: diff.isEmpty ? "选择一个文件查看此提交的差异" : diff).padding(12) }
+                        }
+                    } else if let error { Text(error).foregroundStyle(.red).padding() }
+                    else { VStack(spacing: 8) { Image(systemName: "point.3.connected.trianglepath.dotted").font(.system(size: 24)); Text("选择一条提交") }.foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity) }
+                }.frame(width: max(1, geometry.size.width - leftWidth))
+                    .overlay(ResizeHandle { delta in middleWidth = min(max(180, middleWidth + delta), geometry.size.width - leftWidth - 300) }, alignment: .leading)
+                }
+            }
+        }
+        .background(WindowDragHandle(), alignment: .top)
+        .task { await load() }
+    }
+    private func load() async {
+        do {
+            commits = try await GitChanges.graph(in: project)
+            if selectedHash == nil, let first = commits.first { select(first) }
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+    private func select(_ commit: GitCommit) {
+        selectedHash = commit.hash
+        selectedFile = nil
+        files = []
+        diff = "正在读取提交…"
+        Task { await inspect(commit.hash) }
+    }
+    private func select(_ file: ChangedFile) {
+        selectedFile = file
+        diff = "正在读取差异…"
+        guard let selectedHash else { return }
+        Task { await inspectFile(selectedHash, file: file) }
+    }
+    private func inspect(_ hash: String) async {
+        do {
+            let loadedFiles = try await GitChanges.commitFiles(hash, in: project)
+            guard selectedHash == hash else { return }
+            files = loadedFiles
+            if let first = loadedFiles.first {
+                selectedFile = first
+                diff = try await GitChanges.commit(hash, path: first.path, in: project)
+            } else {
+                selectedFile = nil
+                diff = try await GitChanges.commit(hash, in: project)
+            }
+        } catch {
+            guard selectedHash == hash else { return }
+            diff = error.localizedDescription
+        }
+    }
+    private func inspectFile(_ hash: String, file: ChangedFile) async {
+        do {
+            let result = try await GitChanges.commit(hash, path: file.path, in: project)
+            guard selectedHash == hash, selectedFile?.id == file.id else { return }
+            diff = result
+        } catch {
+            guard selectedHash == hash, selectedFile?.id == file.id else { return }
+            diff = error.localizedDescription
+        }
+    }
+}
+
 private struct FilePressStyle: ButtonStyle {
     let tint: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1453,5 +1710,44 @@ private struct FilePressStyle: ButtonStyle {
             .background(configuration.isPressed ? tint.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 4))
             .opacity(configuration.isPressed ? 0.80 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: configuration.isPressed)
+    }
+}
+
+private struct ResizeHandle: View {
+    let onDrag: (CGFloat) -> Void
+    @State private var last: CGFloat = 0
+    var body: some View {
+        Rectangle().fill(Color.clear).frame(width: 8).contentShape(Rectangle())
+            .overlay(Rectangle().fill(Color.secondary.opacity(0.28)).frame(width: 1))
+            .gesture(DragGesture(minimumDistance: 1).onChanged { value in
+                onDrag(value.translation.width - last); last = value.translation.width
+            }.onEnded { _ in last = 0 })
+            .onHover { inside in if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
+    }
+}
+
+private struct DiffCodeView: View {
+    let text: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, line in
+                Text(String(line)).font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(line.first == "+" ? Color.green : line.first == "-" ? Color.red : line.hasPrefix("@@") ? Color.cyan : Color.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 1)
+                    .background(line.first == "+" ? Color.green.opacity(0.10) : line.first == "-" ? Color.red.opacity(0.10) : .clear)
+            }
+        }.textSelection(.enabled)
+    }
+}
+
+private struct WindowDragHandle: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragView { DragView() }
+    func updateNSView(_ nsView: DragView, context: Context) {}
+    final class DragView: NSView {
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+        override var mouseDownCanMoveWindow: Bool { true }
     }
 }

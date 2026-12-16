@@ -14,6 +14,8 @@ struct OneToolGlyph: View {
         case .kimi: return OneStyle.ink(0x9cd7ff)
         case .grok: return OneStyle.ink(0xf3dfa0)
         case .antigravity: return OneStyle.ink(0xcab7f8)
+        case .cursor: return OneStyle.ink(0x67c7ff)
+        case .codebuddy: return OneStyle.ink(0x9fe3c1)
         }
     }
 
@@ -25,6 +27,8 @@ struct OneToolGlyph: View {
         case .kimi: return "moon.stars.fill"
         case .grok: return "bolt.fill"
         case .antigravity: return "triangle.fill"
+        case .cursor: return "cursorarrow"
+        case .codebuddy: return "bubble.left.and.bubble.right.fill"
         }
     }
 
@@ -63,14 +67,17 @@ struct OneToolGlyph: View {
 
 private struct DialSector: Shape {
     let index: Int
+    let count: Int
     let inner: CGFloat
     let outer: CGFloat
 
     func path(in rect: CGRect) -> Path {
         let center = CGPoint(x: rect.midX, y: rect.midY)
-        let bearing = Double(index) * 60 - 90
-        let start = Angle.degrees(bearing - 28.9)
-        let end = Angle.degrees(bearing + 28.9)
+        let step = 360.0 / Double(count)
+        let bearing = Double(index) * step - 90
+        let halfArc = step * 0.46
+        let start = Angle.degrees(bearing - halfArc)
+        let end = Angle.degrees(bearing + halfArc)
         var segment = Path()
         segment.addArc(center: center, radius: outer, startAngle: start, endAngle: end, clockwise: false)
         segment.addArc(center: center, radius: inner, startAngle: end, endAngle: start, clockwise: true)
@@ -81,7 +88,7 @@ private struct DialSector: Shape {
 
 @MainActor
 struct OneAgentWheel: View {
-    static let tools: [WorkbenchTool] = [.shell, .claude, .codex, .kimi, .grok, .antigravity]
+    static let tools: [WorkbenchTool] = [.shell, .claude, .codex, .kimi, .grok, .antigravity, .cursor, .codebuddy]
     let projectName: String
     let center: CGPoint
     let onSelect: (WorkbenchTool) -> Void
@@ -112,7 +119,7 @@ struct OneAgentWheel: View {
         let y = point.y - Self.diameter / 2
         guard (55...143).contains(hypot(x, y)) else { return nil }
         let radians = atan2(y, x) + CGFloat.pi / 2
-        let step = CGFloat.pi / 3
+        let step = 2 * CGFloat.pi / CGFloat(Self.tools.count)
         return (Int((radians / step).rounded()) + Self.tools.count) % Self.tools.count
     }
 
@@ -144,7 +151,7 @@ struct OneAgentWheel: View {
                             }
                         }
                     HStack(spacing: 9) {
-                        Text("1–6 直达")
+                        Text("1–8 直达")
                         Rectangle().fill(NWInk.edge).frame(width: 1, height: 10)
                         Text("← → 选择 · ↵ 启动")
                         Button(action: onClose) { Text("Esc 关闭") }
@@ -191,10 +198,12 @@ struct OneAgentWheel: View {
 
     private func sector(_ index: Int, tool: WorkbenchTool) -> some View {
         let highlighted = selected == index
+        let available = tool.isAvailable
         let title = title(for: tool)
         let tint = tint(for: tool)
-        let segment = DialSector(index: index, inner: 55, outer: 143)
-        let bearing = CGFloat(index) * .pi / 3 - .pi / 2
+        let segment = DialSector(index: index, count: Self.tools.count, inner: 55, outer: 143)
+        let step = 2 * CGFloat.pi / CGFloat(Self.tools.count)
+        let bearing = CGFloat(index) * step - .pi / 2
         return Button { onSelect(tool) } label: {
             ZStack {
                 segment
@@ -202,15 +211,15 @@ struct OneAgentWheel: View {
                                          startPoint: .topLeading, endPoint: .bottomTrailing))
                     .overlay(segment.stroke(tint.opacity(highlighted ? 0.85 : 0.19), lineWidth: highlighted ? 1.2 : 0.7))
                 if highlighted {
-                    DialSector(index: index, inner: 140, outer: 143).fill(tint)
+                    DialSector(index: index, count: Self.tools.count, inner: 140, outer: 143).fill(tint)
                         .shadow(color: tint.opacity(0.55), radius: 3)
-                    DialSector(index: index, inner: 53, outer: 55).fill(tint)
+                    DialSector(index: index, count: Self.tools.count, inner: 53, outer: 55).fill(tint)
                     Circle().fill(tint).frame(width: 5, height: 5)
                         .offset(x: 138 * cos(bearing), y: 138 * sin(bearing))
                 }
                 VStack(spacing: 4) {
                     HStack(spacing: 4) {
-                        OneToolGlyph(tool: tool, size: 17, tint: tint)
+                        OneToolGlyph(tool: tool, size: 17, tint: available ? tint : NWInk.muted)
                         if tool == .codex {
                             Image(systemName: CodexPresentation.cli.symbol)
                                 .font(.system(size: 13, weight: .semibold))
@@ -221,11 +230,12 @@ struct OneAgentWheel: View {
                     }
                     Text(verbatim: title).font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(highlighted ? NWInk.text : NWInk.text.opacity(0.86))
-                }.offset(x: 99 * cos(bearing), y: 99 * sin(bearing))
+                }.opacity(available ? 1 : 0.48).offset(x: 99 * cos(bearing), y: 99 * sin(bearing))
             }.frame(width: Self.diameter, height: Self.diameter)
                 .contentShape(segment)
         }.buttonStyle(DialPressStyle(staticMode: reduceMotion || still)).contentShape(segment)
-            .help(tool == .codex ? "在内置终端中启动 Codex 官方命令行" : "启动 " + title)
+            .disabled(!available)
+            .help(available ? (tool == .codex ? "在内置终端中启动 Codex 官方命令行" : "启动 " + title) : title + " 未安装")
             .accessibilityLabel("启动 " + title).accessibilityHint("快捷键 \(index + 1)")
             .accessibilityAddTraits(highlighted ? .isSelected : [])
     }
@@ -254,6 +264,7 @@ struct OneAgentWheel: View {
                 .overlay(Circle().strokeBorder(hubTint.opacity(0.55)))
                 .contentShape(Circle())
         }.buttonStyle(DialPressStyle(staticMode: reduceMotion || still))
+            .disabled(onNewNative == nil && !active.isAvailable)
             .accessibilityLabel(onNewNative == nil ? "启动所选工具 " + title(for: active) : "新建 Codex 工作台会话")
             .help(onNewNative == nil ? "在 " + projectName + " 中启动 " + title(for: active) : "在 Nullwave 工作台中与 Codex 对话，可并排打开文件和子会话")
     }
@@ -266,13 +277,18 @@ struct OneAgentWheel: View {
     private func key(_ code: UInt16) -> Bool {
         switch code {
         case 53: onClose()
-        case 36, 76: onSelect(active)
+        case 36, 76:
+            if active.isAvailable { onSelect(active) }
         case 48, 123, 124, 125, 126:
             let forward = code == 124 || code == 125 || (code == 48 && !NSEvent.modifierFlags.contains(.shift))
             highlight((selected + (forward ? 1 : Self.tools.count - 1)) % Self.tools.count)
-        case 18, 19, 20, 21, 23, 22:
-            let digitCodes: [UInt16] = [18, 19, 20, 21, 23, 22]
-            if let index = digitCodes.firstIndex(of: code) { onSelect(Self.tools[index]) }
+        case 18, 19, 20, 21, 23, 22, 26, 28:
+            let digitCodes: [UInt16] = [18, 19, 20, 21, 23, 22, 26, 28]
+            if let index = digitCodes.firstIndex(of: code), index < Self.tools.count {
+                let tool = Self.tools[index]
+                if tool.isAvailable { onSelect(tool) }
+                else { highlight(index) }
+            }
         default: return false
         }
         return true

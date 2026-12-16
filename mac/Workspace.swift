@@ -231,7 +231,16 @@ final class Workspace: ObservableObject {
         Dictionary(order.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
     }
     var selectedSlot: WorkspaceSlot? { slots.first { $0.id == selectedID } }
-    var outputTPS: Double { slots.map { $0.claude?.outputTPS ?? $0.session.outputTPS }.reduce(0, +) }
+    var outputTPS: Double {
+        guard let slot = selectedSlot else { return browser.outputTPS }
+        if let terminal = slot.terminal { return terminal.outputTPS }
+        return slot.claude?.outputTPS ?? slot.session.outputTPS
+    }
+    var outputTPSIsEstimated: Bool {
+        guard let slot = selectedSlot else { return browser.outputTPSIsEstimated }
+        if let terminal = slot.terminal { return terminal.outputTPSIsEstimated }
+        return slot.claude?.outputTPSIsEstimated ?? slot.session.outputTPSIsEstimated
+    }
     var session: Session { selectedSlot?.session ?? browser }
     var codexTUISwitchMessage: String? { codexTUISwitchState.message }
     var shouldShowCodexTUISwitchControl: Bool {

@@ -39,20 +39,28 @@ enum OneStyle {
         return Double((rgb >> 16) & 255) * 0.2126 + Double((rgb >> 8) & 255) * 0.7152 + Double(rgb & 255) * 0.0722 > 160
     }
     static func fileSwatches(_ theme: String) -> [Color] { scheme(theme).swatches.map(ink) }
+    static func text(_ theme: String) -> Color { ink(isLight(theme) ? 0x25352c : 0xe4eae0) }
+    static func mutedText(_ theme: String) -> Color { ink(isLight(theme) ? 0x59685e : 0x91a095) }
+    static func promptSurface(_ theme: String) -> Color { ink(isLight(theme) ? 0xdce8df : 0x18221a) }
+    static func accent(_ index: Int, theme: String) -> Color {
+        let swatches = scheme(theme).swatches
+        return ink(swatches[min(max(index, 0), swatches.count - 1)])
+    }
     static func background(_ theme: String) -> Color { ink(scheme(theme).bg) }
     static func sidebar(_ theme: String) -> Color { ink(scheme(theme).side) }
 }
 
 private enum SettingsCategory: String, CaseIterable, Identifiable {
-    case appearance = "外观", general = "通用", agents = "Agents"
+    case appearance = "外观", general = "通用", plugins = "插件", agents = "Agents"
     var id: Self { self }
     var icon: String {
-        switch self { case .appearance: return "paintpalette"; case .general: return "slider.horizontal.3"; case .agents: return "square.stack.3d.up" }
+        switch self { case .appearance: return "paintpalette"; case .general: return "slider.horizontal.3"; case .plugins: return "puzzlepiece.extension"; case .agents: return "square.stack.3d.up" }
     }
     var caption: String {
         switch self {
         case .appearance: return "控制台配色、背景与终端字体"
         case .general: return "工作区与会话偏好"
+        case .plugins: return "管理扩展功能"
         case .agents: return "启动器中的本机工具与可执行文件路径"
         }
     }
@@ -66,6 +74,12 @@ struct OneSettings: View {
     @AppStorage("oneStill") private var still = false
     @AppStorage("oneRestore") private var restore = true
     @AppStorage(MenuBarNetworkStatus.preference) private var menuBarNetwork = true
+    @AppStorage("nullwave.plugin.gitLens.enabled") private var gitLensEnabled = false
+    @AppStorage("nullwave.plugin.gitLens.blame") private var gitLensBlame = true
+    @AppStorage("nullwave.plugin.gitLens.history") private var gitLensHistory = true
+    @AppStorage("nullwave.plugin.gitLens.compare") private var gitLensCompare = true
+    @AppStorage("nullwave.plugin.gitLens.graph") private var gitLensGraph = true
+    @AppStorage("nullwave.plugin.gitLens.changes") private var gitLensChanges = true
     @State private var category = SettingsCategory.appearance
     @State private var previewTheme: String?
     @State private var installedTools: [WorkbenchTool: String] = [:]
@@ -120,6 +134,7 @@ struct OneSettings: View {
                         switch category {
                         case .appearance: appearance
                         case .general: general
+                        case .plugins: plugins
                         case .agents: agents
                         }
                     }
@@ -168,7 +183,10 @@ struct OneSettings: View {
     }
 
     private func themeCard(_ scheme: OneStyle.Scheme) -> some View {
-        Button { theme = scheme.name } label: {
+        Button {
+            theme = scheme.name
+            appearanceState.selectTheme(scheme.name)
+        } label: {
             VStack(alignment: .leading, spacing: 8) {
                 Canvas { canvas, size in
                     let c = scheme.swatches.map(OneStyle.ink)
@@ -268,6 +286,28 @@ struct OneSettings: View {
             Toggle("在 macOS 菜单栏显示 CPU、内存和网速", isOn: $menuBarNetwork)
                 .toggleStyle(.switch).controlSize(.small)
                 .accessibilityIdentifier("menu-bar-network-setting")
+        }
+    }
+
+    private var plugins: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            title("插件")
+            panel {
+                HStack {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("GitLens").font(.system(size: 14, weight: .semibold))
+                        Text("查看行提交归属、文件历史与提交比较").font(.system(size: 11)).foregroundColor(subtle)
+                    }
+                    Spacer()
+                    Toggle("启用 GitLens", isOn: $gitLensEnabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                }
+                Divider()
+                Toggle("当前行提交信息", isOn: $gitLensBlame).disabled(!gitLensEnabled)
+                Toggle("文件提交历史", isOn: $gitLensHistory).disabled(!gitLensEnabled)
+                Toggle("提交图", isOn: $gitLensGraph).disabled(!gitLensEnabled)
+                Toggle("提交比较", isOn: $gitLensCompare).disabled(!gitLensEnabled)
+                Toggle("工作区改动审阅", isOn: $gitLensChanges).disabled(!gitLensEnabled)
+            }
         }
     }
 
@@ -482,5 +522,7 @@ struct AppearanceTypography: View {
 final class ThemeAppearance: ObservableObject {
     static let shared = ThemeAppearance()
     @Published var previewTheme: String?
-    var effectiveTheme: String { previewTheme ?? UserDefaults.standard.string(forKey: "oneTheme") ?? "Phosphor" }
+    @Published private(set) var selectedTheme = UserDefaults.standard.string(forKey: "oneTheme") ?? "Phosphor"
+    var effectiveTheme: String { previewTheme ?? selectedTheme }
+    func selectTheme(_ theme: String) { selectedTheme = theme }
 }

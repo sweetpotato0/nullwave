@@ -23,6 +23,25 @@ import SwiftUI
 @main @MainActor enum SessionBadgeTests {
     private struct Failure: Error, CustomStringConvertible { let description: String }
 
+    private static func verifyOutputRate() {
+        var tracker = OutputTPSTracker()
+        let start = Date(timeIntervalSince1970: 100)
+        tracker.begin(at: start)
+        _ = tracker.record(String(repeating: "a", count: 40), at: start.addingTimeInterval(2))
+        precondition(abs(tracker.rate(at: start.addingTimeInterval(2)) - 5) < 0.001,
+                       "Estimated output rate must use the full turn duration")
+        tracker.finish(at: start.addingTimeInterval(10), accurateTokenCount: 30)
+        precondition(abs(tracker.rate(at: start.addingTimeInterval(20)) - 3) < 0.001,
+                       "Completed turns must retain their final average rate")
+        precondition(!tracker.estimated, "Reported output tokens must replace the text estimate")
+
+        tracker.begin(at: start.addingTimeInterval(20))
+        _ = tracker.record("你好", at: start.addingTimeInterval(22))
+        precondition(abs(tracker.rate(at: start.addingTimeInterval(22)) - 1) < 0.001,
+                       "A new turn must reset the previous turn's rate")
+        precondition(tracker.estimated, "Text-only sources must be marked as estimated")
+    }
+
     nonisolated private static func serveCodex() throws {
         typealias Packet = [String: Any]
         let project = CommandLine.arguments.last!
@@ -352,6 +371,7 @@ import SwiftUI
     }
 
     static func main() throws {
+        verifyOutputRate()
         if CommandLine.arguments.dropFirst().first == "codex" {
             if CommandLine.arguments.last?.hasSuffix("/native-turn-fixture") == true {
                 try NativeTurnBadgeTests.serveCodex()

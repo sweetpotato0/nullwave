@@ -58,38 +58,53 @@ struct LiveUsageSample {
 }
 
 struct OutputTPSTracker {
-    private struct Sample {
-        let date: Date
-        let estimatedTokens: Double
+    private(set) var startedAt: Date?
+    private(set) var finishedAt: Date?
+    private(set) var tokenCount = 0.0
+    private(set) var estimated = true
+
+    mutating func begin(at date: Date = Date()) {
+        startedAt = date
+        finishedAt = nil
+        tokenCount = 0
+        estimated = true
     }
-    private var samples = [Sample]()
-    private var cumulativeTokens = 0.0
+
+    mutating func finish(at date: Date = Date(), accurateTokenCount: Int? = nil) {
+        guard startedAt != nil else { return }
+        if let accurateTokenCount, accurateTokenCount >= 0 {
+            tokenCount = Double(accurateTokenCount)
+            estimated = false
+        }
+        finishedAt = date
+    }
 
     mutating func reset() {
-        samples.removeAll(keepingCapacity: true)
-        cumulativeTokens = 0
+        startedAt = nil
+        finishedAt = nil
+        tokenCount = 0
+        estimated = true
     }
 
     mutating func record(_ text: String, at date: Date = Date()) -> Double? {
+        guard finishedAt == nil else { return nil }
         // Estimate English at roughly four visible characters per token and
         // count non-ASCII scalars individually, which better fits CJK output.
-        if samples.isEmpty { samples.append(Sample(date: date, estimatedTokens: cumulativeTokens)) }
+        if startedAt == nil { begin(at: date) }
         for scalar in text.unicodeScalars where !CharacterSet.whitespacesAndNewlines.contains(scalar) {
-            cumulativeTokens += scalar.value < 128 ? 0.25 : 1
+            tokenCount += scalar.value < 128 ? 0.25 : 1
         }
-        samples.append(Sample(date: date, estimatedTokens: cumulativeTokens))
-        let cutoff = date.addingTimeInterval(-3)
-        while samples.count > 1, samples[0].date < cutoff { samples.removeFirst() }
-        guard let first = samples.first, let last = samples.last,
-              last.date.timeIntervalSince(first.date) >= 0.25 else { return nil }
-        return max(0, (last.estimatedTokens - first.estimatedTokens) / last.date.timeIntervalSince(first.date))
+        guard let startedAt else { return nil }
+        let elapsed = date.timeIntervalSince(startedAt)
+        guard elapsed >= 0.25 else { return nil }
+        return max(0, tokenCount / elapsed)
     }
 
     func rate(at date: Date = Date()) -> Double {
-        guard let first = samples.first, let last = samples.last,
-              date.timeIntervalSince(last.date) <= 1.5,
-              last.date.timeIntervalSince(first.date) >= 0.25 else { return 0 }
-        return max(0, (last.estimatedTokens - first.estimatedTokens) / last.date.timeIntervalSince(first.date))
+        guard let startedAt else { return 0 }
+        let elapsed = max(0, (finishedAt ?? date).timeIntervalSince(startedAt))
+        guard elapsed >= 0.25 else { return 0 }
+        return max(0, tokenCount / elapsed)
     }
 }
 
@@ -212,6 +227,7 @@ struct FileChangeReference: Identifiable, Equatable {
     let path: String
     let startLine: Int?
     let endLine: Int?
+    let diffText: String
 
     var id: String { path + ":" + String(startLine ?? 0) + ":" + String(endLine ?? 0) }
     var range: ClosedRange<Int>? {
@@ -226,6 +242,8 @@ struct FileChangeReference: Identifiable, Equatable {
             ?? (kind?["move_path"] as? String)
         guard let path, !path.isEmpty else { return nil }
         self.path = path
+        let diff = (change["diff"] as? String) ?? (kind?["diff"] as? String) ?? ""
+        self.diffText = diff
 
         let startValue = change["startLine"] ?? change["newStartLine"] ?? change["line"]
             ?? (change["lineRange"] as? [String: Any])?["startLine"]
@@ -240,7 +258,6 @@ struct FileChangeReference: Identifiable, Equatable {
             return
         }
 
-        let diff = (change["diff"] as? String) ?? (kind?["diff"] as? String) ?? ""
         let ranges = Self.newLineRanges(in: diff)
         startLine = ranges.map { $0.lowerBound }.min()
         endLine = ranges.map { $0.upperBound }.max()
@@ -536,10 +553,12 @@ final class Session: ObservableObject {
     @Published private(set) var cliVersion: String?
     @Published private(set) var usage: SessionUsage?
     @Published private(set) var lastUsage: SessionUsage?
+    private var activeTurnOutputTokens: Int?
     @Published private(set) var queuedSubmissions: [SessionQueuedSubmission] = []
     @Published private(set) var contextWindow: Int?
     @Published private(set) var runningSince: Date?
     var outputTPS: Double { outputTPSTracker.rate() }
+    var outputTPSIsEstimated: Bool { outputTPSTracker.estimated }
     @Published private(set) var currentOperation: String?
     private var activeOperations: [(id: String, label: String)] = []
     private var outputTPSTracker = OutputTPSTracker()
@@ -2109,6 +2128,7 @@ final class Session: ObservableObject {
                                                      usage: last, cumulativeTotal: snapshot.total))
                 }
                 lastUsage = (report["last"] as? Object).flatMap { SessionUsage($0) }
+                activeTurnOutputTokens = lastUsage?.output
                 contextWindow = (report["modelContextWindow"] as? Int).flatMap { $0 > 0 ? $0 : nil }
                 usage = snapshot
                 tokens = snapshot.total
@@ -2132,13 +2152,14 @@ final class Session: ObservableObject {
             // The start RPC reserves the turn ID before Codex installs its interrupt handler.
             // Only the notification confirms that an immediate Stop can be delivered.
             confirmedTurn = turnID
-            outputTPSTracker.reset()
+            outputTPSTracker.begin(at: Self.startTime(turn) ?? Date())
+            activeTurnOutputTokens = nil
             if runningSince == nil { runningSince = Self.startTime(turn) }
             beginTurn(turnID)
             if stopRequested { interrupt(turnID) }
         case "turn/completed":
             flushText()
-            outputTPSTracker.reset()
+            outputTPSTracker.finish(accurateTokenCount: activeTurnOutputTokens)
             reconnectStatus = nil
             endOperations()
             finishedTurns.insert(turnID)
@@ -2759,6 +2780,8 @@ final class Session: ObservableObject {
         tokens = nil
         usage = nil
         lastUsage = nil
+        activeTurnOutputTokens = nil
+        outputTPSTracker.reset()
         contextWindow = nil
         runningSince = nil
         liveUsage = []

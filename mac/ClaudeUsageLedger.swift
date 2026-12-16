@@ -89,6 +89,13 @@ struct ClaudeUsageLedger {
     private(set) var effort: String?
     private(set) var started: Date?
 
+    var turnOutputTokens: Int {
+        let current = totals()
+        return current.reduce(0) { total, entry in
+            total + max(0, entry.value.output - (totalsAtTurnStart[entry.key]?.output ?? 0))
+        }
+    }
+
     mutating func beginTurn(at date: Date) {
         if started == nil { started = date }
         turnStart = observed

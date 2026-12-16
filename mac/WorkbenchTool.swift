@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 enum WorkbenchTool: String, CaseIterable, Identifiable, Codable {
-    case codex, shell, claude, kimi, grok, antigravity
+    case codex, shell, claude, kimi, grok, antigravity, cursor, codebuddy
 
     var id: String { rawValue }
     var title: String {
@@ -13,6 +13,8 @@ enum WorkbenchTool: String, CaseIterable, Identifiable, Codable {
         case .kimi: return "Kimi Code"
         case .grok: return "Grok"
         case .antigravity: return "Antigravity"
+        case .cursor: return "Cursor"
+        case .codebuddy: return "CodeBuddy"
         }
     }
 
@@ -21,6 +23,8 @@ enum WorkbenchTool: String, CaseIterable, Identifiable, Codable {
         case .antigravity: return ["agy", "antigravity-cli"]
         case .kimi: return ["kimi", "kimi-cli"]
         case .grok: return ["grok", "grok-cli"]
+        case .cursor: return ["cursor-agent"]
+        case .codebuddy: return ["codebuddy"]
         default: return [rawValue]
         }
     }
@@ -30,7 +34,7 @@ enum WorkbenchTool: String, CaseIterable, Identifiable, Codable {
     private static let searchDirectories: [URL] = {
         let env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let userPaths = [".local/bin", ".cargo/bin", ".volta/bin", ".npm-global/bin", ".bun/bin", ".asdf/shims", ".kimi/bin", ".kimi-code/bin", ".antigravity/bin"]
+        let userPaths = [".local/bin", ".cargo/bin", ".volta/bin", ".npm-global/bin", ".bun/bin", ".asdf/shims", ".kimi/bin", ".kimi-code/bin", ".antigravity/bin", ".cursor/bin", ".codebuddy/bin"]
         var paths = (env["PATH"] ?? "").split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
         paths += userPaths.map { home.appendingPathComponent($0).path }
         let nvm = env["NVM_DIR"].map { URL(fileURLWithPath: $0) } ?? home.appendingPathComponent(".nvm")

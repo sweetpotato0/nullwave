@@ -247,18 +247,19 @@ struct SessionBadgeActions {
 struct WorkspaceSessionBadge: View {
     let slot: WorkspaceSlot
     @ObservedObject var sub2APIBilling = Sub2APIBillingMonitor.shared
-    let outputTPS: Double
+    var outputTPS = 0.0
+    var outputTPSIsEstimated = true
     let actions: SessionBadgeActions
     @AppStorage(OnePricing.preferenceKey) private var pricing = Data()
 
     var body: some View {
         Group {
             if let terminal = slot.terminal {
-                TerminalUsageBadge(terminal: terminal, pricing: $pricing, sub2APIBilling: sub2APIBilling, outputTPS: outputTPS, actions: actions)
+                TerminalUsageBadge(terminal: terminal, pricing: $pricing, sub2APIBilling: sub2APIBilling, outputTPS: outputTPS, outputTPSIsEstimated: outputTPSIsEstimated, actions: actions)
             } else if let claude = slot.claude {
-                ClaudeUsageBadge(session: claude, pricing: $pricing, sub2APIBilling: sub2APIBilling, outputTPS: outputTPS, actions: actions)
+                ClaudeUsageBadge(session: claude, pricing: $pricing, sub2APIBilling: sub2APIBilling, outputTPS: outputTPS, outputTPSIsEstimated: outputTPSIsEstimated, actions: actions)
             } else {
-                CodexUsageBadge(session: slot.session, pricing: $pricing, outputTPS: outputTPS, actions: actions)
+                CodexUsageBadge(session: slot.session, pricing: $pricing, outputTPS: outputTPS, outputTPSIsEstimated: outputTPSIsEstimated, actions: actions)
             }
         }
         .id(slot.id)
@@ -273,6 +274,7 @@ private struct CodexUsageBadge: View {
     @ObservedObject var session: Session
     @Binding var pricing: Data
     let outputTPS: Double
+    let outputTPSIsEstimated: Bool
     let actions: SessionBadgeActions
     @State private var loaded: (thread: String, path: String, log: LogSummary)?
     @State private var visible = false
@@ -283,7 +285,7 @@ private struct CodexUsageBadge: View {
         let metrics = SessionBadgeMetrics(session: session, summary: summary, log: log, custom: pricing)
         SessionStatusCapsule(tool: .codex, title: metrics.model ?? "Codex", source: "Codex", phase: session.phase,
                              status: session.activityStatusText, numbers: metrics, prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
-                             directory: session.projectURL, outputTPS: outputTPS, nativeCodex: true, pricing: $pricing, visible: $visible, actions: actions)
+                             directory: session.projectURL, outputTPS: outputTPS, outputTPSIsEstimated: outputTPSIsEstimated, nativeCodex: true, pricing: $pricing, visible: $visible, actions: actions)
             .task(id: DiskRevision(thread: session.threadID, path: summary?.rolloutPath, open: visible, ready: session.phase == .ready)) {
                 guard let summary, let path = summary.rolloutPath else { loaded = nil; return }
                 let entries = await DashboardIndex.shared.read([summary])
@@ -305,6 +307,7 @@ private struct ClaudeUsageBadge: View {
     @Binding var pricing: Data
     @ObservedObject var sub2APIBilling: Sub2APIBillingMonitor
     let outputTPS: Double
+    let outputTPSIsEstimated: Bool
     let actions: SessionBadgeActions
     @State private var visible = false
 
@@ -314,7 +317,7 @@ private struct ClaudeUsageBadge: View {
         SessionStatusCapsule(tool: .claude, title: metrics.model ?? "Claude Code", source: "Claude Code",
                              phase: session.phase, status: session.badgeStatusText, numbers: metrics,
                              prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
-                             directory: session.projectURL, outputTPS: outputTPS, pricing: $pricing, visible: $visible, actions: actions)
+                             directory: session.projectURL, outputTPS: outputTPS, outputTPSIsEstimated: outputTPSIsEstimated, pricing: $pricing, visible: $visible, actions: actions)
     }
 
 }
@@ -324,6 +327,7 @@ private struct TerminalUsageBadge: View {
     @Binding var pricing: Data
     @ObservedObject var sub2APIBilling: Sub2APIBillingMonitor
     let outputTPS: Double
+    let outputTPSIsEstimated: Bool
     let actions: SessionBadgeActions
     @State private var visible = false
 
@@ -336,7 +340,7 @@ private struct TerminalUsageBadge: View {
                              phase: terminal.badgePhase, status: terminal.badgeStatus, numbers: metrics,
                              prompts: terminal.tool == .shell || !terminal.prompts.isEmpty ? terminal.prompts.count : nil,
                              directory: terminal.projectURL,
-                             outputTPS: outputTPS, pricing: $pricing, visible: $visible, actions: actions)
+                             outputTPS: outputTPS, outputTPSIsEstimated: outputTPSIsEstimated, pricing: $pricing, visible: $visible, actions: actions)
             .task { await terminal.observeBadgeMetrics() }
     }
 }
@@ -351,6 +355,7 @@ private struct SessionStatusCapsule: View {
     let prompts: Int?
     let directory: URL?
     let outputTPS: Double
+    let outputTPSIsEstimated: Bool
     var nativeCodex = false
     @Binding var pricing: Data
     @Binding var visible: Bool
@@ -395,7 +400,7 @@ private struct SessionStatusCapsule: View {
                 Text(verbatim: costText).foregroundStyle(CardInk.pink).fixedSize()
                 Text("·").foregroundStyle(CardInk.muted)
                 Text(verbatim: status).foregroundStyle(tint).lineLimit(1)
-                Text(String(format: "%.1ftok/s", locale: Locale(identifier: "en_US_POSIX"), outputTPS))
+                Text((outputTPSIsEstimated ? "~" : "") + String(format: "%.1ftok/s", locale: Locale(identifier: "en_US_POSIX"), outputTPS))
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .foregroundStyle(NWInk.cyan).fixedSize()
             }
@@ -415,7 +420,9 @@ private struct SessionStatusCapsule: View {
             }
             .contentShape(Rectangle())
         }
-        .help(([numbers.costDetail, contextLabel].compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: " · "))
+        .help(([[numbers.costDetail, contextLabel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                outputTPSIsEstimated ? "本轮平均输出速度为流式文本估算值" : "本轮平均输出速度基于 CLI 报告的 Token 数"]
+            .filter { !$0.isEmpty }).joined(separator: " · "))
         .buttonStyle(.plain).accessibilityLabel(tool == .shell ? "终端状态详情" : "会话状态与用量详情")
         .accessibilityIdentifier("session-status-badge")
         .accessibilityValue([title, numbers.effort, numbers.total.map { SessionBadgeMetrics.compact($0) }, costText, status, contextLabel]

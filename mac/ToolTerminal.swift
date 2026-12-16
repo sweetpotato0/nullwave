@@ -94,6 +94,11 @@ final class ToolTerminal: ObservableObject {
         guard isRunning else { return }
         let phase = state?.display.0 ?? .ready
         let status = state?.display.1
+        if phase == .running, badgePhase != .running {
+            outputTPSTracker.begin()
+        } else if phase != .running, badgePhase == .running {
+            outputTPSTracker.finish()
+        }
         if phase != badgePhase || status != turnStatus {
             objectWillChange.send()
             badgePhase = phase
@@ -297,6 +302,9 @@ final class ToolTerminal: ObservableObject {
     private var writeSource: DispatchSourceWrite?
     private var paused = false
     private var output = Data()
+    private var outputTPSTracker = OutputTPSTracker()
+    var outputTPS: Double { outputTPSTracker.rate() }
+    var outputTPSIsEstimated: Bool { outputTPSTracker.estimated }
     private var input = Data()
     private var inFlight = false
     private var started = false
@@ -586,6 +594,10 @@ final class ToolTerminal: ObservableObject {
         while output.count < 256 * 1024 {
             let count = Darwin.read(master, &bytes, bytes.count)
             if count > 0 {
+                let text = String(decoding: bytes[..<count], as: UTF8.self)
+                let withoutANSI = text.replacingOccurrences(of: #"\x{1B}\[[0-?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
+                let visibleScalars = withoutANSI.unicodeScalars.filter { $0.properties.generalCategory != .control }
+                if !visibleScalars.isEmpty { _ = outputTPSTracker.record(String(String.UnicodeScalarView(visibleScalars))) }
                 if tool == .kimi, kimiSessionID == nil, !kimiSessionEnded {
                     // Kimi can immediately redraw its TUI after /new or /resume. Observe
                     // its lifecycle notice before the renderer coalesces that output.

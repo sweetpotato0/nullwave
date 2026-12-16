@@ -45,6 +45,7 @@ struct OneTopBar: View {
         if let slot = workspace.selectedSlot {
             WorkspaceSessionBadge(slot: slot, sub2APIBilling: sub2APIBilling,
                                   outputTPS: workspace.outputTPS,
+                                  outputTPSIsEstimated: workspace.outputTPSIsEstimated,
                                   actions: SessionBadgeActions(onDashboard: onDashboard,
                                                               onPrompts: onPrompts, onHandoff: onHandoff))
         } else {
@@ -57,17 +58,17 @@ struct OneTopBar: View {
             .background(NWInk.raised, in: Capsule())
             .overlay(Capsule().strokeBorder(NWInk.edge))
             .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Nullwave，整体输出速度 \(String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), workspace.outputTPS)) tokens per second")
+                .accessibilityLabel("Nullwave，本轮平均输出速度 \(workspace.outputTPSIsEstimated ? "约 " : "")\(String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), workspace.outputTPS)) tokens per second")
         }
     }
 
     private var outputRate: some View {
         TimelineView(.periodic(from: Date(), by: 0.5)) { _ in
-            Text(String(format: "%.1ftok/s", locale: Locale(identifier: "en_US_POSIX"), workspace.outputTPS))
+            Text((workspace.outputTPSIsEstimated ? "~" : "") + String(format: "%.1ftok/s", locale: Locale(identifier: "en_US_POSIX"), workspace.outputTPS))
                 .font(.system(size: 12, weight: .semibold, design: .monospaced)).foregroundStyle(NWInk.cyan)
                 .fixedSize()
-                .accessibilityLabel("整体输出速度 \(String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), workspace.outputTPS)) tokens per second")
-                .help("整体输出速度为流式文本估算值")
+                .accessibilityLabel("本轮平均输出速度 \(workspace.outputTPSIsEstimated ? "约 " : "")\(String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), workspace.outputTPS)) tokens per second")
+                .help(workspace.outputTPSIsEstimated ? "本轮平均输出速度，根据流式文本估算，包含思考和工具调用时间" : "本轮平均输出速度，根据 CLI 报告的输出 Token 和运行时间计算")
         }
     }
 

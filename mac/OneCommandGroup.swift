@@ -6,34 +6,37 @@ enum TranscriptRow: Identifiable {
     case message(SessionMessage)
     case activities([SessionMessage])
     case fileChanges([SessionMessage])
+    case work([SessionMessage])
     case imageViews([SessionMessage])
 
     var id: String {
         switch self {
         case .message(let message): return message.id
-        case .activities(let messages), .fileChanges(let messages), .imageViews(let messages): return messages[0].id
+        case .activities(let messages), .fileChanges(let messages), .work(let messages), .imageViews(let messages): return messages[0].id
         }
     }
 
     var messageCount: Int {
         switch self {
         case .message: return 1
-        case .activities(let messages), .fileChanges(let messages), .imageViews(let messages): return messages.count
+        case .activities(let messages), .fileChanges(let messages), .work(let messages), .imageViews(let messages): return messages.count
         }
     }
 
     private enum Group: Equatable {
         case activities(turn: String)
-        case fileChanges(turn: String)
+        case fileChanges
+        case work(turn: String)
         case imageViews(turn: String)
 
         init?(_ message: SessionMessage) {
             guard message.role == "tool" else { return nil }
             if let turn = message.imageViewTurn {
                 self = .imageViews(turn: turn)
-            } else if let activity = message.activity, !activity.fileChanges.isEmpty,
+            } else if let activity = message.activity,
+                      !activity.fileChanges.isEmpty || activity.command != nil,
                       let turn = activity.groupTurn {
-                self = .fileChanges(turn: turn)
+                self = .work(turn: turn)
             } else if let activity = message.activity, let turn = activity.groupTurn,
                       !activity.approvalBoundary, activity.status != "declined", activity.command?.userInitiated != true {
                 self = .activities(turn: turn)
@@ -48,6 +51,7 @@ enum TranscriptRow: Identifiable {
             switch group {
             case .activities: rows.append(.activities(pending))
             case .fileChanges: rows.append(.fileChanges(pending))
+            case .work: rows.append(.work(pending))
             case .imageViews: rows.append(.imageViews(pending))
             case nil: return
             }
@@ -78,10 +82,39 @@ struct TranscriptRowView: View {
             }
         case .activities(let messages): ActivitySummaryRow(messages: messages)
         case .fileChanges(let messages): FileChangeSummaryRow(messages: messages)
+        case .work(let messages): WorkSummaryRow(messages: messages)
         case .imageViews(let messages):
             let images = messages.flatMap(\.images)
             TranscriptDisclosure(icon: "photo.on.rectangle.angled", summary: "已查看 \(images.count) 张图像") {
                 TranscriptImageGallery(images: images, compact: true)
+            }
+        }
+    }
+}
+
+struct WorkSummaryRow: View {
+    let messages: [SessionMessage]
+    private var fileChanges: [SessionMessage] { messages.filter { !($0.activity?.fileChanges.isEmpty ?? true) } }
+    private var commands: [SessionMessage] { messages.filter { $0.activity?.command != nil } }
+    private var running: Bool { messages.last?.activity?.status == "inProgress" }
+    private var failed: Bool { messages.contains { $0.activity?.commandFailed == true } }
+
+    var body: some View {
+        let summary: String = {
+            if fileChanges.isEmpty { return "运行了 \(commands.count == 1 ? "命令" : "\(commands.count) 条命令")" }
+            if commands.isEmpty { return "修改了 \(fileChanges.reduce(0) { $0 + ($1.activity?.fileChanges.count ?? 0) }) 个文件" }
+            return "运行了 \(commands.count) 条命令 · 修改了 \(fileChanges.reduce(0) { $0 + ($1.activity?.fileChanges.count ?? 0) }) 个文件"
+        }()
+        TranscriptDisclosure(icon: fileChanges.isEmpty ? "terminal" : "hammer",
+                             summary: summary, running: running, failed: failed) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(messages) { message in
+                    if !((message.activity?.fileChanges.isEmpty) ?? true) {
+                        FileChangeRow(message: message)
+                    } else {
+                        ActivityDetailRow(message: message, compact: true)
+                    }
+                }
             }
         }
     }
@@ -174,16 +207,25 @@ struct ActivitySummaryRow: View {
 struct FileChangeSummaryRow: View {
     let messages: [SessionMessage]
 
+    private var changes: [FileChangeReference] { messages.flatMap { $0.activity?.fileChanges ?? [] } }
+    private var active: Bool { messages.last?.activity?.status == "inProgress" }
+    private var failed: Bool { messages.contains { $0.activity?.commandFailed == true } }
+    private var aggregate: SessionMessage? {
+        guard var message = messages.last else { return nil }
+        var activity = message.activity ?? SessionActivity()
+        activity.fileChanges = changes
+        message.activity = activity
+        message.text = (active ? "正在修改 " : "已修改 ") + "\(changes.count) 个文件"
+        return message
+    }
+
     var body: some View {
-        let changes = messages.flatMap { $0.activity?.fileChanges ?? [] }
-        let active = messages.last?.activity?.status == "inProgress"
-        let failed = messages.contains { $0.activity?.commandFailed == true }
         TranscriptDisclosure(icon: "pencil.line",
                              summary: (active ? "正在修改 " : "已修改 ") + "\(changes.count) 个文件",
                              running: active, failed: failed) {
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(messages) { message in
-                    FileChangeRow(message: message)
+                if let aggregate {
+                    FileChangeRow(message: aggregate)
                 }
             }
         }

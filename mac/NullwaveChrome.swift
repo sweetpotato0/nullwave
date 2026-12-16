@@ -2,21 +2,17 @@ import AppKit
 import SwiftUI
 
 enum NWInk {
-    private static func adaptive(_ dark: Int, _ light: Int) -> Color {
-        Color(nsColor: NSColor(name: nil) { _ in
-            let theme = ThemeAppearance.shared.effectiveTheme
-            return NSColor(OneStyle.ink(OneStyle.isLight(theme) ? light : dark))
-        })
-    }
-    static let base = Color(nsColor: NSColor(name: nil) { _ in NSColor(OneStyle.background(ThemeAppearance.shared.effectiveTheme)) })
-    static let panel = Color(nsColor: NSColor(name: nil) { _ in NSColor(OneStyle.sidebar(ThemeAppearance.shared.effectiveTheme)) })
-    static let raised = adaptive(0x1a231b, 0xdce4dd)
-    static let edge = adaptive(0x2b372e, 0xc2ccc4)
-    static let green = adaptive(0xb5ff69, 0x356b32)
-    static let text = adaptive(0xe4eae0, 0x25352c)
-    static let muted = adaptive(0x91a095, 0x5c6d62)
-    static let cyan = adaptive(0x72dfdd, 0x216e78)
-    static let amber = adaptive(0xffae68, 0x96551d)
+    private static var theme: String { ThemeAppearance.shared.effectiveTheme }
+    static var base: Color { OneStyle.background(theme) }
+    static var panel: Color { OneStyle.sidebar(theme) }
+    static var raised: Color { OneStyle.ink(OneStyle.isLight(theme) ? 0xdce4dd : 0x1a231b) }
+    static var edge: Color { OneStyle.ink(OneStyle.isLight(theme) ? 0xc2ccc4 : 0x2b372e) }
+    static var green: Color { OneStyle.accent(2, theme: theme) }
+    static var text: Color { OneStyle.text(theme) }
+    static var muted: Color { OneStyle.mutedText(theme) }
+    static var cyan: Color { OneStyle.accent(1, theme: theme) }
+    static var amber: Color { OneStyle.accent(3, theme: theme) }
+    static var pink: Color { OneStyle.accent(4, theme: theme) }
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .monospaced)
     }

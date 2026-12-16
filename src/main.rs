@@ -11,7 +11,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [action, flag, directory] = args.as_slice() else {
         return Err(
-            "Usage: workbench-core <codex|codex-path|status|git-summary|diff|git-blame> --project DIRECTORY"
+            "Usage: workbench-core <codex|codex-path|status|git-summary|diff|git-blame|git-history|git-graph|git-commit|git-commit-file|git-snapshot|git-files|git-compare> --project DIRECTORY"
                 .into(),
         );
     };
@@ -43,6 +43,65 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Err("文件路径无效。".into());
             }
             git::blame(&project, Path::new(OsStr::from_bytes(&path)))?
+        }
+        Some("git-history") => {
+            let mut path = Vec::new();
+            io::stdin().take(8193).read_to_end(&mut path)?;
+            if path.len() > 8192 || path.contains(&0) {
+                return Err("文件路径无效。".into());
+            }
+            git::history(&project, Path::new(OsStr::from_bytes(&path)))?
+        }
+        Some("git-graph") => git::graph(&project)?,
+        Some("git-commit") => {
+            let mut revision = String::new();
+            io::stdin().take(129).read_to_string(&mut revision)?;
+            if revision.len() > 128 {
+                return Err("提交编号无效。".into());
+            }
+            git::commit_diff(&project, revision.trim(), None)?
+        }
+        Some("git-commit-file") => {
+            let mut input = Vec::new();
+            io::stdin().take(8193).read_to_end(&mut input)?;
+            let split = input
+                .iter()
+                .position(|byte| *byte == 0)
+                .ok_or("提交和路径无效。")?;
+            let revision = std::str::from_utf8(&input[..split])?;
+            let path = &input[split + 1..];
+            if path.is_empty() || path.len() > 8192 {
+                return Err("文件路径无效。".into());
+            }
+            git::commit_diff(&project, revision, Some(Path::new(OsStr::from_bytes(path))))?
+        }
+        Some("git-snapshot") => {
+            let mut input = Vec::new();
+            io::stdin().take(8193).read_to_end(&mut input)?;
+            let split = input
+                .iter()
+                .position(|byte| *byte == 0)
+                .ok_or("版本和路径无效。")?;
+            let revision = std::str::from_utf8(&input[..split])?;
+            let path = &input[split + 1..];
+            if path.is_empty() || path.len() > 8192 {
+                return Err("文件路径无效。".into());
+            }
+            git::snapshot(&project, revision, Path::new(OsStr::from_bytes(path)))?
+        }
+        Some("git-files") => {
+            let mut revision = String::new();
+            io::stdin().take(129).read_to_string(&mut revision)?;
+            git::changed_files(&project, revision.trim())?
+        }
+        Some("git-compare") => {
+            let mut pair = String::new();
+            io::stdin().take(260).read_to_string(&mut pair)?;
+            let fields: Vec<_> = pair.split_whitespace().collect();
+            if fields.len() != 2 {
+                return Err("请提供两个提交编号。".into());
+            }
+            git::compare(&project, fields[0], fields[1], None)?
         }
         _ => return Err("未知的工作台操作。".into()),
     };

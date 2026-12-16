@@ -15,6 +15,7 @@ final class FileSelectionTextView: NSTextView {
     var referenceName = ""
     var onReference: ((ClosedRange<Int>) -> Void)?
     var lineAnnotations: [GitLensBlame.Line?]?
+    var onBlameClick: ((GitLensBlame.Line) -> Void)?
     private(set) var focusedLineIndex = 0
     private let referenceButton = NSButton()
     private var previousSelection = NSRange(location: 0, length: 0)
@@ -183,5 +184,29 @@ final class FileSelectionTextView: NSTextView {
                               y: origin.y + used.minY, width: width, height: height)
             text.draw(in: rect, withAttributes: attrs)
         }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        guard let annotations = lineAnnotations, focusedLineIndex < annotations.count,
+              let annotation = annotations[focusedLineIndex],
+              let layout = layoutManager, let container = textContainer else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let origin = textContainerOrigin
+        let glyphs = layout.glyphRange(forBoundingRect: dirtyRectForBlame(point).offsetBy(dx: -origin.x, dy: -origin.y), in: container)
+        var clicked = false
+        layout.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, range, _ in
+            let offset = layout.characterIndexForGlyph(at: range.location)
+            guard self.lineIndex.index(at: offset) == self.focusedLineIndex else { return }
+            let width = max(0, min(520, self.bounds.width - self.textContainerInset.width - used.maxX - 20))
+            let rect = NSRect(x: self.textContainerInset.width + used.maxX + 14, y: origin.y + used.minY,
+                              width: width, height: max(used.height, 14))
+            if rect.insetBy(dx: -4, dy: -2).contains(point) { clicked = true }
+        }
+        if clicked { onBlameClick?(annotation) }
+    }
+
+    private func dirtyRectForBlame(_ point: NSPoint) -> NSRect {
+        NSRect(x: 0, y: max(0, point.y - 24), width: bounds.width, height: 48)
     }
 }

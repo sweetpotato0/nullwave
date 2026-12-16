@@ -15,6 +15,20 @@ struct GitChangeSummary: Equatable {
     static let empty = Self(count: 0, additions: 0, deletions: 0)
 }
 
+struct GitCommit: Identifiable, Hashable {
+    let hash: String
+    let parents: [String]
+    let author: String
+    let timestamp: Int64
+    let subject: String
+    let refs: String
+    var id: String { hash }
+    var date: String {
+        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "zh_CN"); formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(timestamp)))
+    }
+}
+
 struct GitLensBlame: Equatable {
     struct Line: Equatable { let hash: String; let author: String; let date: String; let summary: String }
     let lines: [Line?]
@@ -175,6 +189,83 @@ final class GitChanges: ObservableObject {
     static func blame(_ path: String, in project: URL) async throws -> GitLensBlame {
         let data = try await invoke("git-blame", project: project, input: Data(path.utf8))
         return try GitLensBlame(encoded: data)
+    }
+
+    static func history(_ path: String, in project: URL) async throws -> Data {
+        try await invoke("git-history", project: project, input: Data(path.utf8))
+    }
+
+    static func fileHistory(_ path: String, in project: URL) async throws -> [GitCommit] {
+        let data = try await history(path, in: project)
+        return parseCommits(data, stride: 4, hasRefs: false)
+    }
+
+    static func graph(in project: URL) async throws -> [GitCommit] {
+        let data = try await invoke("git-graph", project: project)
+        return parseCommits(data, stride: 6, hasRefs: true)
+    }
+
+    private static func parseCommits(_ data: Data, stride step: Int, hasRefs: Bool) -> [GitCommit] {
+        let bytes = [UInt8](data)
+        var framed: [[UInt8]] = []
+        var cursor = 0
+        while cursor < bytes.count {
+            let start = cursor
+            while cursor < bytes.count && bytes[cursor] >= 48 && bytes[cursor] <= 57 { cursor += 1 }
+            guard cursor > start, cursor < bytes.count, bytes[cursor] == 58,
+                  let count = Int(String(decoding: bytes[start..<cursor], as: UTF8.self)) else { break }
+            cursor += 1
+            guard count <= bytes.count - cursor else { break }
+            framed.append(Array(bytes[cursor..<(cursor + count)]))
+            cursor += count
+        }
+        var commits: [GitCommit] = []
+        for index in stride(from: 0, to: framed.count - framed.count % step, by: step) {
+            let fields = Array(framed[index..<(index + step)])
+            let hash = String(decoding: fields[0], as: UTF8.self)
+            let authorIndex = hasRefs ? 2 : 1
+            let timeIndex = authorIndex + 1
+            let subjectIndex = timeIndex + 1
+            guard hash.count == 40 || hash.count == 64,
+                  let timestamp = Int64(String(decoding: fields[timeIndex], as: UTF8.self)) else { continue }
+            let parents = hasRefs ? String(decoding: fields[1], as: UTF8.self).split(separator: " ").map(String.init) : []
+            commits.append(GitCommit(hash: hash, parents: parents,
+                                     author: String(decoding: fields[authorIndex], as: UTF8.self), timestamp: timestamp,
+                                     subject: String(decoding: fields[subjectIndex], as: UTF8.self),
+                                     refs: hasRefs ? String(decoding: fields[subjectIndex + 1], as: UTF8.self) : ""))
+        }
+        return commits
+    }
+
+    static func commitFiles(_ hash: String, in project: URL) async throws -> [ChangedFile] {
+        let data = try await invoke("git-files", project: project, input: Data(hash.utf8))
+        let fields = data.split(separator: 0, omittingEmptySubsequences: true)
+        var result: [ChangedFile] = []
+        var index = 0
+        while index + 1 < fields.count {
+            let status = String(decoding: fields[index], as: UTF8.self); index += 1
+            result.append(ChangedFile(nameBytes: Data(fields[index]), status: status)); index += 1
+        }
+        return result
+    }
+
+    static func snapshot(_ hash: String, path: String, in project: URL) async throws -> String {
+        var input = Data(hash.utf8); input.append(0); input.append(Data(path.utf8))
+        return String(decoding: try await invoke("git-snapshot", project: project, input: input), as: UTF8.self)
+    }
+
+    static func compare(_ base: String, _ head: String, in project: URL) async throws -> String {
+        String(decoding: try await invoke("git-compare", project: project,
+                                         input: Data("\(base) \(head)".utf8)), as: UTF8.self)
+    }
+
+    static func commit(_ hash: String, in project: URL) async throws -> String {
+        String(decoding: try await invoke("git-commit", project: project, input: Data(hash.utf8)), as: UTF8.self)
+    }
+
+    static func commit(_ hash: String, path: String, in project: URL) async throws -> String {
+        var input = Data(hash.utf8); input.append(0); input.append(Data(path.utf8))
+        return String(decoding: try await invoke("git-commit-file", project: project, input: input), as: UTF8.self)
     }
 
     private nonisolated static func invoke(_ command: String, project: URL, input: Data? = nil) async throws -> Data {

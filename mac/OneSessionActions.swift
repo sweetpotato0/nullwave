@@ -60,7 +60,7 @@ struct SessionContextMenu: View {
                 if reviews {
                     let subWidth: CGFloat = 190
                     let subX = x + width + subWidth < bounds.size.width - 5 ? x + width - 1 : x - subWidth + 1
-                    let otherReviewTools = [WorkbenchTool.claude, .antigravity, .kimi, .grok]
+                    let otherReviewTools = [WorkbenchTool.claude, .antigravity, .kimi, .grok, .cursor, .codebuddy]
                     let subHeight = CGFloat((otherReviewTools.count + 2) * 32 + 10)
                     let subY = max(4, min(y + (hasID ? 110 : 76), bounds.size.height - subHeight - 4))
                     VStack(spacing: 0) {

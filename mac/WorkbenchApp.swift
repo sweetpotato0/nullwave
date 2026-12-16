@@ -169,6 +169,7 @@ struct WorkbenchApp: App {
                 Menu("在 Nullwave 中启动 CLI") {
                     ForEach(OneAgentWheel.tools) { tool in
                         Button(tool.title) { NotificationCenter.default.post(name: launchCLI, object: tool.rawValue) }
+                            .disabled(!tool.isAvailable)
                     }
                 }
             }
@@ -1176,7 +1177,7 @@ private struct PaletteSearch: NSViewRepresentable {
 }
 
 private enum ProjectStartOption: String, CaseIterable, Identifiable {
-    case codexWorkbench, codexCLI, shell, claude, kimi, grok, antigravity
+    case codexWorkbench, codexCLI, shell, claude, kimi, grok, antigravity, cursor, codebuddy
 
     var id: String { rawValue }
 
@@ -1188,6 +1189,8 @@ private enum ProjectStartOption: String, CaseIterable, Identifiable {
         case .kimi: return .kimi
         case .grok: return .grok
         case .antigravity: return .antigravity
+        case .cursor: return .cursor
+        case .codebuddy: return .codebuddy
         }
     }
 
@@ -1199,6 +1202,8 @@ private enum ProjectStartOption: String, CaseIterable, Identifiable {
         case .kimi: return .kimi
         case .grok: return .grok
         case .antigravity: return .antigravity
+        case .cursor: return .cursor
+        case .codebuddy: return .codebuddy
         }
     }
 
@@ -1289,10 +1294,9 @@ private struct ProjectLauncher: View {
                     Button {
                         selected = option
                     } label: {
-                        VStack(spacing: 5) {
+                        VStack(spacing: 0) {
                             OneToolGlyph(tool: option.tool, size: 19, tint: option.tint)
                                 .saturation(available ? 1 : 0)
-                            Text(verbatim: option.title).font(.system(size: 10, weight: .medium))
                         }
                         .frame(maxWidth: .infinity).frame(height: 50)
                         .background(active ? popBlue.opacity(0.14) : .white.opacity(0.03), in: RoundedRectangle(cornerRadius: 9))
@@ -1302,6 +1306,7 @@ private struct ProjectLauncher: View {
                     .opacity(available ? 1 : 0.44)
                     .disabled(!available)
                     .accessibilityLabel(option.title)
+                    .help(option.title)
                     .accessibilityAddTraits(active ? .isSelected : [])
                     .onHover { over in
                         if over { hovered = option }

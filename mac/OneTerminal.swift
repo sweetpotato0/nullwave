@@ -2,18 +2,18 @@ import AppKit
 import SwiftUI
 
 enum TerminalInk {
-    static let text = NWInk.text
-    static let subtle = NWInk.muted
-    static let blue = OneStyle.ink(0x9de6c8)
-    static let cyan = NWInk.cyan
-    static let green = NWInk.green
-    static let pink = OneStyle.ink(0xff9686)
-    static let amber = NWInk.amber
-    static let line = NWInk.edge
-    static let prompt = OneStyle.ink(0x18221a)
-    static let input = NWInk.panel
-    static let panel = NWInk.panel
-    static let raised = NWInk.raised
+    static var text: Color { NWInk.text }
+    static var subtle: Color { NWInk.muted }
+    static var blue: Color { NWInk.cyan }
+    static var cyan: Color { NWInk.cyan }
+    static var green: Color { NWInk.green }
+    static var pink: Color { NWInk.pink }
+    static var amber: Color { NWInk.amber }
+    static var line: Color { NWInk.edge }
+    static var prompt: Color { OneStyle.promptSurface(ThemeAppearance.shared.effectiveTheme) }
+    static var input: Color { NWInk.panel }
+    static var panel: Color { NWInk.panel }
+    static var raised: Color { NWInk.raised }
 }
 
 private struct NativeTerminalType: EnvironmentKey {
@@ -1040,6 +1040,7 @@ struct FileChangeRow: View {
     private var tint: Color {
         message.activity?.status == "inProgress" ? TerminalInk.cyan : TerminalInk.green
     }
+    @State private var expandedPaths = Set<String>()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -1048,7 +1049,10 @@ struct FileChangeRow: View {
                 Text(verbatim: message.text).fontWeight(.medium).foregroundStyle(tint)
             }
             ForEach(changes) { change in
-                Button { preview?(change) } label: {
+                VStack(alignment: .leading, spacing: 0) {
+                Button { withAnimation(.easeOut(duration: 0.16)) {
+                    if expandedPaths.contains(change.id) { expandedPaths.remove(change.id) } else { expandedPaths.insert(change.id) }
+                } } label: {
                     HStack(spacing: 7) {
                         Image(systemName: "doc.text").foregroundStyle(TerminalInk.green)
                         Text(verbatim: (change.path as NSString).lastPathComponent)
@@ -1061,10 +1065,8 @@ struct FileChangeRow: View {
                                 .foregroundStyle(TerminalInk.cyan)
                         }
                         Spacer(minLength: 0)
-                        Text(message.activity?.status == "inProgress" ? "修改中" : "已修改")
-                            .font(NWInk.mono(9)).foregroundStyle(TerminalInk.subtle)
-                        Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(TerminalInk.subtle)
+                        Image(systemName: expandedPaths.contains(change.id) ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(TerminalInk.subtle)
                     }
                     .padding(.horizontal, 9).padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1073,11 +1075,12 @@ struct FileChangeRow: View {
                         .strokeBorder(TerminalInk.green.opacity(0.16)))
                 }
                 .buttonStyle(.plain)
-                .disabled(preview == nil)
-                .help("查看 " + (change.path as NSString).lastPathComponent)
+                if expandedPaths.contains(change.id) {
+                    ChangeSnippet(change: change)
+                        .padding(.leading, 27).padding(.trailing, 7).padding(.bottom, 5)
+                }
+                }
                 .contextMenu {
-                    Button("预览文件") { preview?(change) }
-                        .disabled(preview == nil)
                     Button("在默认应用中打开") { openDefault?(change) }
                         .disabled(openDefault == nil)
                 }
@@ -1085,6 +1088,44 @@ struct FileChangeRow: View {
         }
         .font(typography.font(size: typography.pointSize))
         .padding(.horizontal, 3).padding(.vertical, 2)
+    }
+}
+
+private struct ChangeSnippet: View {
+    let change: FileChangeReference
+    @Environment(\.nativeTerminalType) private var typography
+    private var rows: [(kind: Character, number: String, text: String)] {
+        let lines = change.diffText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var result: [(Character, String, String)] = []
+        var old = 0, new = 0
+        for line in lines {
+            if line.hasPrefix("@@") {
+                let pattern = try? NSRegularExpression(pattern: #"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@"#)
+                if let m = pattern?.firstMatch(in: line, range: NSRange(location: 0, length: line.utf16.count)),
+                   let r = Range(m.range(at: 1), in: line), let n = Int(line[r]) { new = n }
+                continue
+            }
+            guard !line.hasPrefix("diff "), !line.hasPrefix("index "), !line.hasPrefix("---"), !line.hasPrefix("+++") else { continue }
+            if line.hasPrefix("+") { result.append(("+", "\(new)", String(line.dropFirst()))); new += 1 }
+            else if line.hasPrefix("-") { result.append(("-", "", String(line.dropFirst()))); old += 1 }
+            else if line.hasPrefix(" ") { result.append((" ", "\(new)", String(line.dropFirst()))); old += 1; new += 1 }
+        }
+        let changed = result.indices.filter { result[$0].0 != " " }
+        guard let first = changed.first else { return Array(result.prefix(8)) }
+        let lower = max(0, first - 1)
+        let upper = min(result.count, (changed.last ?? first) + 2)
+        return Array(result[lower..<upper])
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: 6) {
+                    Text(row.number).frame(width: 34, alignment: .trailing).foregroundStyle(TerminalInk.subtle)
+                    Text(String(row.kind)).frame(width: 10).foregroundStyle(row.kind == "+" ? TerminalInk.green : row.kind == "-" ? TerminalInk.pink : TerminalInk.subtle)
+                    Text(row.text).lineLimit(1).foregroundStyle(row.kind == "+" ? TerminalInk.green : row.kind == "-" ? TerminalInk.pink : TerminalInk.text)
+                }.font(typography.font(size: typography.pointSize * 0.88)).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }.padding(6).background(TerminalInk.input.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
     }
 }
 
@@ -1278,12 +1319,14 @@ class NativeComposerInput: NSTextView {
     """##)
     private var styledText: String?
     private var styledTypography: TerminalTypography?
+    private var styledTheme: String?
 
     func styleReferences(_ value: String, typography: TerminalTypography) {
         guard !hasMarkedText(), let storage = textStorage, storage.string == value,
-              styledText != value || styledTypography != typography else { return }
+              styledText != value || styledTypography != typography || styledTheme != ThemeAppearance.shared.effectiveTheme else { return }
         styledText = value
         styledTypography = typography
+        styledTheme = ThemeAppearance.shared.effectiveTheme
         let full = NSRange(location: 0, length: storage.length)
         let font = typography.nsFont(size: typography.pointSize)
         let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor(TerminalInk.text),
@@ -1335,6 +1378,7 @@ protocol CodexComposerInputBehavior: AnyObject {
 
 private struct TerminalEditor: NSViewRepresentable {
     @Environment(\.nativeTerminalType) private var typography
+    @ObservedObject private var themeAppearance = ThemeAppearance.shared
     private var pointSize: CGFloat { typography.pointSize }
     @Binding var text: String
     let enabled: Bool

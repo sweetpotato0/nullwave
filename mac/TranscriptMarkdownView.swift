@@ -5,6 +5,7 @@ struct TerminalAnswer: View {
     let source: String
     @Environment(\.nativeTerminalType) private var typography
     @Environment(\.isOverviewPreview) private var isOverviewPreview
+    @ObservedObject private var themeAppearance = ThemeAppearance.shared
     @State private var cursor = TranscriptMarkdownCursor()
 
     var body: some View {
@@ -88,7 +89,7 @@ struct TerminalAnswer: View {
 
     @ViewBuilder
     private func inline(_ source: String) -> some View {
-        let value = TranscriptMarkdownDocument.styled(source)
+        let value = TranscriptMarkdownDocument.styled(source, theme: themeAppearance.effectiveTheme)
         if source.contains("!["), value.runs.contains(where: { $0.imageURL != nil }) {
             TranscriptMarkdownImages(value: value)
         } else { TranscriptInlineText(value: value) }
@@ -249,8 +250,8 @@ final class TranscriptMarkdownDocument {
         return cache
     }()
 
-    static func styled(_ source: String) -> AttributedString {
-        let key = source as NSString
+    static func styled(_ source: String, theme: String) -> AttributedString {
+        let key = (theme + "\u{0}" + source) as NSString
         if let entry = inlineText.object(forKey: key) { return entry.value }
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         var parsed = (try? AttributedString(markdown: source, options: options)) ?? AttributedString(source)
@@ -264,16 +265,16 @@ final class TranscriptMarkdownDocument {
             replacement.link = url
             parsed.replaceSubrange(run.range, with: replacement)
         }
-        parsed.foregroundColor = TerminalInk.text.opacity(0.95)
+        parsed.foregroundColor = OneStyle.text(theme).opacity(0.95)
         for run in Array(parsed.runs) {
             let intent = run.inlinePresentationIntent
             if let link = run.link {
-                parsed[run.range].foregroundColor = TerminalInk.blue
+                parsed[run.range].foregroundColor = OneStyle.accent(1, theme: theme)
                 if TranscriptFileLink(url: link) != nil {
                     parsed[run.range].underlineStyle = .single
                 }
-            } else if intent?.contains(.stronglyEmphasized) == true { parsed[run.range].foregroundColor = TerminalInk.green }
-            else if intent?.contains(.code) == true { parsed[run.range].foregroundColor = TerminalInk.cyan }
+            } else if intent?.contains(.stronglyEmphasized) == true { parsed[run.range].foregroundColor = OneStyle.accent(2, theme: theme) }
+            else if intent?.contains(.code) == true { parsed[run.range].foregroundColor = OneStyle.accent(1, theme: theme) }
         }
         inlineText.setObject(InlineText(parsed), forKey: key, cost: source.utf8.count * 4 + 128)
         return parsed
