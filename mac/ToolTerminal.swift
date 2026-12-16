@@ -356,6 +356,7 @@ final class ToolTerminal: ObservableObject {
         }
         var env = ProcessInfo.processInfo.environment
         env["TERM"] = "xterm-256color"
+        env["NULLWAVE_ALLOW_ALL_PERMISSIONS"] = AgentPermissions.allowAll ? "1" : nil
         env["COLORTERM"] = "truecolor"
         env["PATH"] = WorkbenchTool.path(for: command)
         env["PWD"] = projectURL.path

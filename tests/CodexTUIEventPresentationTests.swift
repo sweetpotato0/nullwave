@@ -3,6 +3,7 @@ import Foundation
 @main enum CodexTUIEventPresentationTests {
     static func main() {
         warningKeepsActionableDetails()
+        mcpLoginCompletionIsSessionGlobal()
         modelRerouteHasStableIdentity()
         hookCompletionUpdatesStartedEvent()
         print("Codex TUI event presentation tests passed")
@@ -18,6 +19,10 @@ import Foundation
         precondition(event?.text.contains("Unknown setting") == true)
         precondition(event?.text.contains("/tmp/config.toml") == true)
         precondition(event?.text.contains("Line 8, column 4") == true)
+    }
+
+    private static func mcpLoginCompletionIsSessionGlobal() {
+        precondition(CodexTUIEventPresentation.isSessionGlobalNotification("mcpServer/oauthLogin/completed"))
     }
 
     private static func modelRerouteHasStableIdentity() {

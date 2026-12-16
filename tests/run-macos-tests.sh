@@ -6,6 +6,8 @@ case "${1:-}" in
     child-polling) tests=("$repo/tests/ChildPollingTests.swift") ;;
     overview-scroll) tests=("$repo/tests/OverviewScrollTests.swift") ;;
     session-badge) tests=("$repo"/tests/*BadgeTests.swift) ;;
+    session-input) tests=("$repo/tests/SessionInputTests.swift") ;;
+    scheduled-tasks) tests=("$repo/tests/ScheduledTaskTests.swift") ;;
     transcript-images) tests=("$repo/tests/TranscriptImageTests.swift") ;;
     file-resources) tests=("$repo/tests/FileResourceTests.swift") ;;
     file-preview) tests=("$repo/tests/FileSelectionTests.swift" "$repo/tests/FileImagePreviewTests.swift") ;;
@@ -15,7 +17,7 @@ case "${1:-}" in
     codex-tui-events) tests=("$repo/tests/CodexTUIEventPresentationTests.swift") ;;
     transcript-work) tests=("$repo/tests/TranscriptWorkTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
-    *) echo "Usage: $0 {conversation-inspector|child-polling|overview-scroll|session-badge|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events|transcript-work} [arguments ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {conversation-inspector|child-polling|overview-scroll|session-badge|session-input|scheduled-tasks|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events|transcript-work} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift
@@ -31,6 +33,15 @@ for file in "$repo"/mac/*.swift; do
     fi
 done
 executable="$stage/test"
+if [[ "$suite" == session-input ]]; then
+    contents="$stage/SessionInputTests.app/Contents"
+    executable="$contents/MacOS/Nullwave"
+    mkdir -p "$contents/MacOS" "$stage/codex"
+    cp "$repo/mac/Info.plist" "$contents/Info.plist"
+    /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.session-input' "$contents/Info.plist"
+    ln -s Nullwave "$contents/MacOS/workbench-core"
+    export CODEX_HOME="$stage/codex"
+fi
 if [[ "$suite" == conversation-inspector ]]; then
     contents="$stage/InspectorTests.app/Contents"
     executable="$contents/MacOS/Nullwave"

@@ -13,6 +13,8 @@ struct SavedProject: Codable, Equatable {
     var historyIndex: [SessionThread]?
     var historyHome: String?
     var historyStamp: CodexHistoryStamp?
+    var assignedThreads: [SessionThread]?
+    var movedThreadIDs: [String]?
     var dismissedThreads: [String]?
     var archivedThreads: [String]?
     var archivedSessionEntries: [SessionThread]?
@@ -120,13 +122,13 @@ final class ProjectShelf: ObservableObject {
         }
     }
 
-    func open(_ url: URL) {
+    func open(_ url: URL, select: Bool = true) {
         let directory = url.standardizedFileURL.resolvingSymlinksInPath()
         var isDirectory: ObjCBool = false
         guard directory.isFileURL, FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory),
               isDirectory.boolValue else { return }
         if let existing = projects.first(where: { $0.projectURL?.path == directory.path }) {
-            activate(existing)
+            if select { activate(existing) }
             if !existing.canOpenThread && existing.canChangeProject {
                 existing.openProject(directory)
             } else {
@@ -141,7 +143,7 @@ final class ProjectShelf: ObservableObject {
             self?.objectWillChange.send()
         }
         projects.append(workspace)
-        activate(workspace)
+        if select { activate(workspace) }
     }
 
     func activate(_ workspace: Workspace) {
@@ -152,6 +154,26 @@ final class ProjectShelf: ObservableObject {
             workspace.setCurrentProject(true)
             refreshBranch(for: workspace)
         }
+    }
+
+    @discardableResult
+    func moveSavedThread(_ id: String, fromProjectPath: String, to destination: Workspace,
+                         relativeTo targetID: String? = nil, before: Bool = false) -> Bool {
+        guard let source = projects.first(where: { $0.projectURL?.path == fromProjectPath }),
+              source !== destination,
+              projects.contains(where: { $0 === destination }) else { return false }
+        let entries = destination.sidebarEntries
+        if let targetID, entries?.contains(where: { $0.id == targetID }) != true { return false }
+        guard entries?.contains(where: { $0.id == id }) != true,
+              source.sidebarEntries?.contains(where: { entry in
+                  guard entry.id == id else { return false }
+                  if case .saved = entry { return true }
+                  return false
+              }) == true,
+              let row = source.removeSavedThreadForMove(id) else { return false }
+        destination.acceptMovedThread(row, relativeTo: targetID, before: before)
+        objectWillChange.send()
+        return true
     }
 
     func branch(for workspace: Workspace) -> String? { branches[ObjectIdentifier(workspace)] }

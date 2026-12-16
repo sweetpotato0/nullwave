@@ -72,6 +72,7 @@ final class ClaudeSession: ObservableObject {
     private var hadResult = false
     private var failedResult = false
     private var pendingPrompt: String?
+    private var pendingModel: String?
     private var historyTask: Task<Void, Never>?
     private let markdownWarmup = HistoryMarkdownWarmup()
     private var transcriptVisible = false
@@ -107,7 +108,9 @@ final class ClaudeSession: ObservableObject {
             self.loading = false
             if let text = self.pendingPrompt {
                 self.pendingPrompt = nil
-                self.send(text)
+                let model = self.pendingModel
+                self.pendingModel = nil
+                self.send(text, model: model)
             }
         }
     }
@@ -161,11 +164,14 @@ final class ClaudeSession: ObservableObject {
         return ([], ClaudeUsageLedger())
     }
 
-    func send(_ text: String) {
+    func send(_ text: String, model requestedModel: String? = nil, effort: String? = nil) {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !closed, !prompt.isEmpty else { return }
         if loading {
-            if pendingPrompt == nil { pendingPrompt = prompt }
+            if pendingPrompt == nil {
+                pendingPrompt = prompt
+                pendingModel = requestedModel
+            }
             return
         }
         guard canSend else { return }
@@ -183,9 +189,12 @@ final class ClaudeSession: ObservableObject {
         child.executableURL = bin
         child.arguments = [
             "--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
-            "--include-partial-messages", "--permission-mode", "default", "--permission-prompt-tool", "stdio",
+            "--include-partial-messages", "--permission-mode", AgentPermissions.allowAll ? "bypassPermissions" : "default", "--permission-prompt-tool", "stdio",
             sessionID == nil ? "--session-id" : "--resume", proposed,
         ]
+        if let requestedModel, !requestedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            child.arguments = (child.arguments ?? []) + ["--model", requestedModel]
+        }
         child.currentDirectoryURL = projectURL
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = WorkbenchTool.path(for: bin)

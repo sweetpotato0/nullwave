@@ -73,6 +73,7 @@ struct OneSettings: View {
     @AppStorage("oneBackdrop") private var backdrop = "纯净深色"
     @AppStorage("oneStill") private var still = false
     @AppStorage("oneRestore") private var restore = true
+    @AppStorage(AgentPermissions.preference) private var allowAllPermissions = true
     @AppStorage(MenuBarNetworkStatus.preference) private var menuBarNetwork = true
     @AppStorage("nullwave.plugin.gitLens.enabled") private var gitLensEnabled = false
     @AppStorage("nullwave.plugin.gitLens.blame") private var gitLensBlame = true
@@ -313,6 +314,10 @@ struct OneSettings: View {
 
     private var agents: some View {
         VStack(alignment: .leading, spacing: 11) {
+            Toggle("默认权限：全部允许", isOn: $allowAllPermissions)
+                .toggleStyle(.switch).controlSize(.small)
+            Text("允许 Agent 执行命令、修改和删除文件及访问网络。Codex 工作台下一轮生效，其他 CLI 下次启动生效；关闭后使用工具默认权限。")
+                .font(.system(size: 11)).foregroundColor(subtle)
             HStack {
                 title("本地 Agent 与 Shell")
                 Button(action: detect) { Label("重新检测", systemImage: "arrow.clockwise") }

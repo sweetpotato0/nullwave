@@ -1,0 +1,811 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <link rel="icon" href="data:,">
+  <title>Nullwave · 定时任务交互方案</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --base: #0b100e;
+      --sidebar: #101612;
+      --panel: #141c17;
+      --raised: #1a241d;
+      --edge: #2b372e;
+      --text: #e4eae0;
+      --muted: #98a69c;
+      --quiet: #78887c;
+      --accent: #b5ff69;
+      --mint: #82cdb9;
+      --amber: #eac484;
+      --red: #eea296;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #080c09; color: var(--text); font: 13px/1.6 var(--sans); }
+    button, input, textarea, select { font: inherit; }
+    button { color: inherit; cursor: pointer; }
+    button:disabled { cursor: default; opacity: .4; }
+    button, input, textarea, select { -webkit-tap-highlight-color: transparent; }
+    :focus-visible { outline: 2px solid var(--mint); outline-offset: 3px; }
+    input, textarea, select { color: var(--text); background: var(--base); border: 1px solid var(--edge); border-radius: 7px; }
+    input, select { min-width: 0; min-height: 36px; padding: 6px 10px; }
+    textarea { width: 100%; padding: 11px 12px; resize: vertical; line-height: 1.75; }
+    input::placeholder, textarea::placeholder { color: var(--quiet); }
+    select { cursor: pointer; }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: 25px; font-weight: 650; letter-spacing: -.7px; line-height: 1.4; }
+    h2 { font-size: 19px; font-weight: 600; line-height: 1.5; }
+    h3 { font-size: 13px; font-weight: 600; }
+    .icon { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; flex: 0 0 auto; }
+    .sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+    .muted { color: var(--muted); }
+    .quiet { color: var(--quiet); }
+    .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    .row { display: flex; align-items: center; gap: 9px; }
+    .spread { justify-content: space-between; }
+    .grow { flex: 1; min-width: 0; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 33px; padding: 6px 12px; border: 1px solid var(--edge); border-radius: 7px; background: var(--raised); white-space: nowrap; font-weight: 500; line-height: 1.5; }
+    .btn:hover:not(:disabled) { background: #26312a; border-color: #465449; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #17230c; font-weight: 650; }
+    .btn.primary:hover:not(:disabled) { background: #c8ff94; border-color: #c8ff94; }
+    .btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+    .btn.ghost:hover:not(:disabled) { color: var(--text); background: var(--raised); }
+    .btn.danger { color: var(--red); background: #38211e; border-color: #694039; }
+    .icon-btn { display: inline-grid; place-items: center; width: 30px; height: 30px; border: 0; border-radius: 6px; color: var(--muted); background: transparent; }
+    .icon-btn:hover { background: var(--raised); color: var(--text); }
+    .text-btn { border: 0; padding: 0; background: transparent; color: var(--mint); font-size: 12px; text-align: left; }
+    .text-btn:hover { text-decoration: underline; text-underline-offset: 4px; }
+    .window { width: min(1480px, calc(100% - 48px)); height: min(918px, calc(100dvh - 80px)); min-height: 620px; margin: 30px auto 0; background: var(--base); border: 1px solid #354137; border-radius: 13px; box-shadow: 0 24px 90px #0006; display: grid; grid-template: 48px minmax(0, 1fr) / 224px minmax(0, 1fr); overflow: hidden; }
+    .titlebar { grid-column: 1 / -1; display: flex; align-items: center; padding: 0 17px; gap: 17px; background: #141c16; border-bottom: 1px solid var(--edge); }
+    .traffic { display: flex; gap: 8px; }
+    .traffic i { width: 11px; height: 11px; background: #ed6a5e; border-radius: 50%; }
+    .traffic i:nth-child(2) { background: #edc35c; }
+    .traffic i:nth-child(3) { background: #65c46c; }
+    .brand { display: flex; align-items: center; gap: 7px; font-weight: 600; font-size: 12px; }
+    .brand svg { width: 22px; height: 22px; fill: var(--accent); }
+    .titlebar-context { margin: auto; color: var(--muted); font-size: 12px; }
+    .titlebar-right { color: var(--quiet); font-size: 11px; }
+    .sidebar { background: var(--sidebar); border-right: 1px solid var(--edge); padding: 17px 11px 12px; min-width: 0; display: flex; flex-direction: column; }
+    .nav-item { width: 100%; display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 6px 10px; background: transparent; border: 0; border-radius: 7px; color: var(--muted); text-align: left; }
+    .nav-item:hover { color: var(--text); background: var(--raised); }
+    .nav-item.active { background: #263422; color: #d3efbc; }
+    .nav-item.active .icon { color: var(--accent); }
+    .nav-item .count { margin-left: auto; font-size: 11px; color: var(--quiet); }
+    .side-label { color: var(--quiet); font-size: 11px; padding: 0 10px; margin: 28px 0 10px; }
+    .project { padding: 8px 9px 9px; margin-bottom: 6px; border: 1px solid transparent; border-radius: 9px; }
+    .project.selected { border-color: #303e31; background: #171f18; }
+    .project-title { display: flex; align-items: center; gap: 8px; font-weight: 550; white-space: nowrap; }
+    .project-title .icon { width: 15px; height: 15px; color: var(--mint); }
+    .project-title button { text-align: left; padding: 0; color: inherit; border: 0; background: transparent; overflow: hidden; text-overflow: ellipsis; }
+    .project-title button:hover { color: var(--mint); }
+    .project-path { font-size: 10px; color: var(--quiet); margin: 1px 0 8px 23px; }
+    .project-sub { margin: 1px 0 0 14px; font-size: 12px; min-height: 30px; width: calc(100% - 14px); padding: 4px 8px; }
+    .project-sub .icon { width: 14px; height: 14px; }
+    .session-dot { width: 5px; height: 5px; margin: 0 5px; background: var(--quiet); border-radius: 50%; }
+    .side-bottom { margin-top: auto; border-top: 1px solid var(--edge); padding: 15px 8px 0; color: var(--muted); font-size: 11px; }
+    .local-dot { width: 6px; height: 6px; display: inline-block; background: var(--mint); border-radius: 50%; }
+    .side-bottom p { margin-top: 7px; color: var(--quiet); font-size: 10px; line-height: 1.8; }
+    .workspace { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+    .workspace-head { padding: 26px 30px 0; }
+    .breadcrumb { font-size: 11px; color: var(--muted); gap: 6px; margin-bottom: 12px; }
+    .breadcrumb .icon { width: 13px; height: 13px; color: var(--quiet); }
+    .page-title { display: flex; gap: 15px; align-items: center; justify-content: space-between; }
+    .page-title p { margin-top: 5px; font-size: 12px; color: var(--muted); }
+    .page-title .btn { min-height: 35px; padding-inline: 13px; }
+    .scope-tabs { display: flex; gap: 23px; margin-top: 23px; border-bottom: 1px solid var(--edge); }
+    .scope-tab { display: flex; align-items: center; gap: 8px; border: 0; border-bottom: 2px solid transparent; padding: 0 1px 12px; background: transparent; color: var(--muted); font-size: 12px; }
+    .scope-tab.active { color: var(--text); border-bottom-color: var(--accent); }
+    .tab-count { font-size: 10px; color: var(--quiet); min-width: 16px; }
+    .workspace-content { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(300px, .91fr) minmax(360px, 1.22fr); }
+    .task-column { border-right: 1px solid var(--edge); min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+    .list-tools { display: flex; align-items: center; padding: 18px 17px 12px 25px; gap: 9px; }
+    .search-box { display: flex; gap: 7px; align-items: center; flex: 1; min-width: 0; }
+    .search-box .icon { width: 15px; height: 15px; color: var(--quiet); }
+    .search-box input { width: 100%; min-height: 29px; border: 0; padding: 2px; background: transparent; font-size: 12px; }
+    .filter-select { font-size: 11px; min-height: 29px; padding: 3px 7px; background: var(--sidebar); color: var(--muted); max-width: 100px; }
+    .task-list { flex: 1; min-height: 0; overflow: auto; padding: 0 10px 14px; }
+    .task-card { position: relative; width: 100%; text-align: left; border: 1px solid transparent; border-radius: 9px; background: transparent; padding: 15px; margin-bottom: 5px; transition: background .12s; }
+    .task-card:hover { background: var(--panel); }
+    .task-card.selected { background: #1a251b; border-color: #3b5034; }
+    .task-card.selected::before { content: ""; position: absolute; width: 3px; height: 24px; left: -1px; top: 15px; background: var(--accent); border-radius: 2px; }
+    .task-card h3 { font-size: 13px; font-weight: 550; padding-right: 5px; }
+    .task-card p { font-size: 11px; color: var(--muted); margin: 7px 0 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .task-bottom { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10px; }
+    .task-time { color: var(--muted); }
+    .task-time b { font-weight: 500; color: var(--text); font-variant-numeric: tabular-nums; }
+    .task-project { font-size: 10px; color: var(--mint); margin-top: 3px; }
+    .status { display: inline-flex; gap: 5px; align-items: center; font-size: 10px; white-space: nowrap; color: var(--mint); }
+    .status .icon { width: 12px; height: 12px; }
+    .status.failed { color: var(--red); }
+    .status.running { color: var(--amber); }
+    .status.paused, .status.cancelled, .status.completed { color: var(--muted); }
+    .status-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+    .list-foot { display: flex; align-items: center; justify-content: space-between; padding: 12px 25px; color: var(--quiet); font-size: 10px; border-top: 1px solid var(--edge); }
+    .detail { overflow: auto; min-width: 0; padding: 23px 28px 28px; }
+    .detail-project { color: var(--mint); font-size: 11px; margin-bottom: 6px; }
+    .detail-top { align-items: start; gap: 16px; }
+    .detail-top h2 { font-size: 19px; }
+    .detail-sub { color: var(--muted); font-size: 11px; margin-top: 5px; }
+    .detail-actions { display: flex; gap: 7px; margin: 18px 0 23px; align-items: center; }
+    .detail-actions .btn { font-size: 11px; min-height: 30px; padding: 5px 10px; }
+    .detail-actions .btn .icon { width: 13px; height: 13px; }
+    .menu-wrap { position: relative; margin-left: auto; }
+    .menu { position: absolute; right: 0; top: 34px; width: 140px; padding: 5px; background: #202a22; border: 1px solid #3c493f; box-shadow: 0 8px 30px #0007; border-radius: 8px; z-index: 5; }
+    .menu button { display: block; width: 100%; padding: 7px 9px; text-align: left; border: 0; border-radius: 4px; background: transparent; font-size: 12px; }
+    .menu button:hover { background: #334236; }
+    .menu .delete { color: var(--red); }
+    .next-block { display: flex; align-items: center; gap: 16px; padding: 17px 0 18px; border-top: 1px solid var(--edge); border-bottom: 1px solid var(--edge); }
+    .next-clock { position: relative; width: 47px; height: 47px; border: 1px solid #46603b; border-radius: 50%; flex: 0 0 auto; color: var(--accent); display: grid; place-items: center; background: #1a2517; }
+    .next-clock .icon { width: 24px; height: 24px; stroke-width: 1.3; }
+    .next-info { flex: 1; min-width: 0; }
+    .next-label { color: var(--muted); font-size: 10px; }
+    .next-time { font-size: 27px; font-weight: 500; letter-spacing: -1px; font-variant-numeric: tabular-nums; line-height: 1.5; }
+    .next-time small { font-size: 12px; letter-spacing: 0; font-weight: 400; color: var(--muted); margin-right: 8px; }
+    .next-zone { color: var(--quiet); font-size: 10px; }
+    .upcoming { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 12px; color: var(--quiet); font-size: 10px; }
+    .upcoming strong { color: var(--muted); font-weight: 400; }
+    .detail-section { margin-top: 25px; }
+    .section-heading { margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; }
+    .section-heading h3 { color: var(--muted); font-size: 11px; font-weight: 500; }
+    .prompt-copy { font-size: 12px; line-height: 1.95; color: #ccd6cc; white-space: pre-wrap; }
+    .config-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 13px 20px; }
+    .config-item span { display: block; font-size: 10px; color: var(--quiet); margin-bottom: 2px; }
+    .config-item b { display: block; font-size: 11px; font-weight: 400; }
+    .recent-run { display: flex; align-items: center; gap: 9px; width: 100%; background: transparent; border: 0; border-bottom: 1px solid #223026; padding: 10px 0; text-align: left; }
+    .recent-run:last-child { border-bottom: 0; }
+    .recent-run:hover { color: var(--mint); }
+    .run-check { width: 23px; height: 23px; background: #1d3027; border-radius: 50%; color: var(--mint); display: grid; place-items: center; flex: 0 0 auto; }
+    .run-check.failed { color: var(--red); background: #35231f; }
+    .run-check.running { color: var(--amber); background: #332c1b; }
+    .run-check.cancelled { color: var(--muted); background: var(--raised); }
+    .run-check .icon { width: 12px; height: 12px; }
+    .recent-copy { flex: 1; min-width: 0; }
+    .recent-copy b { display: block; font-weight: 400; font-size: 11px; }
+    .recent-copy small { font-size: 10px; color: var(--quiet); }
+    .recent-run > small { font-size: 10px; color: var(--quiet); }
+    .failure-note { padding: 10px 12px; color: #e4b6aa; background: #291e19; border-left: 2px solid #bd8070; margin-bottom: 8px; font-size: 11px; }
+    .empty { min-height: 240px; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 8px; padding: 30px; text-align: center; }
+    .empty > .icon { width: 32px; height: 32px; margin-bottom: 7px; color: var(--quiet); stroke-width: 1.25; }
+    .empty p { color: var(--muted); font-size: 12px; }
+    .empty .btn { margin-top: 8px; }
+    .record-heading { display: flex; align-items: center; gap: 10px; margin: 17px 0 22px; }
+    .record-meta { color: var(--muted); font-size: 11px; }
+    .result-copy { font-size: 12px; line-height: 1.95; color: #ccd6cc; white-space: pre-wrap; }
+    .result-copy strong { color: var(--text); }
+    .result-files { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 14px; }
+    .file-pill { font: 10px/1.5 var(--mono); color: var(--mint); border: 1px solid var(--edge); border-radius: 5px; padding: 4px 7px; }
+    .log { margin-top: 10px; border: 1px solid var(--edge); border-radius: 7px; padding: 12px; color: var(--muted); font-size: 10px; line-height: 2; }
+    .log div { display: flex; gap: 12px; }
+    .log time { font-family: var(--mono); color: var(--quiet); }
+    .log .icon { width: 11px; height: 11px; margin-top: 4px; color: var(--mint); }
+    .prototype-bar { width: min(1480px, calc(100% - 48px)); margin: 10px auto 18px; display: flex; gap: 8px; align-items: center; color: #819085; font-size: 10px; }
+    .prototype-bar button { font-size: 10px; color: #a1b0a3; }
+    .prototype-bar .spacer { margin-left: auto; }
+    dialog { color: var(--text); background: #141c17; border: 1px solid #465245; padding: 0; border-radius: 14px; box-shadow: 0 35px 120px #000a; max-height: calc(100dvh - 48px); max-width: calc(100vw - 32px); }
+    dialog::backdrop { background: #020703b8; backdrop-filter: blur(4px); }
+    .editor { width: 830px; overflow: hidden; }
+    .dialog-head { display: flex; align-items: center; justify-content: space-between; padding: 21px 25px 18px; border-bottom: 1px solid var(--edge); }
+    .dialog-head h2 { font-size: 17px; }
+    .dialog-head p { font-size: 11px; margin-top: 3px; color: var(--muted); }
+    .editor-body { display: grid; grid-template-columns: minmax(0, 1fr) 230px; max-height: calc(100dvh - 216px); overflow: auto; }
+    .task-form { padding: 21px 25px 25px; }
+    .field { display: block; margin-bottom: 17px; }
+    .field > span, .field-label { font-size: 11px; color: #c5d0c5; display: block; margin-bottom: 7px; font-weight: 500; }
+    .field input, .field select { width: 100%; }
+    .field textarea { display: block; min-height: 126px; }
+    .field-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 13px; }
+    .optional { font-weight: 400; color: var(--quiet); margin-left: 4px; font-size: 10px; }
+    .template-list { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+    .template-list button { border: 1px solid var(--edge); background: transparent; color: var(--muted); font-size: 10px; padding: 3px 8px; border-radius: 5px; }
+    .template-list button:hover { color: var(--text); background: var(--raised); }
+    .schedule-field { margin-top: 21px; }
+    .frequency { display: flex; padding: 3px; border: 1px solid var(--edge); border-radius: 7px; background: var(--base); margin-bottom: 13px; }
+    .frequency button { flex: 1; padding: 5px 3px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 11px; }
+    .frequency button[aria-checked="true"] { color: var(--text); background: #2d3a2e; box-shadow: 0 1px 3px #0006; }
+    .weekdays { display: flex; gap: 6px; margin-bottom: 13px; }
+    .weekdays button { flex: 1; border: 1px solid var(--edge); background: var(--base); border-radius: 5px; font-size: 11px; padding: 5px 0; color: var(--muted); }
+    .weekdays button[aria-pressed="true"] { color: var(--accent); background: #27341f; border-color: #607747; }
+    .error { color: var(--red); font-size: 11px; margin-top: 5px; }
+    .execution-settings { border-top: 1px solid var(--edge); padding-top: 14px; margin-top: 4px; }
+    .execution-settings summary { display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12px; list-style: none; }
+    .execution-settings summary::-webkit-details-marker { display: none; }
+    .execution-settings summary span { color: var(--quiet); font-size: 10px; margin-left: auto; margin-right: 8px; }
+    .execution-settings summary .icon { width: 13px; height: 13px; }
+    .execution-settings[open] summary .icon { transform: rotate(180deg); }
+    .settings-inner { margin-top: 17px; }
+    .toggle-row { display: flex; align-items: center; gap: 15px; padding: 0 0 16px; }
+    .toggle-copy { flex: 1; font-size: 11px; }
+    .toggle-copy small { display: block; color: var(--quiet); font-size: 10px; margin-top: 2px; }
+    .switch { padding: 2px; width: 31px; height: 18px; flex: 0 0 auto; border: 0; background: #475349; border-radius: 20px; }
+    .switch::after { content: ""; display: block; width: 14px; height: 14px; background: #e6ebe0; border-radius: 50%; transition: transform .15s; }
+    .switch[aria-checked="true"] { background: #9cda65; }
+    .switch[aria-checked="true"]::after { transform: translateX(13px); background: #18250e; }
+    .editor-aside { padding: 23px 21px; background: #101712; border-left: 1px solid var(--edge); }
+    .preview-label { color: var(--muted); font-size: 11px; }
+    .preview-date { margin-top: 15px; font-size: 12px; }
+    .preview-time { font-size: 38px; letter-spacing: -1.5px; font-weight: 400; line-height: 1.4; font-variant-numeric: tabular-nums; color: var(--accent); }
+    .preview-zone { font-size: 10px; color: var(--quiet); margin-top: 3px; }
+    .preview-schedule { font-size: 11px; color: var(--muted); margin: 17px 0; }
+    .preview-occurrence { display: flex; justify-content: space-between; gap: 8px; font-size: 10px; color: var(--muted); padding: 8px 0; border-top: 1px solid var(--edge); }
+    .preview-occurrence span:last-child { font-family: var(--mono); }
+    .local-explanation { margin-top: 28px; border-top: 1px solid var(--edge); padding-top: 16px; }
+    .local-explanation .row { font-size: 11px; color: var(--muted); gap: 6px; }
+    .local-explanation .icon { width: 14px; height: 14px; }
+    .local-explanation p { font-size: 10px; color: var(--quiet); line-height: 1.9; margin-top: 8px; }
+    .dialog-footer { padding: 16px 25px; display: flex; align-items: center; gap: 9px; border-top: 1px solid var(--edge); background: #141c17; }
+    .dialog-footer .footer-hint { flex: 1; font-size: 10px; color: var(--quiet); }
+    .dialog-footer .btn { min-width: 68px; font-size: 12px; }
+    .small-dialog { width: 540px; }
+    .small-body { padding: 23px 25px 25px; max-height: calc(100dvh - 215px); overflow: auto; }
+    .small-body p { font-size: 12px; line-height: 1.9; color: var(--muted); margin-bottom: 13px; }
+    .small-body h3 { font-size: 12px; margin: 22px 0 8px; }
+    .small-body h3:first-child { margin-top: 0; }
+    .chat-prompt { padding: 13px 15px; border: 1px solid var(--edge); border-radius: 10px 10px 3px 10px; background: var(--raised); margin: 0 0 20px 25px; font-size: 12px; white-space: pre-wrap; }
+    .chat-agent { font-size: 11px; color: var(--mint); margin-bottom: 7px; }
+    .toast { position: fixed; bottom: 48px; left: 50%; transform: translate(-50%, 8px); background: #2a392c; color: var(--text); border: 1px solid #526649; padding: 10px 17px; border-radius: 8px; box-shadow: 0 8px 30px #0006; font-size: 12px; opacity: 0; pointer-events: none; transition: opacity .15s, transform .15s; z-index: 20; }
+    .toast.visible { opacity: 1; transform: translate(-50%, 0); }
+    [hidden] { display: none !important; }
+    @media (min-width: 1540px) { .workspace-content { grid-template-columns: minmax(350px, .9fr) minmax(420px, 1.3fr); } .detail { padding-inline: 35px; } }
+    @media (max-width: 1120px) { .window { grid-template-columns: 190px minmax(0, 1fr); width: calc(100% - 24px); margin-top: 15px; height: calc(100dvh - 64px); } .prototype-bar { width: calc(100% - 24px); } .workspace-head { padding: 23px 20px 0; } .workspace-content { grid-template-columns: minmax(250px, .9fr) minmax(310px, 1.2fr); } .detail { padding: 22px 20px; } .task-card { padding: 12px; } .list-tools { padding-left: 20px; } .titlebar-right { display: none; } .task-bottom { flex-wrap: wrap; } .side-label { margin-top: 22px; } }
+    @media (max-width: 900px) { .window { grid-template-columns: 164px minmax(0, 1fr); } .sidebar { padding-inline: 7px; } .project-title { font-size: 11px; } .project-sub { font-size: 11px; } .project-path { font-size: 9px; } .workspace-content { grid-template-columns: minmax(205px, .83fr) minmax(270px, 1.2fr); } .detail { padding-inline: 17px; } .detail-actions { flex-wrap: wrap; } .detail-top h2 { font-size: 17px; } .page-title p { max-width: 260px; } .task-card h3 { font-size: 12px; } .list-tools { padding: 13px 11px; } .filter-select { max-width: 80px; } .next-time small { display: block; margin-bottom: -3px; } .config-grid { gap: 12px; } }
+    @media (max-width: 730px) { .window { grid-template-columns: minmax(0, 1fr); min-height: 700px; height: auto; margin-top: 8px; width: calc(100% - 16px); } .sidebar { display: none; } .titlebar { grid-column: 1; gap: 13px; } .titlebar-context { margin-left: auto; margin-right: 0; font-size: 10px; } .brand { font-size: 11px; } .workspace-head { padding: 22px 18px 0; } .workspace-content { display: block; } .task-column { border-right: 0; border-bottom: 1px solid var(--edge); max-height: 345px; } .task-list { min-height: 120px; max-height: 245px; } .task-card { padding: 13px; } .task-card p { margin-bottom: 8px; } .list-foot { padding: 9px 23px; } .detail { padding: 23px; max-height: none; } .task-bottom { flex-wrap: nowrap; } .page-title { align-items: flex-start; } h1 { font-size: 22px; } .page-title p { max-width: 210px; font-size: 11px; } .page-title .btn { font-size: 11px; padding: 7px 9px; } .prototype-bar { flex-wrap: wrap; width: calc(100% - 22px); gap: 5px 10px; font-size: 9px; } .prototype-bar .spacer { margin-left: auto; } .editor { width: 580px; } .editor-body { grid-template-columns: minmax(0, 1fr); max-height: calc(100dvh - 214px); } .task-form { padding: 19px 20px; } .editor-aside { border-left: 0; border-top: 1px solid var(--edge); padding: 15px 20px; } .preview-date { margin-top: 5px; display: inline-block; margin-right: 12px; } .preview-time { display: inline-block; font-size: 25px; } .preview-schedule { margin: 8px 0; } .preview-occurrence, .local-explanation { display: none; } .dialog-head { padding: 18px 20px; } .dialog-footer { padding: 13px 20px; } .dialog-footer .footer-hint { max-width: 150px; } }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; } }
+  </style>
+</head>
+<body>
+  <svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20V5m0 15h17M9 16v-5m5 5V4m5 12V8"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v11H3V7Z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H5v18h14V8l-5-5Zm0 0v5h5M8 12h8m-8 4h6"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m8 10 4 4 4-4"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m10 7 5 5-5 5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7V5Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="m15 4 5 5M4 20l5-1L20 8l-4-4L5 15l-1 5Z"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 4h16v13H9l-5 4V4Z"/><path d="M8 8h8m-8 5h5"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M8 21h8m-4-4v4"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6m3-4v6l4 2"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M5 4v16m7-16v16m7-16v16M2 8h6m1 8h6m1-7h6"/></symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 11h18m-13 4h2m4 0h2"/></symbol>
+  </svg>
+
+  <main class="window" aria-label="Nullwave 定时任务工作区">
+    <header class="titlebar">
+      <div class="traffic" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M2 29 10 9h6l7 13 6-13h8L28 31h-6l-7-13-5 11Z"/></svg>Nullwave</div>
+      <div class="titlebar-context">项目工作台</div>
+      <div class="titlebar-right">本机运行 <span class="quiet">&nbsp; / &nbsp;</span> Phosphor</div>
+    </header>
+    <aside class="sidebar" aria-label="工作台导航">
+      <button class="nav-item" data-action="overview"><svg class="icon"><use href="#i-grid"/></svg>会话总览</button>
+      <button class="nav-item" data-action="usage"><svg class="icon"><use href="#i-chart"/></svg>用量</button>
+      <button class="nav-item" id="allProjects"><svg class="icon"><use href="#i-clock"/></svg>全部定时任务<span class="count" id="allCount">6</span></button>
+      <div class="side-label row spread">项目索引<svg class="icon" style="width:13px;height:13px"><use href="#i-folder"/></svg></div>
+      <div class="project selected" data-project-card="nullwave">
+        <div class="project-title"><svg class="icon"><use href="#i-folder"/></svg><button data-project="nullwave">CodexWorkbench</button></div>
+        <div class="project-path">~/work/CodexWorkbench</div>
+        <button class="nav-item project-sub" data-action="files"><svg class="icon"><use href="#i-file"/></svg>文件</button>
+        <button class="nav-item project-sub active" data-project="nullwave"><svg class="icon"><use href="#i-clock"/></svg>定时任务<span class="count" id="nullwaveCount">4</span></button>
+        <button class="nav-item project-sub" data-action="session"><span class="session-dot"></span>工作台界面优化</button>
+      </div>
+      <div class="project" data-project-card="website">
+        <div class="project-title"><svg class="icon"><use href="#i-folder"/></svg><button data-project="website">nullwave-site</button></div>
+        <div class="project-path">~/work/nullwave-site</div>
+        <button class="nav-item project-sub" data-project="website"><svg class="icon"><use href="#i-clock"/></svg>定时任务<span class="count" id="websiteCount">2</span></button>
+      </div>
+      <div class="side-bottom">
+        <div class="row"><span class="local-dot"></span>本机调度已就绪</div>
+        <p>应用保持运行且 Mac 唤醒时执行。<br>退出应用后，计划会保留。</p>
+      </div>
+    </aside>
+
+    <section class="workspace">
+      <div class="workspace-head">
+        <div class="row breadcrumb"><svg class="icon"><use href="#i-folder"/></svg><span id="scopeName">CodexWorkbench</span><svg class="icon"><use href="#i-right"/></svg><span>定时任务</span><select id="mobileProject" aria-label="选择项目范围" hidden><option value="nullwave">CodexWorkbench</option><option value="website">nullwave-site</option><option value="all">全部项目</option></select></div>
+        <div class="page-title">
+          <div><h1>定时任务</h1><p id="pageSummary">让重复的项目工作，按时开始。</p></div>
+          <button class="btn primary" id="newTask"><svg class="icon"><use href="#i-plus"/></svg>新建任务</button>
+        </div>
+        <nav class="scope-tabs" aria-label="定时任务视图">
+          <button class="scope-tab active" data-tab="tasks" aria-current="page">任务<span class="tab-count" id="taskCount">4</span></button>
+          <button class="scope-tab" data-tab="history">运行记录<span class="tab-count" id="historyCount">8</span></button>
+        </nav>
+      </div>
+      <div class="workspace-content">
+        <section class="task-column" aria-label="任务列表">
+          <div class="list-tools">
+            <label class="search-box"><svg class="icon"><use href="#i-search"/></svg><input id="search" type="search" placeholder="搜索任务" aria-label="搜索任务或记录"></label>
+            <select class="filter-select" id="statusFilter" aria-label="筛选任务状态"><option value="all">全部状态</option><option value="enabled">已启用</option><option value="paused">已暂停</option></select>
+          </div>
+          <div class="task-list" id="taskList"></div>
+          <div class="list-foot"><span id="listCount"></span><span id="listFootNote">时间按任务时区显示</span></div>
+        </section>
+        <section class="detail" id="detail" aria-label="任务详情"></section>
+      </div>
+    </section>
+  </main>
+  <footer class="prototype-bar">
+    <span>交互原型</span><span class="quiet">/</span><span>示例时间为 2026 年 12 月 16 日 08:40（北京时间）</span>
+    <span class="spacer"></span><button class="text-btn" id="designNotes">方案说明</button><button class="text-btn" id="resetDemo">重置示例</button>
+  </footer>
+
+  <dialog class="editor" id="taskEditor" aria-labelledby="editorTitle">
+    <header class="dialog-head"><div><h2 id="editorTitle">新建定时任务</h2><p>告诉 Agent 做什么，再安排一个时间。</p></div><button class="icon-btn" data-close="taskEditor" aria-label="关闭任务表单"><svg class="icon"><use href="#i-close"/></svg></button></header>
+    <div class="editor-body">
+      <form class="task-form" id="taskForm">
+        <label class="field"><span>所属项目</span><select id="formProject"><option value="nullwave">CodexWorkbench</option><option value="website">nullwave-site</option></select></label>
+        <label class="field"><span>任务名称</span><input id="formName" placeholder="例如，每日代码审查" required maxlength="60" autocomplete="off"></label>
+        <div class="field"><label for="formPrompt" class="field-label">任务说明</label><textarea id="formPrompt" placeholder="描述要完成的工作、需要关注的内容，以及期望的结果。" required maxlength="8000"></textarea><div class="template-list" aria-label="使用任务模板"><button type="button" data-template="review">代码审查</button><button type="button" data-template="tests">测试巡检</button><button type="button" data-template="weekly">项目周报</button></div></div>
+        <div class="schedule-field">
+          <span class="field-label" id="frequencyLabel">重复</span>
+          <div class="frequency" role="radiogroup" aria-labelledby="frequencyLabel"><button type="button" role="radio" data-frequency="daily" aria-checked="true">每天</button><button type="button" role="radio" data-frequency="weekdays" aria-checked="false" tabindex="-1">工作日</button><button type="button" role="radio" data-frequency="weekly" aria-checked="false" tabindex="-1">每周</button><button type="button" role="radio" data-frequency="once" aria-checked="false" tabindex="-1">仅一次</button></div>
+          <div class="weekdays" id="weekdays" aria-label="选择每周执行日" hidden></div>
+          <label class="field" id="onceDateField" hidden><span>日期</span><input id="formDate" type="date" value="2026-12-17"></label>
+          <div class="field-pair"><label class="field"><span>时间</span><input id="formTime" type="time" value="09:00" required></label><label class="field"><span>时区</span><select id="formZone"><option value="Asia/Shanghai">北京时间</option><option value="America/New_York">纽约时间</option><option value="Europe/London">伦敦时间</option><option value="UTC">协调世界时</option></select></label></div>
+          <div class="error" id="scheduleError" role="status" hidden></div>
+        </div>
+        <details class="execution-settings" id="executionSettings"><summary>执行设置<span id="settingsSummary">Codex · 跟随项目</span><svg class="icon"><use href="#i-chevron"/></svg></summary><div class="settings-inner">
+          <div class="field-pair"><label class="field"><span>Agent</span><select id="formAgent"><option value="Codex">Codex</option><option value="Claude Code">Claude Code</option></select></label><label class="field"><span>模型</span><select id="formModel"><option value="project">跟随项目设置</option value="default">使用 Agent 默认模型</option></select></label></div>
+          <label class="field" id="effortField"><span>推理强度</span><select id="formEffort"><option value="project">跟随项目设置</option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label>
+          <div class="toggle-row"><div class="toggle-copy">每次运行开启新会话<small id="sessionModeHelp">每次执行使用独立上下文，结果按任务归档。</small></div><button class="switch" type="button" role="switch" id="formNewChat" aria-checked="true" aria-label="每次运行开启新会话"></button></div>
+          <label class="field"><span>通知</span><select id="formNotify"><option value="important">仅重要更新</option><option value="always">每次运行结束</option><option value="off">关闭通知</option></select></label>
+          <label class="field"><span>错过执行时间时</span><select id="formMissed"><option value="skip">跳过，等待下次计划</option><option value="catchup">恢复运行后补跑一次</option></select></label>
+          <p class="quiet" style="font-size:10px">同一任务仍在运行时，跳过新的计划执行。</p>
+        </div></details>
+      </form>
+      <aside class="editor-aside" aria-label="计划预览"><div class="preview-label row"><svg class="icon" style="width:15px;height:15px"><use href="#i-calendar"/></svg>下次运行</div><div id="schedulePreview" aria-live="polite"></div><div class="local-explanation"><div class="row"><svg class="icon"><use href="#i-monitor"/></svg>在这台 Mac 上执行</div><p>需要保持 Nullwave 运行和 Mac 唤醒。计划按所选时区执行。</p><p id="missedExplanation">错过时间后跳过本次，等待下次计划。</p></div></aside>
+    </div>
+    <footer class="dialog-footer"><span class="footer-hint">创建后可随时暂停或修改。</span><button class="btn ghost" data-close="taskEditor">取消</button><button class="btn primary" type="submit" form="taskForm" id="saveTask" disabled>创建任务</button></footer>
+  </dialog>
+
+  <dialog class="small-dialog" id="notesDialog" aria-labelledby="notesTitle"><header class="dialog-head"><h2 id="notesTitle">方案说明</h2><button class="icon-btn" data-close="notesDialog" aria-label="关闭方案说明"><svg class="icon"><use href="#i-close"/></svg></button></header><div class="small-body">
+    <h3>从项目开始</h3><p>项目下增加「定时任务」入口，默认查看当前项目。左上「全部定时任务」汇总多个项目。任务和运行记录共用列表与详情布局，查看结果后可以直接打开对应的运行会话。</p>
+    <h3>先描述工作，再安排时间</h3><p>创建表单默认展示任务说明、重复频率、时间和时区。右侧实时显示接下来三次运行。Agent、模型、会话和通知收在执行设置中，默认跟随项目配置。</p>
+    <h3>本机调度的方案假设</h3><p>此方案按本机运行设计。应用退出或 Mac 睡眠期间暂停调度。默认跳过错过的计划，也可选择恢复后补跑一次。同一任务正在运行时跳过新的计划执行。仅一次的任务执行后标为已结束。</p>
+    <h3>结果与通知</h3><p>默认每次开启新会话。关闭后复用该任务专属的会话。重要更新指执行失败或结果需要处理。暂停只影响后续计划，立即运行后保留原有计划。</p>
+    <h3>原型可体验的内容</h3><p>可以切换项目、搜索筛选、使用模板、创建和编辑计划、暂停恢复、模拟运行与停止、查看失败及会话、复制和删除任务。任务保存在当前浏览器。重置示例会恢复初始数据。</p><p>所有运行结果均为演示数据。示例时钟固定在 2026 年 12 月 16 日 08:40（北京），以便比较不同频率与时区。真实调度和 Agent 执行待方案确认后接入。</p>
+  </div><footer class="dialog-footer"><span class="footer-hint">单文件 HTML，可离线打开。</span><button class="btn" data-close="notesDialog">知道了</button></footer></dialog>
+  <dialog class="small-dialog" id="confirmDialog" aria-labelledby="confirmTitle"><header class="dialog-head"><h2 id="confirmTitle"></h2><button class="icon-btn" data-close="confirmDialog" aria-label="关闭确认"><svg class="icon"><use href="#i-close"/></svg></button></header><div class="small-body"><p id="confirmCopy"></p></div><footer class="dialog-footer"><span class="footer-hint"></span><button class="btn ghost" data-close="confirmDialog">取消</button><button class="btn danger" id="confirmAction">删除任务</button></footer></dialog>
+  <dialog class="small-dialog" id="chatDialog" aria-labelledby="chatTitle"><header class="dialog-head"><div><h2 id="chatTitle">运行会话</h2><p id="chatMeta"></p></div><button class="icon-btn" data-close="chatDialog" aria-label="关闭运行会话"><svg class="icon"><use href="#i-close"/></svg></button></header><div class="small-body" id="chatBody"></div><footer class="dialog-footer"><span class="footer-hint">演示会话预览</span><button class="btn" data-close="chatDialog">返回运行记录</button></footer></dialog>
+  <div class="toast" id="toast" role="status"></div>
+
+  <script>
+    const $ = selector => document.querySelector(selector);
+    const $$ = selector => [...document.querySelectorAll(selector)];
+    const icon = name => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+    const escapeHTML = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+    const DEMO_NOW = Date.UTC(2026, 11, 16, 0, 40);
+    const STORAGE_KEY = 'nullwave.schedule-proposal.v1';
+    const projects = { nullwave: { name: 'CodexWorkbench', path: '~/work/CodexWorkbench' }, website: { name: 'nullwave-site', path: '~/work/nullwave-site' } };
+    const zoneNames = { 'Asia/Shanghai': '北京时间', 'America/New_York': '纽约时间', 'Europe/London': '伦敦时间', UTC: '协调世界时' };
+    const dayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    const notifyNames = { important: '仅重要更新', always: '每次运行结束', off: '关闭通知' };
+    const effortNames = { project: '跟随项目', low: '低', medium: '中', high: '高' };
+    const templates = {
+      review: { name: '审查每日代码变更', prompt: '审查过去 24 小时的代码提交和当前未提交的改动。\n重点检查潜在缺陷、错误处理与性能问题。按影响程度列出问题，附上文件位置和修改建议。若没有需要处理的问题，给出简短总结。', frequency: 'daily', time: '09:00', days: [1] },
+      tests: { name: '测试与依赖巡检', prompt: '运行项目现有的测试与静态检查，检查依赖是否存在需要关注的更新。\n汇总失败项、错误原因和建议的下一步，将结果整理为简短报告。', frequency: 'weekdays', time: '10:30', days: [1] },
+      weekly: { name: '整理每周项目周报', prompt: '汇总本周的提交和已完成的工作，整理主要改动、待解决的问题与下周建议。\n按功能组织内容，为每项重要改动附上关联文件或提交。', frequency: 'weekly', time: '17:00', days: [5] }
+    };
+    function sampleRun(id, taskId, date, status, summary, duration = '1 分 24 秒') {
+      return { id, taskId, date, status, summary, duration, trigger: '定时执行' };
+    }
+    function initialData() {
+      const common = { zone: 'Asia/Shanghai', date: '2026-12-17', agent: 'Codex', model: 'project', effort: 'project', newChat: true, notify: 'important', missed: 'skip', enabled: true };
+      const tasks = [
+        { ...common, ...templates.review, id: 'daily-review', project: 'nullwave' },
+        { ...common, ...templates.tests, id: 'test-check', project: 'nullwave' },
+        { ...common, ...templates.weekly, id: 'weekly-report', project: 'nullwave' },
+        { ...common, id: 'docs-update', project: 'nullwave', name: '更新项目文档', prompt: '检查过去一周的功能变更，找出需要同步更新的使用说明和项目文档，整理需要补充的内容。', frequency: 'weekly', days: [1], time: '09:00', enabled: false },
+        { ...common, id: 'site-review', project: 'website', name: '检查网站可访问性', prompt: '检查主要页面的链接、键盘导航和无障碍标签，汇总需要处理的问题与建议。', frequency: 'weekdays', days: [1], time: '11:00' },
+        { ...common, id: 'site-release', project: 'website', name: '整理上线检查清单', prompt: '检查当前项目的发布准备情况，整理测试、内容和配置中尚需确认的事项。', frequency: 'once', days: [], time: '15:00', date: '2026-12-18' }
+      ];
+      const runs = [
+        sampleRun('r1', 'daily-review', Date.UTC(2026, 11, 15, 1), 'success', '发现 2 项值得关注的改进，已整理修改建议。'),
+        sampleRun('r2', 'daily-review', Date.UTC(2026, 11, 14, 1), 'success', '已审查 5 次提交，未发现需要处理的问题。', '58 秒'),
+        sampleRun('r3', 'daily-review', Date.UTC(2026, 11, 13, 1), 'success', '发现 1 项错误处理问题，已附修复建议。', '1 分 12 秒'),
+        sampleRun('r4', 'test-check', Date.UTC(2026, 11, 15, 2, 30), 'failed', '依赖下载失败，无法完成测试。', '32 秒'),
+        sampleRun('r5', 'test-check', Date.UTC(2026, 11, 14, 2, 30), 'success', '测试与静态检查完成，所有检查通过。', '2 分 06 秒'),
+        sampleRun('r6', 'weekly-report', Date.UTC(2026, 11, 11, 9), 'success', '已汇总本周 18 次提交和 4 项功能改动。', '1 分 42 秒'),
+        sampleRun('r7', 'docs-update', Date.UTC(2026, 11, 7, 1), 'success', '已整理 3 处使用说明的更新建议。', '1 分 03 秒'),
+        sampleRun('r8', 'site-review', Date.UTC(2026, 11, 15, 3), 'success', '主要页面检查完成，发现 2 处标签需要补充。', '1 分 17 秒')
+      ];
+      return { tasks, runs };
+    }
+    function readData() {
+      try {
+        const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+        if (saved?.tasks?.every(task => projects[task.project] && zoneNames[task.zone]) && Array.isArray(saved.runs)) {
+          saved.runs = saved.runs.map(run => run.status === 'running' ? { ...run, status: 'cancelled', summary: '演示页面已关闭，本次模拟执行已停止。', duration: '—' } : run);
+          return saved;
+        }
+      } catch { /* A restricted file browser can disable local storage. */ }
+      return initialData();
+    }
+    let data = readData();
+    let scope = 'nullwave';
+    let view = 'tasks';
+    let selectedTaskId = 'daily-review';
+    let selectedRunId = null;
+    let editingId = null;
+    let formFrequency = 'daily';
+    let formDays = [1];
+    let pendingConfirmation = null;
+    let toastTimer;
+    const runTimers = new Map();
+    function persist() {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); }
+      catch { toast('浏览器未允许本地保存，本次修改将在页面关闭后清除。'); }
+    }
+    function toast(message) {
+      clearTimeout(toastTimer);
+      $('#toast').textContent = message;
+      $('#toast').classList.add('visible');
+      toastTimer = setTimeout(() => $('#toast').classList.remove('visible'), 2800);
+    }
+    const dateFormatters = new Map();
+    function localParts(timestamp, zone) {
+      if (!dateFormatters.has(zone)) dateFormatters.set(zone, new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
+      return Object.fromEntries(dateFormatters.get(zone).formatToParts(timestamp).filter(part => part.type !== 'literal').map(part => [part.type, Number(part.value)]));
+    }
+    function zonedTimestamp(year, month, day, hour, minute, zone) {
+      const target = Date.UTC(year, month - 1, day, hour, minute);
+      let result = target;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const part = localParts(result, zone);
+        result += target - Date.UTC(part.year, part.month - 1, part.day, part.hour, part.minute);
+      }
+      const part = localParts(result, zone);
+      return part.year === year && part.month === month && part.day === day && part.hour === hour && part.minute === minute ? result : null;
+    }
+    function occurrences(task, limit = 3) {
+      if (!task.time || !/^\d{2}:\d{2}$/.test(task.time)) return [];
+      const [hour, minute] = task.time.split(':').map(Number);
+      if (hour > 23 || minute > 59) return [];
+      if (task.frequency === 'once') {
+        if (!task.date) return [];
+        const [year, month, day] = task.date.split('-').map(Number);
+        const timestamp = zonedTimestamp(year, month, day, hour, minute, task.zone);
+        return timestamp !== null && timestamp > DEMO_NOW ? [timestamp] : [];
+      }
+      const today = localParts(DEMO_NOW, task.zone);
+      const result = [];
+      for (let offset = 0; offset < 28 && result.length < limit; offset++) {
+        const date = new Date(Date.UTC(today.year, today.month - 1, today.day + offset));
+        const day = date.getUTCDay();
+        if (task.frequency === 'weekdays' && (day === 0 || day === 6)) continue;
+        if (task.frequency === 'weekly' && !task.days.includes(day)) continue;
+        const timestamp = zonedTimestamp(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate(), hour, minute, task.zone);
+        if (timestamp !== null && timestamp > DEMO_NOW) result.push(timestamp);
+      }
+      return result;
+    }
+    function timeText(timestamp, zone) {
+      return new Intl.DateTimeFormat('zh-CN', { timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(timestamp);
+    }
+    function dateText(timestamp, zone, long = false) {
+      const part = localParts(timestamp, zone);
+      const weekday = new Date(Date.UTC(part.year, part.month - 1, part.day)).getUTCDay();
+      return `${long ? part.year + ' 年 ' : ''}${part.month} 月 ${part.day} 日 ${dayNames[weekday]}`;
+    }
+    function relativeDay(timestamp, zone) {
+      const part = localParts(timestamp, zone);
+      const today = localParts(DEMO_NOW, zone);
+      const distance = (Date.UTC(part.year, part.month - 1, part.day) - Date.UTC(today.year, today.month - 1, today.day)) / 86400000;
+      return distance === 0 ? '今天' : distance === 1 ? '明天' : `${part.month} 月 ${part.day} 日`;
+    }
+    function scheduleText(task) {
+      const names = { daily: '每天', weekdays: '周一至周五', weekly: '每周', once: '仅一次' };
+      let label = names[task.frequency];
+      if (task.frequency === 'weekly') label = task.days.length ? [...task.days].sort((a, b) => (a || 7) - (b || 7)).map(day => dayNames[day]).join('、') : '选择执行日';
+      if (task.frequency === 'once') label = task.date ? task.date.replaceAll('-', '/') : '选择日期';
+      return `${label} ${task.time || '—'}`;
+    }
+    const taskById = id => data.tasks.find(task => task.id === id);
+    const taskRuns = id => data.runs.filter(run => run.taskId === id).sort((a, b) => b.date - a.date);
+    const runningRun = id => taskRuns(id).find(run => run.status === 'running');
+    const taskFinished = task => task.frequency === 'once' && taskRuns(task.id).some(run => run.trigger === '定时执行' && ['success', 'failed'].includes(run.status));
+    function statusMarkup(status, label) {
+      const names = { success: '已完成', failed: '执行失败', running: '运行中', paused: '已暂停', enabled: '已启用', cancelled: '已停止', completed: '已结束' };
+      const symbols = { success: 'check', failed: 'alert', running: 'clock', paused: 'pause', cancelled: 'stop', completed: 'check' };
+      return `<span class="status ${status}">${symbols[status] ? icon(symbols[status]) : '<span class="status-dot"></span>'}${escapeHTML(label || names[status])}</span>`;
+    }
+    function scopedTasks() { return data.tasks.filter(task => scope === 'all' || task.project === scope); }
+    function visibleTasks() {
+      const query = $('#search').value.toLocaleLowerCase().trim();
+      return scopedTasks().filter(task => `${task.name} ${task.prompt} ${projects[task.project].name}`.toLocaleLowerCase().includes(query)).filter(task => $('#statusFilter').value === 'all' || ($('#statusFilter').value === 'enabled' ? task.enabled && !taskFinished(task) : !task.enabled));
+    }
+    function visibleRuns() {
+      const ids = new Set(scopedTasks().map(task => task.id));
+      const query = $('#search').value.toLocaleLowerCase().trim();
+      return data.runs.filter(run => ids.has(run.taskId)).filter(run => `${taskById(run.taskId)?.name} ${run.summary}`.toLocaleLowerCase().includes(query)).filter(run => $('#statusFilter').value === 'all' || run.status === $('#statusFilter').value).sort((a, b) => b.date - a.date);
+    }
+    function render() {
+      $('#scopeName').textContent = scope === 'all' ? '全部项目' : projects[scope].name;
+      $('#mobileProject').value = scope;
+      $('#allProjects').classList.toggle('active', scope === 'all');
+      $$('[data-project-card]').forEach(card => card.classList.toggle('selected', card.dataset.projectCard === scope));
+      $$('.project-sub[data-project]').forEach(button => button.classList.toggle('active', button.dataset.project === scope));
+      $('#allCount').textContent = data.tasks.length;
+      Object.keys(projects).forEach(id => $(`#${id}Count`).textContent = data.tasks.filter(task => task.project === id).length);
+      const enabled = scopedTasks().filter(task => task.enabled && !taskFinished(task)).length;
+      $('#pageSummary').textContent = enabled ? `${enabled} 个任务已启用，按各自计划在本机执行。` : '安排下一项重复的项目工作。';
+      $('#taskCount').textContent = scopedTasks().length;
+      $('#historyCount').textContent = data.runs.filter(run => scopedTasks().some(task => task.id === run.taskId)).length;
+      $$('[data-tab]').forEach(button => {
+        button.classList.toggle('active', button.dataset.tab === view);
+        if (button.dataset.tab === view) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
+      });
+      if (view === 'tasks') renderTaskList(); else renderRunList();
+    }
+    function renderTaskList() {
+      const tasks = visibleTasks();
+      if (!tasks.some(task => task.id === selectedTaskId)) selectedTaskId = tasks[0]?.id;
+      $('#taskList').innerHTML = tasks.length ? tasks.map(task => {
+        const run = taskRuns(task.id)[0];
+        const status = runningRun(task.id) ? 'running' : taskFinished(task) ? 'completed' : !task.enabled ? 'paused' : run?.status === 'failed' ? 'failed' : 'enabled';
+        const next = task.enabled && !taskFinished(task) ? occurrences(task)[0] : null;
+        return `<button class="task-card ${selectedTaskId === task.id ? 'selected' : ''}" data-task="${escapeHTML(task.id)}" aria-pressed="${selectedTaskId === task.id}"><div class="row spread"><h3>${escapeHTML(task.name)}</h3></div>${scope === 'all' ? `<div class="task-project">${escapeHTML(projects[task.project].name)}</div>` : ''}<p>${escapeHTML(scheduleText(task))} · ${escapeHTML(zoneNames[task.zone])}</p><div class="task-bottom"><span class="task-time">${next ? `下次 <b>${relativeDay(next, task.zone)} ${timeText(next, task.zone)}</b>` : taskFinished(task) ? '计划已结束' : '恢复后继续执行'}</span>${statusMarkup(status)}</div></button>`;
+      }).join('') : emptyMarkup('clock', scopedTasks().length ? '没有匹配的任务' : '安排这个项目的第一个任务', scopedTasks().length ? '调整关键词或状态筛选后重试。' : '每天审查代码，或每周整理项目进展。', scopedTasks().length ? '' : '<button class="btn" data-action="new">新建任务</button>');
+      $('#listCount').textContent = `${tasks.length} 个任务`;
+      $('#detail').innerHTML = tasks.length ? taskDetail(taskById(selectedTaskId)) : emptyMarkup('calendar', '按计划推进项目', '选择一个任务，查看计划和运行结果。');
+    }
+    function emptyMarkup(symbol, title, description, action = '') { return `<div class="empty">${icon(symbol)}<h3>${title}</h3><p>${description}</p>${action}</div>`; }
+    function taskDetail(task) {
+      const next = task.enabled && !taskFinished(task) ? occurrences(task) : [];
+      const runs = taskRuns(task.id);
+      const running = runningRun(task.id);
+      const status = running ? 'running' : taskFinished(task) ? 'completed' : task.enabled ? 'enabled' : 'paused';
+      const nextBlock = next.length ? `<div class="next-clock">${icon('clock')}</div><div class="next-info"><div class="next-label">下次运行</div><div class="next-time"><small>${relativeDay(next[0], task.zone)}</small>${timeText(next[0], task.zone)}</div><div class="next-zone">${dateText(next[0], task.zone, true)} · ${zoneNames[task.zone]}</div></div>` : `<div class="next-clock">${icon(taskFinished(task) ? 'check' : 'pause')}</div><div class="next-info"><div class="next-label">${taskFinished(task) ? '仅一次的计划已结束' : '任务已暂停'}</div><div style="margin-top:4px;font-size:13px">${taskFinished(task) ? '可以查看记录或再次手动运行。' : '恢复后，从下一个计划时间继续。'}</div><div class="next-zone">${escapeHTML(scheduleText(task))} · ${zoneNames[task.zone]}</div></div>`;
+      return `<div class="detail-project">${escapeHTML(projects[task.project].name)}</div><div class="row detail-top"><div class="grow"><h2>${escapeHTML(task.name)}</h2><div class="detail-sub">${escapeHTML(scheduleText(task))} · ${zoneNames[task.zone]}</div></div>${statusMarkup(status)}</div>
+        <div class="detail-actions"><button class="btn" data-action="${running ? 'stop' : 'run'}" data-id="${task.id}">${icon(running ? 'stop' : 'play')}${running ? '停止运行' : '立即运行'}</button>${taskFinished(task) ? '' : `<button class="btn ghost" data-action="pause" data-id="${task.id}">${icon(task.enabled ? 'pause' : 'play')}${task.enabled ? '暂停' : '恢复'}</button>`}<button class="btn ghost" data-action="edit" data-id="${task.id}">${icon('edit')}编辑</button><div class="menu-wrap"><button class="icon-btn" data-action="more" aria-label="更多任务操作" aria-expanded="false">${icon('more')}</button><div class="menu" id="taskMenu" hidden><button data-action="duplicate" data-id="${task.id}">复制任务</button><button class="delete" data-action="delete" data-id="${task.id}">删除任务…</button></div></div></div>
+        <div class="next-block">${nextBlock}</div>${next.length > 1 ? `<div class="upcoming"><span>之后</span>${next.slice(1).map(date => `<strong>${dateText(date, task.zone)} ${timeText(date, task.zone)}</strong>`).join('')}</div>` : ''}
+        <section class="detail-section"><div class="section-heading"><h3>任务说明</h3></div><p class="prompt-copy">${escapeHTML(task.prompt)}</p></section>
+        <section class="detail-section"><div class="section-heading"><h3>执行设置</h3></div><div class="config-grid"><div class="config-item"><span>Agent / 模型</span><b>${escapeHTML(task.agent)} / ${task.model === 'project' ? '跟随项目' : 'Agent 默认'}</b></div><div class="config-item"><span>运行会话</span><b>${task.newChat ? '每次开启新会话' : '复用任务专属会话'}</b></div>${task.agent === 'Codex' ? `<div class="config-item"><span>推理强度</span><b>${effortNames[task.effort]}</b></div>` : ''}<div class="config-item"><span>通知</span><b>${notifyNames[task.notify]}</b></div><div class="config-item"><span>错过计划时</span><b>${task.missed === 'skip' ? '跳过，等待下次计划' : '恢复后补跑一次'}</b></div></div></section>
+        <section class="detail-section"><div class="section-heading"><h3>最近运行</h3>${runs.length ? `<button class="text-btn" data-action="task-history" data-id="${task.id}">全部记录</button>` : ''}</div>${runs[0]?.status === 'failed' ? `<div class="failure-note">${escapeHTML(runs[0].summary)}<br>检查网络连接后，可立即运行重试。</div>` : ''}${runs.length ? runs.slice(0, 3).map(run => recentRunMarkup(run, task)).join('') : '<p class="quiet" style="font-size:11px">还没有运行记录。可以先立即运行一次。</p>'}</section>`;
+    }
+    function recentRunMarkup(run, task) {
+      return `<button class="recent-run" data-action="record" data-id="${run.id}"><span class="run-check ${run.status}">${icon(run.status === 'success' ? 'check' : run.status === 'failed' ? 'alert' : run.status === 'running' ? 'clock' : 'stop')}</span><span class="recent-copy"><b>${dateText(run.date, task.zone)} ${timeText(run.date, task.zone)}</b><small>${escapeHTML(run.trigger)} · ${run.status === 'running' ? '正在处理项目内容' : run.status === 'failed' ? '执行失败' : run.status === 'cancelled' ? '已停止' : '已完成'}</small></span><small>${escapeHTML(run.duration)}</small>${icon('right')}</button>`;
+    }
+    function renderRunList() {
+      const runs = visibleRuns();
+      if (!runs.some(run => run.id === selectedRunId)) selectedRunId = runs[0]?.id;
+      $('#taskList').innerHTML = runs.length ? runs.map(run => {
+        const task = taskById(run.taskId);
+        return `<button class="task-card ${selectedRunId === run.id ? 'selected' : ''}" data-run="${run.id}" aria-pressed="${selectedRunId === run.id}"><h3>${escapeHTML(task.name)}</h3><p>${escapeHTML(run.summary)}</p><div class="task-bottom"><span class="task-time">${dateText(run.date, task.zone)} <b>${timeText(run.date, task.zone)}</b></span>${statusMarkup(run.status)}</div></button>`;
+      }).join('') : emptyMarkup('history', '还没有匹配的运行记录', '执行任务后，可以在这里查看结果。');
+      $('#listCount').textContent = `${runs.length} 条记录`;
+      $('#detail').innerHTML = runs.length ? runDetail(data.runs.find(run => run.id === selectedRunId)) : emptyMarkup('history', '每次运行都有记录', '查看执行结果、错误原因和对应会话。');
+    }
+    function resultMarkup(run, task) {
+      if (run.status === 'running') return '<p class="result-copy">正在读取项目上下文，整理需要处理的内容。\n运行结束后，这里会显示结果摘要。</p>';
+      if (run.status === 'cancelled') return `<p class="result-copy">${escapeHTML(run.summary)}\n后续计划将按任务设置继续。</p>`;
+      if (run.status === 'failed') return '<div class="failure-note">依赖下载失败，无法完成测试。</div><p class="result-copy">连接依赖服务时请求超时。本次测试尚未开始。\n请检查网络连接与依赖源是否可用，然后重新运行。</p>';
+      if (task.id === 'daily-review' && (run.id === 'r1' || run.trigger === '手动执行')) return '<div class="result-copy"><strong>已审查 8 次提交及当前工作区改动。</strong>\n\n发现 2 项值得关注的改进\n• 异步文件预览需要核对当前选择，避免过期结果覆盖。\n• Git 输出超出上限时，应保留清晰的错误提示。\n\n已为每项问题整理文件位置、影响范围与修改建议。</div><div class="result-files"><span class="file-pill">mac/FilePreviewPanel.swift</span><span class="file-pill">src/git.rs</span></div>';
+      return `<p class="result-copy">${escapeHTML(run.summary)}\n\n已根据任务说明整理结果与建议，完整内容可在本次运行会话中查看。</p>`;
+    }
+    function runDetail(run) {
+      const task = taskById(run.taskId);
+      return `<div class="detail-project">${escapeHTML(projects[task.project].name)}</div><h2>${escapeHTML(task.name)}</h2><div class="record-heading">${statusMarkup(run.status)}<span class="record-meta">${dateText(run.date, task.zone, true)} ${timeText(run.date, task.zone)}</span></div><div class="config-grid"><div class="config-item"><span>触发方式</span><b>${escapeHTML(run.trigger)}</b></div><div class="config-item"><span>耗时</span><b>${escapeHTML(run.duration)}</b></div><div class="config-item"><span>Agent</span><b>${escapeHTML(run.agent || task.agent)}</b></div><div class="config-item"><span>时区</span><b>${zoneNames[task.zone]}</b></div></div><div class="detail-actions"><button class="btn" data-action="chat" data-id="${run.id}">${icon('chat')}查看会话</button><button class="btn ghost" data-action="${runningRun(task.id) ? 'stop' : 'run'}" data-id="${task.id}">${icon(runningRun(task.id) ? 'stop' : 'play')}${runningRun(task.id) ? '停止运行' : '再次运行'}</button><button class="btn ghost" data-action="back-task" data-id="${task.id}">查看任务</button></div><section class="detail-section"><div class="section-heading"><h3>运行结果</h3></div>${resultMarkup(run, task)}</section><section class="detail-section"><div class="section-heading"><h3>执行过程</h3><span class="quiet" style="font-size:10px">示例记录</span></div><div class="log"><div><time>${timeText(run.date, task.zone)}</time><span>任务已开始 · ${escapeHTML(run.trigger)}</span></div><div><time>${timeText(run.date + 1000, task.zone)}</time><span>已读取项目上下文</span></div><div><time>${timeText(run.date + 25000, task.zone)}</time><span>${run.status === 'failed' ? '依赖服务连接超时' : run.status === 'running' ? '正在执行任务说明' : run.status === 'cancelled' ? '已停止本次运行' : '已生成结果摘要'}</span></div></div></section>`;
+    }
+    function setView(next, preserveSearch = false) {
+      view = next;
+      if (!preserveSearch) $('#search').value = '';
+      $('#search').placeholder = view === 'tasks' ? '搜索任务' : '搜索运行记录';
+      $('#statusFilter').innerHTML = view === 'tasks' ? '<option value="all">全部状态</option><option value="enabled">已启用</option><option value="paused">已暂停</option>' : '<option value="all">全部结果</option><option value="success">已完成</option><option value="failed">执行失败</option><option value="running">运行中</option><option value="cancelled">已停止</option>';
+      render();
+    }
+    function setScope(next) { scope = next; selectedRunId = null; setView('tasks'); }
+    function readForm() {
+      return { project: $('#formProject').value, name: $('#formName').value.trim(), prompt: $('#formPrompt').value.trim(), frequency: formFrequency, days: [...formDays], time: $('#formTime').value, zone: $('#formZone').value, date: $('#formDate').value, agent: $('#formAgent').value, model: $('#formModel').value, effort: $('#formEffort').value, newChat: $('#formNewChat').getAttribute('aria-checked') === 'true', notify: $('#formNotify').value, missed: $('#formMissed').value };
+    }
+    function setFrequency(frequency) {
+      formFrequency = frequency;
+      $$('[data-frequency]').forEach(button => {
+        const selected = button.dataset.frequency === frequency;
+        button.setAttribute('aria-checked', String(selected));
+        button.tabIndex = selected ? 0 : -1;
+      });
+      $('#weekdays').hidden = frequency !== 'weekly';
+      $('#onceDateField').hidden = frequency !== 'once';
+      $('#formDate').disabled = frequency !== 'once';
+      $('#formDate').required = frequency === 'once';
+      renderWeekdays();
+      updatePreview();
+    }
+    function renderWeekdays() {
+      $('#weekdays').innerHTML = [1, 2, 3, 4, 5, 6, 0].map(day => `<button type="button" data-day="${day}" aria-pressed="${formDays.includes(day)}" aria-label="${dayNames[day]}">${dayNames[day].slice(1)}</button>`).join('');
+    }
+    function updatePreview() {
+      const task = readForm();
+      const dates = occurrences(task);
+      let error = '';
+      if (!task.time) error = '请选择执行时间。';
+      else if (task.frequency === 'weekly' && !task.days.length) error = '请至少选择一个执行日。';
+      else if (!dates.length) error = '请选择示例当前时间之后的有效日期和时间。';
+      $('#scheduleError').textContent = error;
+      $('#scheduleError').hidden = !error;
+      $('#saveTask').disabled = Boolean(error || !task.name || !task.prompt);
+      $('#schedulePreview').innerHTML = dates.length ? `<div class="preview-date">${dateText(dates[0], task.zone)}</div><div class="preview-time">${timeText(dates[0], task.zone)}</div><div class="preview-zone">${zoneNames[task.zone]} · ${escapeHTML(task.zone)}</div><div class="preview-schedule">${escapeHTML(scheduleText(task))}</div>${dates.slice(1).map(date => `<div class="preview-occurrence"><span>${dateText(date, task.zone)}</span><span>${timeText(date, task.zone)}</span></div>`).join('')}` : '<p class="muted" style="font-size:12px;margin-top:16px">完成时间设置后，显示下次运行。</p>';
+      $('#settingsSummary').textContent = `${task.agent} · ${task.model === 'project' ? '跟随项目' : '默认模型'}`;
+      $('#effortField').hidden = task.agent !== 'Codex';
+      $('#sessionModeHelp').textContent = task.newChat ? '每次执行使用独立上下文，结果按任务归档。' : '后续执行复用该任务的专属会话。';
+      $('#missedExplanation').textContent = task.missed === 'skip' ? '错过时间后跳过本次，等待下次计划。' : '恢复运行后补跑一次，多次错过合并为一次。';
+      const today = localParts(DEMO_NOW, task.zone);
+      $('#formDate').min = `${today.year}-${String(today.month).padStart(2, '0')}-${String(today.day).padStart(2, '0')}`;
+    }
+    function openEditor(id = null, duplicate = false) {
+      const task = id ? taskById(id) : null;
+      editingId = duplicate ? null : id;
+      const defaults = { project: scope === 'all' ? 'nullwave' : scope, name: '', prompt: '', frequency: 'daily', days: [1], time: '09:00', date: '2026-12-17', zone: 'Asia/Shanghai', agent: 'Codex', model: 'project', effort: 'project', newChat: true, notify: 'important', missed: 'skip' };
+      const values = task ? { ...task, name: task.name + (duplicate ? '（副本）' : '') } : defaults;
+      const fields = { Project: 'project', Name: 'name', Prompt: 'prompt', Time: 'time', Date: 'date', Zone: 'zone', Agent: 'agent', Model: 'model', Effort: 'effort', Notify: 'notify', Missed: 'missed' };
+      Object.entries(fields).forEach(([element, key]) => $(`#form${element}`).value = values[key]);
+      formDays = [...values.days];
+      $('#formNewChat').setAttribute('aria-checked', String(values.newChat));
+      $('#executionSettings').open = false;
+      $('#editorTitle').textContent = editingId ? '编辑定时任务' : duplicate ? '复制定时任务' : '新建定时任务';
+      $('#saveTask').textContent = editingId ? '保存修改' : '创建任务';
+      setFrequency(values.frequency);
+      $('#taskEditor').showModal();
+      $('#formName').focus();
+    }
+    function saveTask(event) {
+      event.preventDefault();
+      updatePreview();
+      if ($('#saveTask').disabled) return;
+      const values = readForm();
+      if (editingId) Object.assign(taskById(editingId), values);
+      else data.tasks.push({ ...values, id: `task-${Date.now()}`, enabled: true });
+      const task = editingId ? taskById(editingId) : data.tasks.at(-1);
+      selectedTaskId = task.id;
+      if (scope !== 'all') scope = task.project;
+      persist();
+      $('#taskEditor').close();
+      $('#search').value = '';
+      setView('tasks');
+      toast(editingId ? '任务已更新，下次执行时间已重新计算。' : '定时任务已创建。');
+    }
+    function runTask(id) {
+      const task = taskById(id);
+      if (!task || runningRun(id)) return;
+      const runId = `run-${Date.now()}`;
+      const run = { id: runId, taskId: id, date: DEMO_NOW, status: 'running', duration: '进行中', trigger: '手动执行', summary: '正在读取项目上下文…', agent: task.agent };
+      data.runs.unshift(run);
+      persist();
+      render();
+      toast('已开始模拟运行，原有计划继续保留。');
+      runTimers.set(runId, setTimeout(() => {
+        const current = data.runs.find(item => item.id === runId);
+        if (!current || current.status !== 'running') return;
+        Object.assign(current, { status: 'success', duration: '1 分 24 秒', summary: task.id === 'daily-review' ? '发现 2 项值得关注的改进，已整理修改建议。' : '任务已完成，已整理结果与建议。' });
+        runTimers.delete(runId);
+        persist();
+        render();
+        toast(`「${task.name}」模拟运行完成。`);
+      }, 4500));
+    }
+    function stopTask(id) {
+      const run = runningRun(id);
+      if (!run) return;
+      clearTimeout(runTimers.get(run.id));
+      runTimers.delete(run.id);
+      Object.assign(run, { status: 'cancelled', duration: '已停止', summary: '你已停止本次运行。' });
+      persist(); render(); toast('本次模拟运行已停止。');
+    }
+    function confirmAction(title, copy, buttonText, action) {
+      $('#confirmTitle').textContent = title;
+      $('#confirmCopy').textContent = copy;
+      $('#confirmAction').textContent = buttonText;
+      pendingConfirmation = action;
+      $('#confirmDialog').showModal();
+    }
+    function openRecord(id) {
+      selectedRunId = id;
+      setView('history');
+    }
+    function openChat(id) {
+      const run = data.runs.find(item => item.id === id);
+      const task = taskById(run.taskId);
+      $('#chatTitle').textContent = task.name;
+      $('#chatMeta').textContent = `${projects[task.project].name} · ${dateText(run.date, task.zone)} ${timeText(run.date, task.zone)} · ${run.agent || task.agent}`;
+      $('#chatBody').innerHTML = `<div class="chat-prompt">${escapeHTML(task.prompt)}</div><div class="chat-agent">${escapeHTML(run.agent || task.agent)}</div>${resultMarkup(run, task)}`;
+      $('#chatDialog').showModal();
+    }
+
+    $('#newTask').addEventListener('click', () => openEditor());
+    $('#allProjects').addEventListener('click', () => setScope('all'));
+    $$('[data-project]').forEach(button => button.addEventListener('click', () => setScope(button.dataset.project)));
+    $('#mobileProject').addEventListener('change', event => setScope(event.target.value));
+    $$('[data-tab]').forEach(button => button.addEventListener('click', () => setView(button.dataset.tab)));
+    $('#search').addEventListener('input', render);
+    $('#statusFilter').addEventListener('change', render);
+    $('#taskList').addEventListener('click', event => {
+      const task = event.target.closest('[data-task]');
+      const run = event.target.closest('[data-run]');
+      if (task) { selectedTaskId = task.dataset.task; render(); }
+      if (run) { selectedRunId = run.dataset.run; render(); }
+    });
+    document.addEventListener('click', event => {
+      const close = event.target.closest('[data-close]');
+      if (close) document.getElementById(close.dataset.close).close();
+      const button = event.target.closest('[data-action]');
+      if (!button) {
+        if (!event.target.closest('.menu-wrap')) { const menu = $('#taskMenu'); if (menu) menu.hidden = true; }
+        return;
+      }
+      const action = button.dataset.action;
+      const id = button.dataset.id;
+      const task = taskById(id);
+      if (action === 'new') openEditor();
+      if (action === 'edit') openEditor(id);
+      if (action === 'duplicate') openEditor(id, true);
+      if (action === 'run') runTask(id);
+      if (action === 'stop') stopTask(id);
+      if (action === 'pause') { task.enabled = !task.enabled; persist(); render(); toast(task.enabled ? '任务已恢复，已更新下次运行时间。' : '任务已暂停，后续计划停止触发。'); }
+      if (action === 'more') { $('#taskMenu').hidden = !$('#taskMenu').hidden; button.setAttribute('aria-expanded', String(!$('#taskMenu').hidden)); }
+      if (action === 'record') openRecord(id);
+      if (action === 'chat') openChat(id);
+      if (action === 'task-history') { setView('history'); $('#search').value = task.name; render(); }
+      if (action === 'back-task') { selectedTaskId = id; setView('tasks'); }
+      if (action === 'delete') confirmAction('删除这个定时任务？', `「${task.name}」的计划和演示运行记录将被移除。`, '删除任务', () => {
+        const run = runningRun(id); if (run) { clearTimeout(runTimers.get(run.id)); runTimers.delete(run.id); }
+        data.tasks = data.tasks.filter(item => item.id !== id);
+        data.runs = data.runs.filter(item => item.taskId !== id);
+        persist(); render(); toast('定时任务已删除。');
+      });
+      if (['overview', 'usage', 'files', 'session'].includes(action)) { $('#notesDialog').showModal(); }
+    });
+    $('#confirmAction').addEventListener('click', () => { $('#confirmDialog').close(); pendingConfirmation?.(); pendingConfirmation = null; });
+    $('#taskForm').addEventListener('submit', saveTask);
+    $('#taskForm').addEventListener('input', updatePreview);
+    $('#taskForm').addEventListener('change', updatePreview);
+    $('#formNewChat').addEventListener('click', event => { const button = event.currentTarget; button.setAttribute('aria-checked', String(button.getAttribute('aria-checked') !== 'true')); updatePreview(); });
+    $$('[data-frequency]').forEach(button => button.addEventListener('click', () => setFrequency(button.dataset.frequency)));
+    $('.frequency').addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const buttons = $$('[data-frequency]');
+      const index = buttons.findIndex(button => button.dataset.frequency === formFrequency);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+      setFrequency(buttons[next].dataset.frequency); buttons[next].focus();
+    });
+    $('#weekdays').addEventListener('click', event => {
+      const button = event.target.closest('[data-day]');
+      if (!button) return;
+      const day = Number(button.dataset.day);
+      formDays = formDays.includes(day) ? formDays.filter(item => item !== day) : [...formDays, day];
+      button.setAttribute('aria-pressed', String(formDays.includes(day))); updatePreview();
+    });
+    $$('[data-template]').forEach(button => button.addEventListener('click', () => {
+      const template = templates[button.dataset.template];
+      $('#formName').value = template.name; $('#formPrompt').value = template.prompt; $('#formTime').value = template.time;
+      formDays = [...template.days]; setFrequency(template.frequency);
+    }));
+    $('#designNotes').addEventListener('click', () => $('#notesDialog').showModal());
+    $('#resetDemo').addEventListener('click', () => confirmAction('重置演示数据？', '你在此原型中新建的任务和修改将被清除，恢复为初始示例。', '重置示例', () => {
+      runTimers.forEach(timer => clearTimeout(timer)); runTimers.clear(); data = initialData(); persist(); scope = 'nullwave'; selectedTaskId = 'daily-review'; setView('tasks'); toast('已恢复初始示例。');
+    }));
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { const menu = $('#taskMenu'); if (menu) { menu.hidden = true; $('[data-action="more"]')?.setAttribute('aria-expanded', 'false'); } }
+    });
+    const narrowLayout = matchMedia('(max-width: 730px)');
+    function updateProjectPicker() { $('#mobileProject').hidden = !narrowLayout.matches; $('#scopeName').hidden = narrowLayout.matches; }
+    narrowLayout.addEventListener('change', updateProjectPicker);
+    updateProjectPicker();
+    render();
+  </script>
+</body>
+</html>

@@ -200,6 +200,11 @@ final class GitChanges: ObservableObject {
         return parseCommits(data, stride: 4, hasRefs: false)
     }
 
+    static func nestedRepository(_ path: String, in project: URL) async throws -> URL {
+        let data = try await invoke("git-nested", project: project, input: Data(path.utf8))
+        return URL(fileURLWithPath: String(decoding: data, as: UTF8.self), isDirectory: true)
+    }
+
     static func graph(in project: URL) async throws -> [GitCommit] {
         let data = try await invoke("git-graph", project: project)
         return parseCommits(data, stride: 6, hasRefs: true)

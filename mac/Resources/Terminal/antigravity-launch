@@ -2,6 +2,11 @@
 # The title is private to the embedded terminal. Leave the user's visible status line intact.
 exe=$1
 root=$2
+set --
+if [ "${NULLWAVE_ALLOW_ALL_PERMISSIONS:-}" = "1" ]; then
+    set -- --dangerously-skip-permissions
+fi
+unset NULLWAVE_ALLOW_ALL_PERMISSIONS
 export AGY_CLI_OSC94=on
 if [ -x /usr/bin/ruby ] && [ -f "$root/antigravity-title.rb" ] &&
     [ -n "${NULLWAVE_AGY_TOKEN:-}" ] && [ -n "${NULLWAVE_AGY_PROJECT:-}" ] &&
@@ -10,7 +15,7 @@ if [ -x /usr/bin/ruby ] && [ -f "$root/antigravity-title.rb" ] &&
     if [ ! -e "$config" ] || /usr/bin/ruby -rjson -e 'exit(JSON.parse(File.read(ARGV[0])).key?("title") ? 1 : 0)' "$config" 2>/dev/null; then
         NULLWAVE_AGY_SCRIPT=$root/antigravity-title.rb
         export NULLWAVE_AGY_SCRIPT
-        exec "$exe" --settings '{"title":{"type":"command","command":"/usr/bin/ruby \"$NULLWAVE_AGY_SCRIPT\""}}'
+        exec "$exe" "$@" --settings '{"title":{"type":"command","command":"/usr/bin/ruby \"$NULLWAVE_AGY_SCRIPT\""}}'
     fi
 fi
-exec "$exe"
+exec "$exe" "$@"

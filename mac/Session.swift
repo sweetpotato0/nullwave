@@ -135,6 +135,12 @@ struct SessionQueuedSubmission: Identifiable, Equatable {
     let imageCount: Int
 }
 
+struct SessionPendingSteer: Identifiable, Equatable {
+    let id: String
+    let preview: String
+    let imageCount: Int
+}
+
 /// Prepare only the newest substantial replies while their history is being restored.
 @MainActor
 final class HistoryMarkdownWarmup {
@@ -317,8 +323,11 @@ struct SessionActivity: Equatable {
     var output = ""
     var status = ""
     var agentTargets: [AgentThreadTarget] = []
+    var agentStates: [String: String] = [:]
     var fileChanges: [FileChangeReference] = []
     var exitCode: Int? = nil
+    var startedAt: Date?
+    var completedAt: Date?
     var command: CommandExecutionInfo? = nil
     // Only consecutive operations from the same turn may share a disclosure.
     var groupTurn: String?
@@ -342,6 +351,8 @@ struct SessionActivity: Equatable {
         data.kind = kind
         data.groupTurn = turn ?? data.groupTurn
         data.status = status
+        if let timestamp = Self.timestamp(item["startedAtMs"]) { data.startedAt = timestamp }
+        if let timestamp = Self.timestamp(item["completedAtMs"]) { data.completedAt = timestamp }
         let title: String
         switch kind {
         case .commandExecution:
@@ -372,17 +383,20 @@ struct SessionActivity: Equatable {
             data.context = ""
             data.output = ""
         case .subAgentActivity:
-            let kind = item["kind"] as? String ?? "started"
-            title = ["started": "Started", "interacted": "Interacted with", "interrupted": "Interrupted", "completed": "Completed"][kind] ?? kind.capitalized
-            data.status = kind == "started" || kind == "interacted" ? "inProgress" : kind
+            let lifecycle = item["kind"] as? String ?? "started"
+            title = ["started": "正在调用子代理", "interacted": "子代理有新进展",
+                     "interrupted": "子代理已中断", "completed": "子代理已完成"][lifecycle] ?? lifecycle.capitalized
+            data.status = lifecycle == "started" || lifecycle == "interacted" ? "inProgress" : lifecycle
             let id = item["agentThreadId"] as? String ?? ""
             let path = item["agentPath"] as? String ?? ""
             if !id.isEmpty || !path.isEmpty {
                 data.agentTargets = [AgentThreadTarget(id: id, path: path.isEmpty ? id : path)]
+                data.agentStates[id.isEmpty ? path : id] = lifecycle
             }
         case .collabAgentToolCall:
             title = item["tool"] as? String ?? "Agent"
             let states = item["agentsStates"] as? [String: [String: Any]] ?? [:]
+            data.agentStates = states.compactMapValues { $0["status"] as? String }
             var seen = Set<String>()
             let receivers = (item["receiverThreadIds"] as? [String] ?? []) + states.keys.sorted()
             if !receivers.isEmpty {
@@ -420,6 +434,11 @@ struct SessionActivity: Equatable {
             title = status == "inProgress" ? "正在压缩会话上下文" : "压缩会话上下文"
         }
         return SessionMessage(id: key, role: "tool", text: title, activity: data)
+    }
+
+    private static func timestamp(_ value: Any?) -> Date? {
+        guard let milliseconds = value as? NSNumber else { return nil }
+        return Date(timeIntervalSince1970: milliseconds.doubleValue / 1_000)
     }
 }
 
@@ -569,6 +588,7 @@ final class Session: ObservableObject {
     @Published private(set) var lastUsage: SessionUsage?
     private var activeTurnOutputTokens: Int?
     @Published private(set) var queuedSubmissions: [SessionQueuedSubmission] = []
+    @Published private(set) var pendingSteers: [SessionPendingSteer] = []
     private var queueReadRevision = 0
     @Published private(set) var contextWindow: Int?
     @Published private(set) var runningSince: Date?
@@ -649,6 +669,8 @@ final class Session: ObservableObject {
             && (phase == .running || phase == .waiting)
     }
 
+    var canSteer: Bool { canQueue }
+
     var canSubmit: Bool { canSend || canQueue }
 
     var isReadOnly: Bool { threadID != nil && !ownsWriter }
@@ -701,6 +723,20 @@ final class Session: ObservableObject {
     private(set) var lastResumeRequestAtUptime: TimeInterval?
     private(set) var lastResumeResponseAtUptime: TimeInterval?
     private var outgoingMessage: SessionMessage?
+    private struct PendingSteer {
+        let id: String
+        let clientID: String
+        let turnID: String
+        let input: [Object]
+        let message: SessionMessage
+        let preview: String
+        let imageCount: Int
+        var requestInFlight: Bool
+    }
+    private var pendingSteerItems: [PendingSteer] = []
+    private var retrySteerTurnID: String?
+    private var retryBatchByClientID: [String: [String]] = [:]
+    private var pendingMessagesByThread: [String: [PendingSteer]] = [:]
     private var startingTurn = false
     private var stopRequested = false
     private var interruptInFlight = false
@@ -719,6 +755,7 @@ final class Session: ObservableObject {
     var historyDidLoad: (([SessionThread]) -> Void)?
     var threadDidStart: ((String) -> Void)?
     var onOpenCodexTUI: ((String) -> Void)?
+    var mcpOAuthLoginDidComplete: ((String, String?, String?, Bool, String?) -> Void)?
 
     private func markTranscriptChanged(from index: Int) {
         transcriptDirtyFrom = min(transcriptDirtyFrom ?? index, index)
@@ -1021,6 +1058,10 @@ final class Session: ObservableObject {
         let threadDirectory = id.flatMap { id in threads.first(where: { $0.id == id })?.workingDirectory }
             ?? workingDirectory ?? projectURL
         var params: Object = ["cwd": threadDirectory.path]
+        if AgentPermissions.allowAll {
+            params["approvalPolicy"] = "never"
+            params["sandbox"] = "danger-full-access"
+        }
         if id == nil, codexTUIToolRuntime != nil {
             params["dynamicTools"] = CodexTUIToolRuntime.dynamicTools
         }
@@ -1174,6 +1215,8 @@ final class Session: ObservableObject {
 
     private func applySummary(_ summary: SessionThread) {
         threadID = summary.id
+        pendingSteerItems = pendingMessagesByThread.removeValue(forKey: summary.id) ?? []
+        publishPendingSteers()
         workingDirectory = summary.workingDirectory ?? projectURL
         loadApprovalBoundaries(for: summary.id)
         model = summary.model
@@ -1532,6 +1575,12 @@ final class Session: ObservableObject {
         let clientMessageID = UUID().uuidString.lowercased()
         let input = makeTurnInput(text, skills: skills, mentions: mentions, images: images)
         guard !input.isEmpty else { completion("消息内容为空"); return }
+        queueInput(input, clientMessageID: clientMessageID, threadID: threadID, completion: completion)
+    }
+
+    private func queueInput(_ input: [Object], clientMessageID: String, threadID: String,
+                            completion: @escaping (String?) -> Void) {
+        guard canQueue, self.threadID == threadID else { completion("当前会话无法排队消息"); return }
         request("thread/queue/add", [
             "threadId": threadID,
             "clientUserMessageId": clientMessageID,
@@ -1545,6 +1594,140 @@ final class Session: ObservableObject {
                 self.refreshQueuedSubmissions()
             }
             completion(nil)
+        }
+    }
+
+    func steer(_ text: String, skills: [InlineSkill] = [], mentions: [InlineSkill] = [],
+               images: [ComposerImage] = [], completion: @escaping (String?) -> Void) {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canSteer, let threadID, let turnID = activeTurn else {
+            completion("当前会话无法补充消息")
+            return
+        }
+        let input = makeTurnInput(prompt, skills: skills, mentions: mentions, images: images)
+        guard !input.isEmpty else { completion("消息内容为空"); return }
+        let clientID = UUID().uuidString.lowercased()
+        let message = SessionMessage(id: clientID, role: "user", text: prompt,
+                                     images: images.map { .url($0.dataURL) },
+                                     sourceFiles: Array(Set(skills.map(\.path) + mentions.map(\.path))).sorted(),
+                                     imagePaths: images.map { $0.sourceURL?.path ?? $0.name })
+        let preview = Self.pendingInputPreview(input, fallback: prompt)
+        pendingSteerItems.append(PendingSteer(id: clientID, clientID: clientID, turnID: turnID,
+                                              input: input, message: message, preview: preview,
+                                              imageCount: images.count, requestInFlight: true))
+        publishPendingSteers()
+        request("turn/steer", ["threadId": threadID, "expectedTurnId": turnID,
+                                "clientUserMessageId": clientID, "input": input]) { [weak self] result, problem in
+            guard let self, self.threadID == threadID else { completion("会话已切换"); return }
+            guard let index = self.pendingSteerItems.firstIndex(where: { $0.id == clientID }) else {
+                completion(nil)
+                return
+            }
+            self.pendingSteerItems[index].requestInFlight = false
+            if let problem {
+                if Self.isNonSteerableError(problem) {
+                    let pending = self.pendingSteerItems[index]
+                    if self.canQueue {
+                        self.queueInput(pending.input, clientMessageID: pending.clientID, threadID: threadID) { [weak self] queueProblem in
+                            guard let self else { completion(queueProblem ?? "会话已关闭"); return }
+                            if queueProblem == nil { self.removePendingSteers([clientID]) }
+                            else { self.errorMessage = queueProblem }
+                            completion(queueProblem)
+                        }
+                    } else if self.canSend {
+                        self.retrySteerTurnID = turnID
+                        self.errorMessage = nil
+                        self.retryPendingSteersIfPossible()
+                        completion(nil)
+                    } else {
+                        self.retrySteerTurnID = turnID
+                        completion(nil)
+                    }
+                    return
+                }
+                if Self.isNoActiveTurnError(problem) {
+                    self.retrySteerTurnID = turnID
+                    self.errorMessage = nil
+                    self.retryPendingSteersIfPossible()
+                    completion(nil)
+                    return
+                }
+                self.removePendingSteers([clientID])
+                self.errorMessage = problem
+                completion(problem)
+                return
+            }
+            _ = result
+            completion(nil)
+            self.retryPendingSteersIfPossible()
+        }
+    }
+
+    private static func pendingInputPreview(_ input: [Object], fallback: String) -> String {
+        let text = input.compactMap { item -> String? in
+            guard ["text", "input_text"].contains(item["type"] as? String ?? "") else { return nil }
+            return item["text"] as? String
+        }.joined()
+        let references = input.compactMap { item -> String? in
+            guard let type = item["type"] as? String, type == "skill" || type == "mention",
+                  let name = item["name"] as? String else { return nil }
+            return (type == "skill" ? "$" : "@") + name
+        }
+        return ([text.isEmpty ? fallback : text] + references).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    private static func isNonSteerableError(_ message: String) -> Bool {
+        let value = message.lowercased()
+        return value.contains("cannot steer") || value.contains("not steerable")
+            || value.contains("active turn is not steerable")
+    }
+
+    private static func isNoActiveTurnError(_ message: String) -> Bool {
+        let value = message.lowercased()
+        return value.contains("no active turn to steer") || value.contains("expected active turn id")
+    }
+
+    private func publishPendingSteers() {
+        pendingSteers = pendingSteerItems.map {
+            SessionPendingSteer(id: $0.id, preview: $0.preview, imageCount: $0.imageCount)
+        }
+    }
+
+    private func removePendingSteers(_ ids: [String]) {
+        let removed = Set(ids)
+        pendingSteerItems.removeAll { removed.contains($0.id) }
+        for key in Array(retryBatchByClientID.keys) {
+            let remaining = (retryBatchByClientID[key] ?? []).filter { !removed.contains($0) }
+            retryBatchByClientID[key] = remaining.isEmpty ? nil : remaining
+        }
+        publishPendingSteers()
+    }
+
+    func retryPendingSteers() {
+        guard !pendingSteerItems.isEmpty else { return }
+        retrySteerTurnID = pendingSteerItems.first?.turnID
+        retryPendingSteersIfPossible()
+    }
+
+    private func retryPendingSteersIfPossible() {
+        guard let retryTurnID = retrySteerTurnID, canSend,
+              !pendingSteerItems.contains(where: \.requestInFlight),
+              let threadID else { return }
+        let pending = pendingSteerItems.filter { $0.turnID == retryTurnID }
+        guard !pending.isEmpty else {
+            retrySteerTurnID = nil
+            return
+        }
+        retrySteerTurnID = nil
+        let clientID = UUID().uuidString.lowercased()
+        let input = pending.flatMap(\.input)
+        retryBatchByClientID[clientID] = pending.map(\.id)
+        var params: Object = ["threadId": threadID, "clientUserMessageId": clientID, "input": input]
+        applyTurnPermissions(to: &params)
+        start("turn/start", params: params, thread: threadID) { [weak self] in
+            guard let self else { return }
+            self.retryBatchByClientID[clientID] = nil
+            self.errorMessage = "补充消息未能重新提交，请重试。"
         }
     }
 
@@ -1642,9 +1825,13 @@ final class Session: ObservableObject {
         return input
     }
 
-    func send(_ text: String, skills: [InlineSkill] = [], mentions: [InlineSkill] = [], images: [ComposerImage] = []) {
+    func send(_ text: String, skills: [InlineSkill] = [], mentions: [InlineSkill] = [], images: [ComposerImage] = [],
+              completion: @escaping (String?) -> Void = { _ in }) {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canSend, let threadID, !prompt.isEmpty || !images.isEmpty else { return }
+        guard canSend, let threadID, !prompt.isEmpty || !images.isEmpty else {
+            completion("当前会话无法发送消息")
+            return
+        }
         markThreadActivity()
         let userID = UUID().uuidString.lowercased()
         let message = SessionMessage(id: userID, role: "user", text: prompt, images: images.map { .url($0.dataURL) },
@@ -1652,9 +1839,33 @@ final class Session: ObservableObject {
         outgoingMessage = message
         upsert(message)
         let input = makeTurnInput(prompt, skills: skills, mentions: mentions, images: images)
-        let params: Object = ["threadId": threadID, "clientUserMessageId": userID, "input": input]
+        var params: Object = ["threadId": threadID, "clientUserMessageId": userID, "input": input]
+        applyTurnPermissions(to: &params)
         start("turn/start", params: params, thread: threadID) { [weak self] in
-            self?.imageDraft.restore(images)
+            guard let self else { return }
+            if self.outgoingMessage?.id == userID {
+                if let index = self.messageIndex.removeValue(forKey: userID) {
+                    self.messages.remove(at: index)
+                    for row in index..<self.messages.count { self.messageIndex[self.messages[row].id] = row }
+                    self.markTranscriptChanged(from: index)
+                }
+                self.outgoingMessage = nil
+            }
+            self.imageDraft.restore(images)
+        } completion: { problem in
+            completion(problem)
+        }
+    }
+
+    private func applyTurnPermissions(to params: inout Object) {
+        if AgentPermissions.allowAll {
+            params["approvalPolicy"] = "never"
+            params["sandboxPolicy"] = ["type": "dangerFullAccess"]
+        } else {
+            params["approvalPolicy"] = "on-request"
+            params["sandboxPolicy"] = ["type": "workspaceWrite", "writableRoots": [String](),
+                                       "networkAccess": false, "excludeTmpdirEnvVar": false,
+                                       "excludeSlashTmp": false]
         }
     }
 
@@ -1705,7 +1916,8 @@ final class Session: ObservableObject {
         }
     }
 
-    private func start(_ method: String, params: Object, thread threadID: String, onFailure: (() -> Void)? = nil) {
+    private func start(_ method: String, params: Object, thread threadID: String, onFailure: (() -> Void)? = nil,
+                       completion: ((String?) -> Void)? = nil) {
         errorMessage = nil
         startingTurn = true
         runningSince = Date()
@@ -1716,19 +1928,22 @@ final class Session: ObservableObject {
             if let problem {
                 onFailure?()
                 if self.activeTurn == nil { self.fail(problem) } else { self.errorMessage = problem }
+                completion?(problem)
                 return
             }
             guard let turn = result?["turn"] as? Object, let id = turn["id"] as? String else {
                 onFailure?()
                 self.fail("Codex 未返回本次运行的 ID。")
+                completion?("Codex 未返回本次运行的 ID。")
                 return
             }
-            guard !self.finishedTurns.contains(id) else { return }
+            guard !self.finishedTurns.contains(id) else { completion?(nil); return }
             if let status = turn["status"] as? String, ["completed", "interrupted", "failed"].contains(status) {
                 self.notify("turn/completed", ["turn": turn])
             } else {
                 self.beginTurn(id)
             }
+            completion?(nil)
         }
     }
 
@@ -1736,6 +1951,9 @@ final class Session: ObservableObject {
         guard phase == .running || phase == .waiting, !stopRequested else { return }
         reconnectStatus = nil
         flushText()
+        if !pendingSteerItems.isEmpty, let turn = confirmedTurn ?? activeTurn {
+            retrySteerTurnID = turn
+        }
         stopRequested = true
         if let confirmedTurn { interrupt(confirmedTurn) }
     }
@@ -1748,6 +1966,7 @@ final class Session: ObservableObject {
             if let problem {
                 self.interruptInFlight = false
                 self.stopRequested = false
+                self.retrySteerTurnID = nil
                 self.errorMessage = problem
             }
         }
@@ -2120,6 +2339,13 @@ final class Session: ObservableObject {
     }
 
     private func notify(_ method: String, _ params: Object) {
+        if method == "mcpServer/oauthLogin/completed",
+           let name = params["name"] as? String {
+            mcpOAuthLoginDidComplete?(name, params["threadId"] as? String,
+                                      params["loginId"] as? String, params["success"] as? Bool == true,
+                                      params["error"] as? String)
+            return
+        }
         // Hook lifecycle traffic is emitted for each tool and quickly floods the transcript.
         // It is operational metadata, so keep it out of the conversation history.
         if method == "hook/started" || method == "hook/completed" { return }
@@ -2241,6 +2467,7 @@ final class Session: ObservableObject {
                     ? .ready : .waiting
                 if turn?["status"] as? String == "interrupted" { showInterruption(turnID) }
             }
+            retryPendingSteersIfPossible()
         case "item/agentMessage/delta", "item/plan/delta":
             guard let id = params["itemId"] as? String, let delta = params["delta"] as? String else { return }
             reconnectStatus = nil
@@ -2274,6 +2501,10 @@ final class Session: ObservableObject {
             }
         case "item/started", "item/completed":
             if var item = params["item"] as? Object {
+                if let type = item["type"] as? String, SessionActivity.Kind(rawValue: type) != nil {
+                    let key = method == "item/started" ? "startedAtMs" : "completedAtMs"
+                    if item[key] == nil { item[key] = Int64(Date().timeIntervalSince1970 * 1_000) }
+                }
                 // Some operations (notably web searches) only report status via the event.
                 if item["status"] == nil, let type = item["type"] as? String, SessionActivity.Kind(rawValue: type) != nil {
                     item["status"] = method == "item/started" ? "inProgress" : "completed"
@@ -2741,12 +2972,23 @@ final class Session: ObservableObject {
             }
             return
         }
+        let clientID = item["clientId"] as? String
+        if message.role == "user", let clientID {
+            let pendingIDs = retryBatchByClientID[clientID]
+                ?? (pendingSteerItems.contains(where: { $0.clientID == clientID }) ? [clientID] : [])
+            if !pendingIDs.isEmpty {
+                let pending = pendingSteerItems.filter { pendingIDs.contains($0.id) }
+                message.sourceFiles = Array(Set(message.sourceFiles + pending.flatMap { $0.message.sourceFiles })).sorted()
+                if message.imagePaths.isEmpty { message.imagePaths = pending.flatMap { $0.message.imagePaths } }
+                removePendingSteers(pendingIDs)
+            }
+        }
         if message.role == "user", !message.images.isEmpty, message.imagePaths.isEmpty,
            let previous = transcriptMessage(id: key) ?? outgoingMessage, previous.images == message.images {
             message.imagePaths = previous.imagePaths
         }
         if message.role == "user", let sent = outgoingMessage,
-           (item["clientId"] as? String == sent.id || message.text == sent.text),
+           (clientID == sent.id || (clientID == nil && message.text == sent.text)),
            let i = messageIndex.removeValue(forKey: sent.id) {
             messages[i] = message
             messageIndex[key] = i
@@ -2798,6 +3040,13 @@ final class Session: ObservableObject {
     }
 
     private func clearThread(keepingTranscript: Bool = false) {
+        if let currentThread = threadID, !pendingSteerItems.isEmpty {
+            pendingMessagesByThread[currentThread] = pendingSteerItems
+        }
+        pendingSteerItems = []
+        pendingSteers = []
+        retrySteerTurnID = nil
+        retryBatchByClientID = [:]
         reconnectStatus = nil
         readyStatusText = "就绪"
         restoredPreviewID = nil

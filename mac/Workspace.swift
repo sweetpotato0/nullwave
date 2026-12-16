@@ -16,6 +16,7 @@ struct WorkspaceSlot: Identifiable {
     var claude: ClaudeSession? = nil
     var isCodexTUI = false
     var customTitle: String? = nil
+    var scheduledTaskID: UUID? = nil
     fileprivate var createdThreadID: String? = nil
     var tool: WorkbenchTool { claude != nil ? .claude : (terminal?.tool ?? .codex) }
     var isNativeCodex: Bool { claude == nil && (terminal == nil || isCodexTUI) }
@@ -107,6 +108,8 @@ final class Workspace: ObservableObject {
     @Published private var dismissedThreads: Set<String> = []
     @Published private var archivedThreads: Set<String> = []
     private var archivedSessionEntries: [String: SessionThread] = [:]
+    private var assignedThreads: [String: SessionThread] = [:]
+    private var movedThreadIDs: Set<String> = []
     private var pendingArchivedThreadRestore: Set<String> = []
     private var archivedTerminals: [SavedTerminal] = []
     private var historyStamp: CodexHistoryStamp?
@@ -192,7 +195,7 @@ final class Workspace: ObservableObject {
 
     /// A nil list keeps a cold launch from presenting a terminal-only subset.
     var sidebarEntries: [SidebarEntry]? {
-        guard historyIndex != nil || sidebarLoadError != nil else { return nil }
+        guard historyIndex != nil || sidebarLoadError != nil || !assignedThreads.isEmpty else { return nil }
         let live = Dictionary(slots.map { ($0.orderID, $0) }, uniquingKeysWith: { first, _ in first })
         var terminalThreadIDs = Set(slots.compactMap { slot -> String? in
             guard slot.terminal?.tool == .codex else { return nil }
@@ -200,9 +203,12 @@ final class Workspace: ObservableObject {
         })
         terminalThreadIDs.formUnion(archivedTerminals.compactMap(\.codexSessionID))
         return sidebarOrder.compactMap { id in
+            guard !movedThreadIDs.contains(id) else { return nil }
             if let slot = live[id] { return .live(slot) }
             guard !terminalThreadIDs.contains(id) else { return nil }
-            guard !dismissedThreads.contains(id), !archivedThreads.contains(id), let row = historyByID[id] else { return nil }
+            guard !dismissedThreads.contains(id), !archivedThreads.contains(id) else { return nil }
+            if let row = assignedThreads[id] { return .saved(row) }
+            guard let row = historyByID[id] else { return nil }
             return .saved(row)
         }
     }
@@ -211,9 +217,14 @@ final class Workspace: ObservableObject {
     private func replaceHistory(_ rows: [SessionThread]) {
         historyByID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let live = Set(slots.map(\.orderID)).union(retiringSlots.values.map(\.orderID))
-        sidebarOrder.removeAll { historyByID[$0] == nil && !live.contains($0) && !dismissedThreads.contains($0) }
+        sidebarOrder.removeAll {
+            historyByID[$0] == nil && !assignedThreads.keys.contains($0)
+                && !live.contains($0) && !dismissedThreads.contains($0)
+        }
         var known = Set(sidebarOrder)
-        for row in rows where known.insert(row.id).inserted { sidebarOrder.append(row.id) }
+        for row in rows where !movedThreadIDs.contains(row.id) && known.insert(row.id).inserted {
+            sidebarOrder.append(row.id)
+        }
         historyIndex = rows
         let readyToRestore = pendingArchivedThreadRestore.intersection(historyByID.keys)
         for id in readyToRestore {
@@ -225,6 +236,76 @@ final class Workspace: ObservableObject {
     private func addSlot(_ slot: WorkspaceSlot) {
         if !sidebarOrder.contains(slot.orderID) { sidebarOrder.append(slot.orderID) }
         slots.append(slot)
+    }
+
+    func reorderSidebarEntry(_ entryID: String, relativeTo targetID: String, before: Bool) {
+        guard entryID != targetID,
+              let rows = sidebarEntries,
+              let entry = rows.first(where: { $0.id == entryID }),
+              let target = rows.first(where: { $0.id == targetID }) else { return }
+        let movingID = Self.orderID(for: entry)
+        let targetOrderID = Self.orderID(for: target)
+        guard let reordered = Self.reorderedSidebarOrder(sidebarOrder, moving: movingID,
+                                                          relativeTo: targetOrderID, before: before) else { return }
+        sidebarOrder = reordered
+        objectWillChange.send()
+    }
+
+    func moveSidebarEntryToEnd(_ entryID: String) {
+        guard let entry = sidebarEntries?.first(where: { $0.id == entryID }) else { return }
+        let movingID = Self.orderID(for: entry)
+        guard let index = sidebarOrder.firstIndex(of: movingID), index < sidebarOrder.count - 1 else { return }
+        sidebarOrder.remove(at: index)
+        sidebarOrder.append(movingID)
+        objectWillChange.send()
+    }
+
+    func removeSavedThreadForMove(_ id: String) -> SessionThread? {
+        guard !slots.contains(where: { $0.nativeID == id }),
+              let row = assignedThreads[id] ?? historyByID[id] else { return nil }
+        assignedThreads.removeValue(forKey: id)
+        movedThreadIDs.insert(id)
+        sidebarOrder.removeAll { $0 == id }
+        pendingRestore?.threads.removeAll { $0 == id }
+        if pendingRestore?.selectedThread == id { pendingRestore?.selectedThread = nil }
+        objectWillChange.send()
+        return row
+    }
+
+    func acceptMovedThread(_ row: SessionThread, relativeTo targetID: String?, before: Bool) {
+        movedThreadIDs.remove(row.id)
+        dismissedThreads.remove(row.id)
+        archivedThreads.remove(row.id)
+        archivedSessionEntries.removeValue(forKey: row.id)
+        assignedThreads[row.id] = row
+        sidebarOrder.removeAll { $0 == row.id }
+        let targetOrderID = targetID.flatMap { id in
+            sidebarEntries?.first(where: { $0.id == id }).map { Self.orderID(for: $0) }
+        } ?? targetID
+        if let targetOrderID, let target = sidebarOrder.firstIndex(of: targetOrderID) {
+            sidebarOrder.insert(row.id, at: target + (before ? 0 : 1))
+        } else {
+            sidebarOrder.append(row.id)
+        }
+        objectWillChange.send()
+    }
+
+    private static func orderID(for entry: SidebarEntry) -> String {
+        switch entry {
+        case .live(let slot): slot.orderID
+        case .saved(let row): row.id
+        }
+    }
+
+    static func reorderedSidebarOrder(_ order: [String], moving movingID: String,
+                                      relativeTo targetID: String, before: Bool) -> [String]? {
+        guard movingID != targetID, let source = order.firstIndex(of: movingID),
+              order.contains(targetID) else { return nil }
+        var result = order
+        result.remove(at: source)
+        guard let target = result.firstIndex(of: targetID) else { return nil }
+        result.insert(movingID, at: target + (before ? 0 : 1))
+        return result
     }
 
     private static func tabRanks(_ order: [String]) -> [String: Int] {
@@ -283,6 +364,8 @@ final class Workspace: ObservableObject {
                             sidebarOrder: sidebarOrder,
                             historyIndex: historyIndex,
                             historyHome: CodexHistoryStamp.home.path, historyStamp: historyStamp,
+                            assignedThreads: assignedThreads.isEmpty ? nil : assignedThreads.values.sorted { $0.id < $1.id },
+                            movedThreadIDs: movedThreadIDs.isEmpty ? nil : movedThreadIDs.sorted(),
                             dismissedThreads: dismissedThreads.isEmpty ? nil : dismissedThreads.sorted(),
                             archivedThreads: archivedThreads.isEmpty ? nil : archivedThreads.sorted(),
                             archivedSessionEntries: archivedSessionEntries.values.sorted { $0.id < $1.id },
@@ -293,6 +376,9 @@ final class Workspace: ObservableObject {
         guard projectURL?.path == URL(fileURLWithPath: saved.path).standardizedFileURL.resolvingSymlinksInPath().path else { return }
         dismissedThreads = Set(saved.dismissedThreads ?? [])
         archivedThreads = Set(saved.archivedThreads ?? [])
+        assignedThreads = Dictionary((saved.assignedThreads ?? []).map { ($0.id, $0) },
+                                     uniquingKeysWith: { _, newest in newest })
+        movedThreadIDs = Set(saved.movedThreadIDs ?? [])
         archivedSessionEntries = Dictionary((saved.archivedSessionEntries ?? []).map { ($0.id, $0) },
                                             uniquingKeysWith: { _, newest in newest })
         archivedTerminals = saved.archivedTerminals ?? []
@@ -415,6 +501,104 @@ final class Workspace: ObservableObject {
         // Each tab owns its own app-server connection and can open immediately.
         guard projectURL != nil else { return }
         openSlot(target: nil)
+    }
+
+    /// Creates or returns the background conversation slot owned by a scheduled
+    /// task without changing the user's selected conversation.
+    func scheduledTaskSlot(for task: ScheduledTask) -> WorkspaceSlot? {
+        guard let projectURL,
+              projectURL.path == URL(fileURLWithPath: task.projectPath).standardizedFileURL.resolvingSymlinksInPath().path
+        else { return nil }
+
+        if !task.newConversation,
+           let index = slots.firstIndex(where: { $0.scheduledTaskID == task.id }) {
+            let existing = slots[index]
+            if existing.claude != nil, (existing.phase == .failed || existing.phase == .idle) {
+                existing.claude?.close()
+                let session = ClaudeSession(projectURL: projectURL,
+                                            resumeID: task.conversationID ?? existing.claude?.sessionID)
+                slots[index].claude = session
+                slots[index].customTitle = "定时 · " + task.name
+                observers[existing.id] = session.objectWillChange.sink { [weak self] _ in
+                    self?.scheduleUIUpdate()
+                }
+                return slots[index]
+            }
+            if existing.claude == nil, (existing.session.phase == .failed || existing.session.phase == .idle) {
+                let target = task.conversationID.map {
+                    SessionThread(id: $0, title: "定时 · " + task.name, updatedAt: nil, cwd: projectURL.path)
+                }
+                existing.session.openProject(projectURL, destination: target.map(SessionDestination.resume) ?? .newThread)
+            }
+            return existing
+        }
+
+        let title = "定时 · " + task.name
+        switch task.agent {
+        case .codex:
+            let target: SessionThread?
+            if !task.newConversation, let id = task.conversationID {
+                target = SessionThread(id: id, title: title, updatedAt: nil, cwd: projectURL.path)
+            } else {
+                target = nil
+            }
+            openSlot(target: target, select: false)
+            guard let id = slots.last?.id, let index = slots.firstIndex(where: { $0.id == id }) else { return nil }
+            slots[index].customTitle = title
+            slots[index].scheduledTaskID = task.id
+            if let target {
+                slots[index].session.openProject(projectURL, destination: .resume(target))
+            }
+            return slots[index]
+        case .claude:
+            sequence += 1
+            let session = ClaudeSession(projectURL: projectURL,
+                                        resumeID: !task.newConversation ? task.conversationID : nil)
+            let slot = WorkspaceSlot(id: UUID(), session: Session(), target: nil, sequence: sequence,
+                                     claude: session, customTitle: title)
+            addSlot(slot)
+            slots[slots.count - 1].scheduledTaskID = task.id
+            observers[slot.id] = session.objectWillChange.sink { [weak self] _ in self?.scheduleUIUpdate() }
+            return slots.last
+        }
+    }
+
+    func openScheduledConversation(id: String, title: String, agent: ScheduledTaskAgent) {
+        if let existing = slots.first(where: { $0.conversationID == id }) {
+            selectSlot(existing.id)
+            return
+        }
+        guard let projectURL else { return }
+        let name = "定时 · " + title
+        switch agent {
+        case .codex:
+            let target = SessionThread(id: id, title: name, updatedAt: nil, cwd: projectURL.path)
+            openSlot(target: target, select: true)
+        case .claude:
+            sequence += 1
+            let session = ClaudeSession(projectURL: projectURL, resumeID: id)
+            let slot = WorkspaceSlot(id: UUID(), session: Session(), target: nil,
+                                     sequence: sequence, claude: session, customTitle: name)
+            addSlot(slot)
+            observers[slot.id] = session.objectWillChange.sink { [weak self] _ in
+                self?.scheduleUIUpdate()
+            }
+            selectSlot(slot.id)
+        }
+    }
+
+    func releaseScheduledTaskSlot(_ id: UUID) {
+        guard let index = slots.firstIndex(where: { $0.id == id }),
+              slots[index].scheduledTaskID != nil,
+              selectedID != id else { return }
+        let slot = slots.remove(at: index)
+        initialActions[id] = nil
+        observers[id] = nil
+        codexTUITerminalObservers[id] = nil
+        slot.session.close(force: true)
+        slot.claude?.close()
+        refreshHistory()
+        objectWillChange.send()
     }
 
     /// Show the selected native Codex conversation in the official CLI TUI without
@@ -782,7 +966,7 @@ final class Workspace: ObservableObject {
             return
         }
         // Each native slot connects independently, including clicks on a restored index.
-        guard let row = historyByID[id] else { return }
+        guard let row = assignedThreads[id] ?? historyByID[id] else { return }
         if let projectURL, browser.canPromoteHistoryTransport, browser.projectURL == projectURL {
             let connectedBrowser = browser
             openSlot(target: row, using: connectedBrowser)
@@ -879,7 +1063,7 @@ final class Workspace: ObservableObject {
             archive(.live(slot))
             return
         }
-        guard let summary = historyByID[id] else { return }
+        guard let summary = assignedThreads[id] ?? historyByID[id] else { return }
         archive(.saved(summary))
     }
 
@@ -887,6 +1071,8 @@ final class Workspace: ObservableObject {
         archivedSessionEntries.removeValue(forKey: id)
         archivedThreads.remove(id)
         dismissedThreads.remove(id)
+        assignedThreads.removeValue(forKey: id)
+        movedThreadIDs.remove(id)
         historyByID.removeValue(forKey: id)
         sidebarOrder.removeAll { $0 == id }
         pendingRestore?.threads.removeAll { $0 == id }
@@ -908,6 +1094,8 @@ final class Workspace: ObservableObject {
         archivedSessionEntries.removeValue(forKey: id)
         archivedThreads.remove(id)
         dismissedThreads.insert(id)
+        assignedThreads.removeValue(forKey: id)
+        movedThreadIDs.remove(id)
         historyByID.removeValue(forKey: id)
         historyIndex?.removeAll { $0.id == id }
         sidebarOrder.removeAll { $0 == id }

@@ -8,7 +8,7 @@ struct CodexTUIEvent: Equatable {
 
 enum CodexTUIEventPresentation {
     static func isSessionGlobalNotification(_ method: String) -> Bool {
-        ["warning", "deprecationNotice", "configWarning"].contains(method)
+        ["warning", "deprecationNotice", "configWarning", "mcpServer/oauthLogin/completed"].contains(method)
     }
 
     static func event(method: String, params: [String: Any]) -> CodexTUIEvent? {

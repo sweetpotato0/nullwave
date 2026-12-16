@@ -79,6 +79,8 @@ import WebKit
         let userInputResponseURL = project.appendingPathComponent("user-input-response.json")
         let userInputTurnRequestURL = project.appendingPathComponent("user-input-turn-request.json")
         let threadLifecycleRequestsURL = project.appendingPathComponent("thread-lifecycle-requests.jsonl")
+        let mcpRequestsURL = project.appendingPathComponent("mcp-requests.jsonl")
+        let featureRequestsURL = project.appendingPathComponent("feature-requests.jsonl")
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
         try git(project, "init", "--initial-branch=main")
         try git(project, "config", "user.name", "Nullwave test")
@@ -254,8 +256,19 @@ import WebKit
               routedTUICommand == "/theme", nativeOnlyEditor.string.isEmpty else {
             throw Failure(description: "Known slash commands without a native workbench flow should hand off unchanged")
         }
-        print("PASS slash arguments and commands without a workbench flow route to the same-thread Codex CLI")
         work.session.onOpenCodexTUI = nil
+        let unavailableEditor = NativeComposerInput()
+        unavailableEditor.isEditable = true
+        unavailableEditor.string = "/theme"
+        unavailableEditor.setSelectedRange(NSRange(location: (unavailableEditor.string as NSString).length, length: 0))
+        let unavailableCompletion = TerminalSkillCompletion()
+        unavailableCompletion.update(editor: unavailableEditor, session: work.session)
+        guard unavailableCompletion.submitCommand(unavailableEditor.string, session: work.session),
+              unavailableEditor.string == "/theme",
+              unavailableCompletion.notice == "此工作台视图暂时无法切换到 Codex CLI。" else {
+            throw Failure(description: "An unavailable CLI handoff must keep the slash command in the composer")
+        }
+        print("PASS slash commands hand off unchanged when available and remain editable when unavailable")
         let settingsRequestsURL = project.appendingPathComponent("settings-requests.jsonl")
         let configRequestURL = project.appendingPathComponent("config-requests.jsonl")
         func recordedSettingsRequests() throws -> [[String: Any]] {
@@ -309,8 +322,11 @@ import WebKit
             throw Failure(description: "Codex composer input did not expose its keyboard behavior")
         }
         var tabSubmitted = false
+        var tabQueued = false
         var suggestionSelected = false
         tabHooks.send = { tabSubmitted = true }
+        tabHooks.enqueue = { tabQueued = true }
+        tabHooks.steerActive = true
         tabHooks.commandKey = { code in
             guard code == 48 else { return false }
             suggestionSelected = true
@@ -325,8 +341,19 @@ import WebKit
         }
         tabHooks.commandKey = { _ in false }
         input.keyDown(with: tab)
-        guard tabSubmitted else { throw Failure(description: "Tab should submit when no completion menu handles it") }
-        print("PASS Tab preserves completion selection and submits through the shared send flow")
+        guard tabQueued, !tabSubmitted else { throw Failure(description: "Tab should queue after completion menus decline it") }
+        let oldCommandReturn = UserDefaults.standard.object(forKey: "oneComposerCommandReturn")
+        UserDefaults.standard.set(false, forKey: "oneComposerCommandReturn")
+        defer {
+            if let oldCommandReturn { UserDefaults.standard.set(oldCommandReturn, forKey: "oneComposerCommandReturn") }
+            else { UserDefaults.standard.removeObject(forKey: "oneComposerCommandReturn") }
+        }
+        let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                     windowNumber: win.windowNumber, context: nil, characters: "\r",
+                                     charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+        input.keyDown(with: enter)
+        guard tabSubmitted else { throw Failure(description: "Enter should directly steer the active turn") }
+        print("PASS Tab preserves completion priority and queues; Enter steers the active turn")
         let singleLineHeight = scroll.bounds.height
         let newline = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0,
                                        windowNumber: win.windowNumber, context: nil, characters: "\r",
@@ -525,6 +552,117 @@ import WebKit
         }
         try assertLastSettingsRequest(["threadId": work.session.threadID!, "permissions": "fixture-profile"], "permissions profile")
         print("PASS /permissions loads and applies an app-server permission profile")
+        let mcpCompletion = TerminalSkillCompletion()
+        let mcpEditor = NativeComposerInput()
+        mcpEditor.isEditable = true
+        mcpEditor.string = "/mcp"
+        mcpEditor.setSelectedRange(NSRange(location: (mcpEditor.string as NSString).length, length: 0))
+        var openedMcpURL: URL?
+        mcpCompletion.openMcpAuthorizationURL = { openedMcpURL = $0; return true }
+        mcpCompletion.update(editor: mcpEditor, session: work.session)
+        guard mcpCompletion.submitCommand("/mcp", session: work.session) else {
+            throw Failure(description: "/mcp should open its workbench-native server list")
+        }
+        try await wait("/mcp should load configured servers") {
+            mcpCompletion.menu == "/mcp" && mcpCompletion.matches.contains { $0.id == "mcp-server:0" }
+                && mcpCompletion.matches.contains { $0.id == "mcp-server:1" }
+        }
+        guard let secureServer = mcpCompletion.matches.first(where: { $0.id == "mcp-server:0" }),
+              secureServer.detail.contains("未登录") else {
+            throw Failure(description: "/mcp should show authentication state from the current app-server session")
+        }
+        mcpCompletion.choose(secureServer, session: work.session)
+        try await wait("MCP login should open its authorization URL and complete in the current session") {
+            openedMcpURL?.host == "example.test" && mcpCompletion.notice == "secure 已完成登录"
+                && mcpCompletion.matches.first?.detail.contains("OAuth 已授权") == true
+        }
+        let mcpRequests = try String(contentsOf: mcpRequestsURL, encoding: .utf8)
+            .split(whereSeparator: { $0.isNewline })
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        guard mcpRequests.count >= 3,
+              let loginRequest = mcpRequests.first(where: { $0["method"] as? String == "mcpServer/oauth/login" }),
+              let loginParams = loginRequest["params"] as? [String: Any],
+              loginParams["name"] as? String == "secure",
+              loginParams["threadId"] as? String == work.session.threadID,
+              loginParams["environmentId"] as? String == "fixture-env",
+              let docsServer = mcpCompletion.matches.first(where: { $0.id == "mcp-server:1" }) else {
+            throw Failure(description: "/mcp login must use the selected server registration and thread")
+        }
+        mcpCompletion.choose(docsServer, session: work.session)
+        guard mcpCompletion.menu == "/mcp · docs",
+              mcpCompletion.matches.contains(where: { $0.name == "search" && $0.detail == "Search the documentation" }) else {
+            throw Failure(description: "/mcp should show tools for an authenticated server")
+        }
+        print("PASS /mcp lists current-session servers, authenticates in place and shows server tools")
+        let experimentalCompletion = TerminalSkillCompletion()
+        let experimentalEditor = NativeComposerInput()
+        experimentalEditor.isEditable = true
+        experimentalEditor.string = "/experimental"
+        experimentalEditor.setSelectedRange(NSRange(location: (experimentalEditor.string as NSString).length, length: 0))
+        experimentalCompletion.update(editor: experimentalEditor, session: work.session)
+        guard let experimentalCommand = experimentalCompletion.matches.first(where: { $0.id == "/experimental" }) else {
+            throw Failure(description: "Missing /experimental command entry")
+        }
+        experimentalCompletion.choose(experimentalCommand, session: work.session)
+        try await wait("/experimental should load selectable beta features") {
+            experimentalCompletion.menu == "/experimental"
+                && experimentalCompletion.matches.contains { $0.id == "feature-a" }
+                && experimentalCompletion.matches.contains { $0.id == "feature-b" }
+        }
+        guard experimentalCompletion.key(125, session: work.session),
+              experimentalCompletion.selected == 1,
+              experimentalCompletion.key(49, session: work.session) else {
+            throw Failure(description: "Arrow Down and Space should select and toggle an experimental feature")
+        }
+        try await wait("Space should toggle the selected experimental feature in the current session") {
+            !experimentalCompletion.loading
+                && experimentalCompletion.selected == 1
+                && experimentalCompletion.matches.first(where: { $0.id == "feature-b" })?.name.hasPrefix("[x]") == true
+        }
+        let featureRequests = try String(contentsOf: featureRequestsURL, encoding: .utf8)
+            .split(whereSeparator: { $0.isNewline })
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        guard let featureRequest = featureRequests.last,
+              let featureParams = featureRequest["params"] as? [String: Any],
+              let enablement = featureParams["enablement"] as? [String: Bool], enablement == ["feature-b": true] else {
+            throw Failure(description: "Space should enable only the selected feature and preserve its selection")
+        }
+        print("PASS Space toggles the selected /experimental feature and retains the selection")
+        visibleComposer.setSelectedRange(NSRange(location: (visibleComposer.string as NSString).length, length: 0))
+        visibleComposer.insertText("/experimental", replacementRange: visibleComposer.selectedRange())
+        visibleComposer.didChangeText()
+        try await wait("The visible composer should expose /experimental") {
+            visibleCompletion.matches.contains { $0.id == "/experimental" }
+        }
+        guard let visibleExperimentalCommand = visibleCompletion.matches.first(where: { $0.id == "/experimental" }) else {
+            throw Failure(description: "Missing visible /experimental command")
+        }
+        visibleCompletion.choose(visibleExperimentalCommand, session: work.session)
+        try await wait("The visible /experimental menu should load feature rows") {
+            visibleCompletion.menu == "/experimental"
+                && visibleCompletion.matches.contains { $0.id == "feature-b" }
+                && !visibleCompletion.loading
+        }
+        win.makeFirstResponder(visibleComposer)
+        let downArrow = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                         windowNumber: win.windowNumber, context: nil, characters: "\u{F701}",
+                                         charactersIgnoringModifiers: "\u{F701}", isARepeat: false, keyCode: 125)!
+        let space = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                     windowNumber: win.windowNumber, context: nil, characters: " ",
+                                     charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)!
+        visibleComposer.keyDown(with: downArrow)
+        guard visibleCompletion.selected == 1 else {
+            throw Failure(description: "The visible composer should route Arrow Down to its completion menu")
+        }
+        visibleComposer.keyDown(with: space)
+        try await wait("A Space key event should toggle the selected visible experimental feature") {
+            !visibleCompletion.loading
+                && visibleCompletion.matches.first(where: { $0.id == "feature-b" })?.name.hasPrefix("[x]") == true
+        }
+        guard visibleComposer.string == "/experimental" else {
+            throw Failure(description: "The Space key should toggle a feature without inserting a space")
+        }
+        print("PASS NativeComposerInput Space event toggles the selected /experimental feature")
         let planPicker = TerminalSkillCompletion()
         let planPickerEditor = NativeComposerInput()
         planPickerEditor.isEditable = true
@@ -971,6 +1109,8 @@ import WebKit
         let threadStartCountURL = project.appendingPathComponent("thread-start-count.txt")
         let mcpTriggerURL = project.appendingPathComponent("trigger-mcp")
         let mcpRepliesURL = project.appendingPathComponent("mcp-replies.jsonl")
+        let mcpRequestsURL = project.appendingPathComponent("mcp-requests.jsonl")
+        let featureRequestsURL = project.appendingPathComponent("feature-requests.jsonl")
         let mcpTurn = "fixture-turn-mcp"
         func emit(_ packet: Packet) throws {
             var encoded = try JSONSerialization.data(withJSONObject: packet)
@@ -1007,6 +1147,7 @@ import WebKit
             }
         }
         var experimentalAPINegotiated = false
+        var mcpLoggedIn = false
         // Mirrors the experimental ThreadSettingsUpdateParams generated by codex-cli 0.177.3.
         let acceptedSettingsFields: Set<String> = [
             "threadId", "disabledPluginIds", "cwd", "environments", "approvalPolicy", "approvalsReviewer",
@@ -1158,6 +1299,29 @@ import WebKit
             case "collaborationMode/list":
                 result["data"] = [["mode": "default", "name": "Default", "description": "Standard execution"],
                                     ["mode": "plan", "name": "Plan", "description": "Plan before execution"]]
+            case "mcpServerStatus/list":
+                try appendRecord(["method": method, "params": params], to: mcpRequestsURL)
+                result = [
+                    "data": [
+                        ["name": "secure", "environmentId": "fixture-env",
+                         "authStatus": mcpLoggedIn ? "oAuth" : "notLoggedIn",
+                         "runtimeStatus": mcpLoggedIn ? "connected" : "authenticationRequired",
+                         "tools": [:], "resources": []],
+                        ["name": "docs", "authStatus": "oAuth", "runtimeStatus": "connected",
+                         "tools": ["search": ["description": "Search the documentation"]], "resources": []]
+                    ],
+                    "nextCursor": NSNull()
+                ]
+            case "mcpServer/oauth/login":
+                guard params["name"] as? String == "secure",
+                      params["threadId"] as? String == newThread["id"] as? String,
+                      params["environmentId"] as? String == "fixture-env" else {
+                    rpcError = ["code": -32602, "message": "Invalid MCP login parameters"]
+                    break
+                }
+                try appendRecord(["method": method, "params": params], to: mcpRequestsURL)
+                mcpLoggedIn = true
+                result = ["authorizationUrl": "https://example.test/oauth", "loginId": "fixture-login"]
             case "config/batchWrite":
                 guard let edits = params["edits"] as? [[String: Any]], !edits.isEmpty,
                       edits.allSatisfy({ $0["keyPath"] is String && $0["mergeStrategy"] as? String == "replace" && $0.keys.contains("value") }) else {
@@ -1185,6 +1349,20 @@ import WebKit
                     break
                 }
                 try appendRecord(["method": method, "params": params], to: settingsRequestURL)
+            case "experimentalFeature/list":
+                result = ["data": [
+                    ["name": "feature-a", "displayName": "Feature A", "description": "First fixture feature",
+                     "stage": "beta", "enabled": false],
+                    ["name": "feature-b", "displayName": "Feature B", "description": "Second fixture feature",
+                     "stage": "beta", "enabled": false]
+                ], "nextCursor": NSNull()]
+            case "experimentalFeature/enablement/set":
+                guard let enablement = params["enablement"] as? [String: Bool], enablement.count == 1 else {
+                    rpcError = ["code": -32602, "message": "Invalid feature enablement"]
+                    break
+                }
+                result = ["enablement": enablement]
+                try appendRecord(["method": method, "params": params], to: featureRequestsURL)
             default:
                 rpcError = ["code": -32601, "message": "Method not found"]
             }
@@ -1212,7 +1390,11 @@ import WebKit
             var answer = try JSONSerialization.data(withJSONObject: response)
             answer.append(10)
             FileHandle.standardOutput.write(answer)
-            if method == "turn/start", FileManager.default.fileExists(atPath: mcpTriggerURL.path) {
+            if method == "mcpServer/oauth/login", rpcError == nil {
+                try emit(["method": "mcpServer/oauthLogin/completed",
+                          "params": ["name": "secure", "threadId": params["threadId"] ?? NSNull(),
+                                     "loginId": "fixture-login", "success": true]])
+            } else if method == "turn/start", FileManager.default.fileExists(atPath: mcpTriggerURL.path) {
                 try emitMcpRequests(params["threadId"] as? String ?? "")
             } else if method == "turn/start", FileManager.default.fileExists(atPath: userInputTriggerURL.path) {
                 let request: Packet = [

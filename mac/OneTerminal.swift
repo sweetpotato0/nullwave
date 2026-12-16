@@ -397,6 +397,7 @@ private struct LiveTerminal: View {
     @State private var showWarnings = false
     @State private var warningIndex = 0
     @State private var pendingSubmit: String?
+    @State private var submitInFlight = false
     @StateObject private var skillCompletion = TerminalSkillCompletion()
     @Environment(\.isEnabled) private var enabled
 
@@ -588,6 +589,9 @@ private struct LiveTerminal: View {
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 .background(TerminalInk.input, in: RoundedRectangle(cornerRadius: 10))
             } else {
+                if !session.pendingSteers.isEmpty {
+                    pendingSteerTray
+                }
                 if !session.queuedSubmissions.isEmpty {
                     queuedPromptTray
                 }
@@ -607,7 +611,12 @@ private struct LiveTerminal: View {
                 Text(session.activityStatusText).foregroundStyle(session.phase.terminalTint)
                 if !session.isReadOnly {
                     if UserDefaults.standard.bool(forKey: "oneComposerVim") { Text(skillCompletion.vimNormal ? "NORMAL" : "INSERT").foregroundStyle(TerminalInk.green) }
-                    Text(UserDefaults.standard.bool(forKey: "oneComposerCommandReturn") ? "⌘↵ 发送 · ↵ 换行" : "↵ 发送 · ⇧↵ 换行").lineLimit(1)
+                    Text(session.canSteer
+                         ? (UserDefaults.standard.bool(forKey: "oneComposerCommandReturn")
+                            ? "⌘↵ 补充 · Tab 排队 · Esc 中断 · ↵ 换行"
+                            : "↵ 补充 · Tab 排队 · Esc 中断 · ⇧↵ 换行") :
+                         (UserDefaults.standard.bool(forKey: "oneComposerCommandReturn") ? "⌘↵ 发送 · ↵ 换行" : "↵ 发送 · ⇧↵ 换行"))
+                        .lineLimit(1)
                 }
                 Spacer()
                 if let id = session.threadID, let url = CodexDesktopThread.url(for: id) {
@@ -758,6 +767,41 @@ private struct LiveTerminal: View {
         .accessibilityIdentifier("codex-queue-tray")
     }
 
+    private var pendingSteerTray: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Label("下次工具调用后提交 · \(session.pendingSteers.count)", systemImage: "arrow.turn.down.right")
+                    .font(typography.font(size: max(10, pointSize * 0.72), weight: .semibold))
+                    .foregroundStyle(TerminalInk.cyan)
+                Spacer()
+                if session.canSend {
+                    Button("立即提交") { session.retryPendingSteers() }
+                        .font(typography.font(size: max(9, pointSize * 0.68)))
+                        .buttonStyle(.plain)
+                }
+            }
+            Text(session.canSteer ? "按 Esc 中断当前回合并立即提交" : "等待 Codex 确认消息")
+                .font(typography.font(size: max(9, pointSize * 0.68)))
+                .foregroundStyle(TerminalInk.subtle)
+            ForEach(session.pendingSteers) { pending in
+                HStack(spacing: 7) {
+                    Text(verbatim: pending.preview).font(typography.font(size: max(9, pointSize * 0.68)))
+                        .lineLimit(2).foregroundStyle(TerminalInk.text)
+                    if pending.imageCount > 0 {
+                        Text("+\(pending.imageCount) 图").font(typography.font(size: max(8, pointSize * 0.62)))
+                            .foregroundStyle(TerminalInk.subtle)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(TerminalInk.input.opacity(0.84), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(TerminalInk.cyan.opacity(0.25)))
+        .padding(.horizontal, 14).padding(.bottom, 5)
+        .accessibilityIdentifier("codex-pending-steer-tray")
+    }
+
     private var composer: some View {
         ComposerImageArea(draft: session.imageDraft) {
             HStack(alignment: .center, spacing: 3) {
@@ -771,7 +815,7 @@ private struct LiveTerminal: View {
                             .allowsHitTesting(false)
                     }
                     TerminalEditor(text: $draft, enabled: enabled && !session.isReadOnly,
-                                   completion: skillCompletion, session: session, submit: send)
+                                   completion: skillCompletion, session: session, submit: send, enqueue: enqueue)
                 }
                 if session.phase == .running || session.phase == .waiting {
                     Button { session.stop() } label: { Label("停止", systemImage: "stop.fill") }
@@ -779,11 +823,17 @@ private struct LiveTerminal: View {
                 }
                 if !draft.isEmpty || !session.imageDraft.images.isEmpty {
                     Button(action: send) {
-                        Image(systemName: session.canQueue ? "text.badge.plus" : "arrow.turn.down.left")
+                        Image(systemName: "arrow.turn.down.left")
                     }
-                    .accessibilityLabel(session.canQueue ? "加入等待队列" : "发送消息")
-                    .help(session.canQueue ? "加入等待队列" : "发送消息")
-                    .disabled(!session.canSubmit || session.imageDraft.preparing > 0 || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.imageDraft.images.isEmpty))
+                    .accessibilityLabel(session.canSteer ? "补充到当前回合" : "发送消息")
+                    .help(session.canSteer ? "补充到当前回合 · Tab 排队" : "发送消息")
+                    .disabled(submitInFlight || !session.canSubmit || session.imageDraft.preparing > 0 || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.imageDraft.images.isEmpty))
+                    if session.canQueue {
+                        Button(action: enqueue) { Image(systemName: "text.badge.plus") }
+                            .accessibilityLabel("排到后续回合")
+                            .help("排到当前回合结束后发送 · Tab")
+                            .disabled(submitInFlight || session.imageDraft.preparing > 0 || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.imageDraft.images.isEmpty))
+                    }
                 }
             }
         }
@@ -804,37 +854,83 @@ private struct LiveTerminal: View {
     }
 
     private func send() {
+        guard !submitInFlight else { return }
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = session.imageDraft.images
         guard session.imageDraft.preparing == 0, !prompt.isEmpty || !images.isEmpty else { return }
         if images.isEmpty, skillCompletion.submitCommand(prompt, session: session) { return }
-        if session.canQueue {
-            session.queue(prompt, skills: SkillMention.referencedSkills(in: prompt, chosen: session.draftSkillSelections),
-                          mentions: ComposerFileReference.mentions(in: prompt, selected: session.draftAppSelections), images: images) { problem in
-                guard problem == nil else { skillCompletion.notice = problem; return }
-                session.imageDraft.remove(Set(images.map(\.id)))
-                session.draftAppSelections.removeAll()
-                skillCompletion.notice = nil
-                session.draftSkillSelections.removeAll()
-                skillCompletion.dismiss()
-                draft = ""
-            }
-            return
-        }
-        guard session.canSend else {
+        if !session.canSend && !session.canSteer {
             if session.threadID == nil && (session.phase == .idle || session.phase == .connecting) {
                 pendingSubmit = draft
             }
             return
         }
-        session.send(prompt, skills: SkillMention.referencedSkills(in: prompt, chosen: session.draftSkillSelections),
-                     mentions: ComposerFileReference.mentions(in: prompt, selected: session.draftAppSelections), images: images)
+        submitInFlight = true
+        let originalDraft = draft
+        let skills = SkillMention.referencedSkills(in: prompt, chosen: session.draftSkillSelections)
+        let mentions = ComposerFileReference.mentions(in: prompt, selected: session.draftAppSelections)
+        let selectedSkills = skills
+        let selectedMentions = mentions
+        clearComposerDraft(prompt: originalDraft, skills: selectedSkills, mentions: selectedMentions, images: images)
+        let completion: (String?) -> Void = { problem in
+            submitInFlight = false
+            guard let problem else { return }
+            if draft.isEmpty { draft = originalDraft }
+            else { draft = originalDraft + "\n" + draft }
+            session.imageDraft.restore(images)
+            for skill in selectedSkills where session.draftSkillSelections[skill.name] == nil {
+                session.draftSkillSelections[skill.name] = skill
+            }
+            for mention in selectedMentions where session.draftAppSelections[ComposerFileReference.text(mention.name)] == nil {
+                session.draftAppSelections[ComposerFileReference.text(mention.name)] = mention
+            }
+            skillCompletion.notice = problem
+        }
+        if session.canSteer {
+            session.steer(prompt, skills: skills, mentions: mentions, images: images, completion: completion)
+        } else {
+            session.send(prompt, skills: skills, mentions: mentions, images: images, completion: completion)
+        }
+    }
+
+    private func enqueue() {
+        guard !submitInFlight else { return }
+        guard session.canQueue else { send(); return }
+        let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let images = session.imageDraft.images
+        guard session.imageDraft.preparing == 0, !prompt.isEmpty || !images.isEmpty else { return }
+        submitInFlight = true
+        let originalDraft = draft
+        let skills = SkillMention.referencedSkills(in: prompt, chosen: session.draftSkillSelections)
+        let mentions = ComposerFileReference.mentions(in: prompt, selected: session.draftAppSelections)
+        clearComposerDraft(prompt: originalDraft, skills: skills, mentions: mentions, images: images)
+        session.queue(prompt, skills: skills, mentions: mentions, images: images) { problem in
+            submitInFlight = false
+            guard let problem else { return }
+            if draft.isEmpty { draft = originalDraft }
+            else { draft = originalDraft + "\n" + draft }
+            session.imageDraft.restore(images)
+            for skill in skills where session.draftSkillSelections[skill.name] == nil {
+                session.draftSkillSelections[skill.name] = skill
+            }
+            for mention in mentions where session.draftAppSelections[ComposerFileReference.text(mention.name)] == nil {
+                session.draftAppSelections[ComposerFileReference.text(mention.name)] = mention
+            }
+            skillCompletion.notice = problem
+        }
+    }
+
+    private func clearComposerDraft(prompt: String, skills: [InlineSkill], mentions: [InlineSkill], images: [ComposerImage]) {
         session.imageDraft.remove(Set(images.map(\.id)))
-        session.draftAppSelections.removeAll()
+        for skill in skills where session.draftSkillSelections[skill.name] == skill {
+            session.draftSkillSelections[skill.name] = nil
+        }
+        for mention in mentions where session.draftAppSelections[ComposerFileReference.text(mention.name)] == mention {
+            session.draftAppSelections[ComposerFileReference.text(mention.name)] = nil
+        }
+        if draft == prompt { draft = "" }
         skillCompletion.notice = nil
-        session.draftSkillSelections.removeAll()
         skillCompletion.dismiss()
-        draft = ""
     }
 }
 
@@ -1074,57 +1170,134 @@ struct FileChangeRow: View {
     private var theme: String { themeAppearance.previewTheme ?? savedTheme }
 
     private var changes: [FileChangeReference] { message.activity?.fileChanges ?? [] }
+    private var changeGroups: [FileChangeGroup] {
+        var groups = [FileChangeGroup]()
+        for change in changes {
+            if let index = groups.firstIndex(where: { $0.path == change.path }) {
+                groups[index].changes.append(change)
+            } else {
+                groups.append(FileChangeGroup(path: change.path, changes: [change]))
+            }
+        }
+        return groups
+    }
+    private var summaryText: String {
+        let count = changeGroups.count
+        guard count > 0 else { return message.text }
+        let status = message.activity?.status ?? ""
+        let verb: String
+        switch status {
+        case "inProgress": verb = "正在修改"
+        case "failed": verb = "文件修改失败"
+        case "declined": verb = "已拒绝修改"
+        case "interrupted": verb = "文件修改已中断"
+        default: verb = "已修改"
+        }
+        let names = changeGroups.prefix(2).map { ($0.path as NSString).lastPathComponent }
+        let remaining = count - names.count
+        let files = names.joined(separator: "、") + (remaining > 0 ? "、+\(remaining)" : "")
+        return "\(verb) \(count) 个文件 · \(files)"
+    }
     private var tint: Color {
         message.activity?.status == "inProgress" ? TerminalInk.cyan : TerminalInk.green
     }
+    @State private var showsFiles = false
     @State private var expandedPaths = Set<String>()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Image(systemName: "pencil.line").foregroundStyle(tint)
-                Text(verbatim: message.text).fontWeight(.medium).foregroundStyle(tint)
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) { showsFiles.toggle() }
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: "pencil.line").foregroundStyle(tint)
+                    Text(verbatim: summaryText).fontWeight(.medium).foregroundStyle(tint)
+                        .lineLimit(2).truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Image(systemName: showsFiles ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(TerminalInk.subtle)
+                }
+                .contentShape(Rectangle())
             }
-            ForEach(changes) { change in
-                VStack(alignment: .leading, spacing: 0) {
-                Button { withAnimation(.easeOut(duration: 0.16)) {
-                    if expandedPaths.contains(change.id) { expandedPaths.remove(change.id) } else { expandedPaths.insert(change.id) }
-                } } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "doc.text").foregroundStyle(TerminalInk.green)
-                        Text(verbatim: (change.path as NSString).lastPathComponent)
-                            .fontWeight(.medium).foregroundStyle(TerminalInk.text)
-                        if let range = change.range {
-                            Text(range.lowerBound == range.upperBound
-                                 ? "L\(range.lowerBound)"
-                                 : "L\(range.lowerBound)-L\(range.upperBound)")
-                                .font(NWInk.mono(10))
-                                .foregroundStyle(TerminalInk.cyan)
+            .buttonStyle(.plain)
+            .accessibilityLabel(summaryText)
+            .accessibilityValue(showsFiles ? "已展开文件列表" : "已收起文件列表")
+
+            if showsFiles {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(changeGroups) { group in
+                        VStack(alignment: .leading, spacing: 0) {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    if expandedPaths.contains(group.id) {
+                                        expandedPaths.remove(group.id)
+                                    } else {
+                                        expandedPaths.insert(group.id)
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "doc.text").foregroundStyle(TerminalInk.green)
+                                    Text(verbatim: group.path)
+                                        .fontWeight(.medium).foregroundStyle(TerminalInk.text)
+                                        .lineLimit(1).truncationMode(.middle)
+                                    Spacer(minLength: 2)
+                                    if let rangeLabel = group.rangeLabel {
+                                        Text(rangeLabel)
+                                            .font(NWInk.mono(10))
+                                            .foregroundStyle(TerminalInk.cyan)
+                                            .fixedSize()
+                                    }
+                                    Image(systemName: expandedPaths.contains(group.id) ? "chevron.down" : "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold)).foregroundStyle(TerminalInk.subtle)
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 5)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(TerminalInk.green.opacity(0.045), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("文件：\(group.path)")
+                            .contextMenu {
+                                Button("在默认应用中打开") {
+                                    if let change = group.changes.first { openDefault?(change) }
+                                }
+                                    .disabled(openDefault == nil)
+                            }
+                            if expandedPaths.contains(group.id) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    ForEach(group.changes) { change in
+                                        ChangeSnippet(change: change)
+                                    }
+                                }
+                                .padding(.leading, 25).padding(.trailing, 6).padding(.bottom, 4)
+                            }
                         }
-                        Spacer(minLength: 0)
-                        Image(systemName: expandedPaths.contains(change.id) ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(TerminalInk.subtle)
                     }
-                    .padding(.horizontal, 9).padding(.vertical, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(TerminalInk.green.opacity(0.055), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(TerminalInk.green.opacity(0.16)))
                 }
-                .buttonStyle(.plain)
-                if expandedPaths.contains(change.id) {
-                    ChangeSnippet(change: change)
-                        .padding(.leading, 27).padding(.trailing, 7).padding(.bottom, 5)
-                }
-                }
-                .contextMenu {
-                    Button("在默认应用中打开") { openDefault?(change) }
-                        .disabled(openDefault == nil)
-                }
+                .padding(.leading, 18)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .font(typography.font(size: typography.pointSize))
         .padding(.horizontal, 3).padding(.vertical, 2)
+    }
+}
+
+private struct FileChangeGroup: Identifiable {
+    let path: String
+    var changes: [FileChangeReference]
+
+    var id: String { path }
+    var rangeLabel: String? {
+        let ranges = changes.compactMap(\.range)
+        guard ranges.count == 1, let range = ranges.first else {
+            return changes.count > 1 ? "\(changes.count) 处" : nil
+        }
+        return range.lowerBound == range.upperBound
+            ? "L\(range.lowerBound)"
+            : "L\(range.lowerBound)-L\(range.upperBound)"
     }
 }
 
@@ -1416,6 +1589,8 @@ class NativeComposerInput: NSTextView {
 @MainActor
 protocol CodexComposerInputBehavior: AnyObject {
     var send: (() -> Void)? { get set }
+    var enqueue: (() -> Void)? { get set }
+    var steerActive: Bool { get set }
     var commandKey: ((UInt16) -> Bool)? { get set }
 }
 
@@ -1430,9 +1605,12 @@ private struct TerminalEditor: NSViewRepresentable {
     var initialFocus = true
     var enableSuggestions = true
     let submit: () -> Void
+    var enqueue: (() -> Void)? = nil
 
     final class Input: NativeComposerInput, CodexComposerInputBehavior {
         var send: (() -> Void)?
+        var enqueue: (() -> Void)?
+        var steerActive = false
         weak var imageDraft: ComposerImageDraft?
 
         override func paste(_ sender: Any?) {
@@ -1453,17 +1631,23 @@ private struct TerminalEditor: NSViewRepresentable {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let isReturn = event.keyCode == 36 || event.keyCode == 76
                 || event.characters == "\r" || event.characters == "\n"
-            if flags.intersection([.command, .option, .control, .shift]).isEmpty,
+            let isEscape = event.keyCode == 53 && flags.isEmpty
+            if isEscape {
+                if modalKey?(event, self) == true { return }
+                if commandKey?(event.keyCode) == true { return }
+            }
+            if !isEscape, flags.intersection([.command, .option, .control, .shift]).isEmpty,
                commandKey?(event.keyCode) == true { return }
-            if !isReturn, flags.intersection([.command, .option, .control]).isEmpty,
+            if !isReturn, !isEscape, flags.intersection([.command, .option, .control]).isEmpty,
                modalKey?(event, self) == true { return }
             if event.keyCode == 48, flags.isEmpty {
-                send?()
+                (enqueue ?? send)?()
                 return
             }
             if isReturn {
                 if !flags.contains(.shift) && !flags.contains(.option) && !flags.contains(.control) {
-                    if UserDefaults.standard.bool(forKey: "oneComposerCommandReturn") && !flags.contains(.command) { insertNewline(nil) }
+                    if UserDefaults.standard.bool(forKey: "oneComposerCommandReturn")
+                        && !flags.contains(.command) && !steerActive { insertNewline(nil) }
                     else { send?() }
                     return
                 }
@@ -1552,12 +1736,14 @@ private struct TerminalEditor: NSViewRepresentable {
         guard let input = scroll.documentView as? Input else { return }
         context.coordinator.owner = self
         input.send = submit
+        input.enqueue = enqueue
+        input.steerActive = session.canSteer
         input.imageDraft = session.imageDraft
         input.commandKey = { code in
             guard enabled else { return false }
             if enableSuggestions && completion.key(code, session: session) { return true }
             if code == 53, input.window?.firstResponder === input,
-               session.phase == .running || session.phase == .waiting {
+               (session.phase == .running || session.phase == .waiting) {
                 session.stop()
                 return true
             }

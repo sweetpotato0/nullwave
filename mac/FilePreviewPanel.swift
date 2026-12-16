@@ -303,6 +303,12 @@ private struct ActivityPreviewPanel: View {
                 } else if activity?.status == "interrupted" {
                     Text("已中断").foregroundStyle(TerminalInk.amber)
                 }
+                if let startedAt = activity?.startedAt {
+                    ActivityTiming(startedAt: startedAt, completedAt: activity?.completedAt,
+                                   running: activity?.status == "inProgress")
+                        .font(typography.font(size: typography.pointSize * 0.78))
+                        .foregroundStyle(TerminalInk.subtle)
+                }
                 Spacer()
                 Button("关闭", action: onClose).buttonStyle(.bordered).controlSize(.small)
             }
@@ -311,5 +317,37 @@ private struct ActivityPreviewPanel: View {
         .background(TerminalInk.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(TerminalInk.line))
         .shadow(color: .black.opacity(0.36), radius: 18, y: 8)
+    }
+}
+
+private struct ActivityTiming: View {
+    let startedAt: Date
+    let completedAt: Date?
+    let running: Bool
+
+    var body: some View {
+        if running {
+            TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                label(at: timeline.date)
+            }
+        } else {
+            label(at: completedAt)
+        }
+    }
+
+    private func label(at end: Date?) -> some View {
+        HStack(spacing: 4) {
+            Text("开始 \(startedAt.formatted(date: .abbreviated, time: .shortened))")
+            if let end {
+                Text("· 耗时 \(Self.duration(end.timeIntervalSince(startedAt)))")
+            }
+        }.lineLimit(1)
+    }
+
+    private static func duration(_ interval: TimeInterval) -> String {
+        let seconds = max(0, Int(interval.rounded()))
+        if seconds < 60 { return "\(seconds) 秒" }
+        if seconds < 3_600 { return "\(seconds / 60) 分 \(seconds % 60) 秒" }
+        return "\(seconds / 3_600) 小时 \((seconds % 3_600) / 60) 分"
     }
 }

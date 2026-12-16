@@ -321,6 +321,33 @@ fn prefix(project: &Path) -> GitResult<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Only enter an actual nested worktree, never an ordinary directory in its parent repository.
+pub fn nested_repository(project: &Path, path: &Path) -> GitResult<Vec<u8>> {
+    validate_path(project, path)?;
+    let target = project.join(path);
+    let metadata = fs::symlink_metadata(&target)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("请选择嵌套 Git 仓库目录。".into());
+    }
+    if !target.join(".git").exists() {
+        return Err("此目录不是独立 Git 仓库。".into());
+    }
+    let resolved = target.canonicalize()?;
+    let root = project.canonicalize()?;
+    if !resolved.starts_with(&root) || resolved == root {
+        return Err("仓库必须位于当前目录内。".into());
+    }
+    let mut cmd = command(&resolved);
+    cmd.args(["rev-parse", "--show-prefix"]);
+    if !run(&mut cmd, 8192, false, false)?
+        .iter()
+        .all(u8::is_ascii_whitespace)
+    {
+        return Err("此目录不是独立 Git 仓库根目录。".into());
+    }
+    Ok(resolved.as_os_str().as_bytes().to_vec())
+}
+
 pub fn status(project: &Path) -> GitResult<Vec<u8>> {
     // Porcelain v1 paths are always repository-relative, even when using -C or a pathspec.
     let prefix = prefix(project)?;
@@ -547,6 +574,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn nested_worktrees_require_a_safe_repository_root() {
+        let outer = Fixture::new();
+        outer.git(&["init", "--quiet"]);
+        let nested = outer.0.join("nested");
+        fs::create_dir(&nested).unwrap();
+        assert!(nested_repository(&outer.0, Path::new("nested")).is_err());
+        let result = Command::new("/usr/bin/git")
+            .arg("init")
+            .arg("--quiet")
+            .arg(&nested)
+            .status()
+            .unwrap();
+        assert!(result.success());
+        assert_eq!(
+            nested_repository(&outer.0, Path::new("nested")).unwrap(),
+            nested.canonicalize().unwrap().as_os_str().as_bytes()
+        );
+        assert!(nested_repository(&outer.0, Path::new("../escape")).is_err());
+        std::os::unix::fs::symlink(&nested, outer.0.join("linked")).unwrap();
+        assert!(nested_repository(&outer.0, Path::new("linked")).is_err());
     }
 
     #[test]

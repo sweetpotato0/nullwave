@@ -643,6 +643,12 @@ struct OneFiles: View {
     @AppStorage("nullwave.plugin.gitLens.compare") private var gitLensCompareEnabled = true
     @AppStorage("nullwave.plugin.gitLens.graph") private var gitLensGraphEnabled = true
     @AppStorage("nullwave.fileTreeWidth") private var desiredTreeWidth = 211.0
+    @State private var gitRepositoryStack: [URL] = []
+    private var gitProject: URL { gitRepositoryStack.last ?? project }
+    private func gitFilePath(_ path: String) -> String {
+        let prefix = gitProject.path.dropFirst(project.path.count).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return prefix.isEmpty ? path : prefix + "/" + path
+    }
     @State private var copied = false
     @State private var copyFeedback: Task<Void, Never>?
     @State private var rootOpen = true
@@ -716,7 +722,7 @@ struct OneFiles: View {
     }
 
     private var showChanges: Bool { browser.showingDiff }
-    private var path: String? { showChanges && browser.draft == nil ? changes.selected?.path : browser.selection }
+    private var path: String? { showChanges && browser.draft == nil ? changes.selected.map { gitFilePath($0.path) } : browser.selection }
     private var markdown: Bool {
         guard let path, !showChanges else { return false }
         return ["md", "markdown", "mdown"].contains((path as NSString).pathExtension.lowercased())
@@ -904,7 +910,7 @@ struct OneFiles: View {
     private func showGitChanges() {
         navigate {
             browser.showingDiff = true
-            changes.refresh(project, selectFirst: true, preferredID: browser.selectedDiffID)
+            changes.refresh(gitProject, selectFirst: true, preferredID: browser.selectedDiffID)
         }
     }
 
@@ -1170,12 +1176,16 @@ struct OneFiles: View {
 
     private var gitSectionHeader: some View {
         Button {
-            browser.showingDiff = false
+            if !gitRepositoryStack.isEmpty {
+                gitRepositoryStack.removeLast()
+                browser.selectedDiffID = nil
+                changes.refresh(gitProject, selectFirst: true)
+            } else { browser.showingDiff = false }
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: "chevron.left").font(.system(size: 8))
                 Image(systemName: "arrow.triangle.branch").font(.system(size: 12)).foregroundStyle(palette.yellow)
-                Text("Git 改动").font(.system(size: 11, weight: .semibold))
+                Text(gitRepositoryStack.isEmpty ? "Git 改动" : gitProject.lastPathComponent).font(.system(size: 11, weight: .semibold)).lineLimit(1).help(gitProject.path)
                 Spacer()
                 Text(changes.loading ? "…" : String(changes.files.count)).font(NWInk.mono(10)).foregroundStyle(fileMuted)
             }.padding(.horizontal, 5).frame(height: 28).contentShape(Rectangle())
@@ -1186,9 +1196,9 @@ struct OneFiles: View {
         Button {
             navigate {
                 browser.showingDiff = true
-                browser.select(file.path, root: project)
+                browser.select(gitFilePath(file.path), root: project)
                 browser.selectedDiffID = file.id
-                changes.select(file, in: project)
+                changes.select(file, in: gitProject)
             }
         } label: {
             HStack(spacing: 6) {
@@ -1202,7 +1212,29 @@ struct OneFiles: View {
                 Spacer(minLength: 0)
             }.padding(.horizontal, 8).frame(height: 25 * treeScale).contentShape(Rectangle())
                 .background(browser.showingDiff && file.id == changes.selected?.id ? NWInk.raised : .clear, in: RoundedRectangle(cornerRadius: 6))
-        }.buttonStyle(FilePressStyle(tint: palette.yellow)).padding(.horizontal, 6).help(file.path).accessibilityLabel("查看改动 " + file.path)
+        }.buttonStyle(FilePressStyle(tint: palette.yellow)).padding(.horizontal, 6)
+        .simultaneousGesture(TapGesture(count: 2).onEnded { enterNestedRepository(file) })
+        .contextMenu { Button("进入嵌套 Git 仓库") { enterNestedRepository(file) } }
+        .help(file.path + " · 双击进入嵌套 Git 仓库").accessibilityLabel("查看改动 " + file.path)
+    }
+
+    private func enterNestedRepository(_ file: ChangedFile) {
+        let source = gitProject
+        Task {
+            do {
+                let nested = try await GitChanges.nestedRepository(file.path, in: source)
+                guard source == gitProject else { return }
+                navigate {
+                    gitRepositoryStack.append(nested)
+                    browser.showingDiff = true
+                    browser.selectedDiffID = nil
+                    changes.refresh(nested, selectFirst: true)
+                }
+            } catch {
+                guard source == gitProject else { return }
+                fileActionError = error.localizedDescription
+            }
+        }
     }
 
     private func document(width: CGFloat) -> some View {
@@ -1388,7 +1420,7 @@ struct OneFiles: View {
         }
         refreshBranch += 1
         browser.refresh(project, preserve: true)
-        changes.refresh(project, selectFirst: showChanges, preferredID: showChanges ? browser.selectedDiffID : nil)
+        changes.refresh(gitProject, selectFirst: showChanges, preferredID: showChanges ? browser.selectedDiffID : nil)
     }
     private func tool(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: icon).frame(width: 20, height: 23).contentShape(Rectangle()) }

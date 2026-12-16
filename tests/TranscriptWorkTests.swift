@@ -67,6 +67,16 @@ enum TranscriptWorkTests {
         let agent = item("agent", "subAgentActivity", ["agentThreadId": "child", "kind": "completed"])
         let activeAgent = item("active-agent", "subAgentActivity", ["agentThreadId": "child", "kind": "started"])
         precondition(activeAgent.activity?.status == "inProgress")
+        let interactedAgent = item("interacted-agent", "subAgentActivity", ["agentThreadId": "child", "kind": "interacted"])
+        let doneAgent = item("done-agent", "subAgentActivity", ["agentThreadId": "child", "kind": "completed"])
+        let otherActiveAgent = item("other-active-agent", "subAgentActivity", ["agentThreadId": "other", "kind": "started"])
+        precondition(!WorkSummary([activeAgent, interactedAgent, doneAgent]).running)
+        precondition(WorkSummary([activeAgent, interactedAgent, doneAgent]).title == "子代理已完成")
+        precondition(WorkSummary([doneAgent, otherActiveAgent]).running)
+        let finishedCollab = item("finished-collab", "collabAgentToolCall", [
+            "status": "inProgress", "agentsStates": ["child": ["status": "completed"]]
+        ])
+        precondition(!WorkSummary([finishedCollab]).running)
         let operations = [search, first, read, tool, image, secondImage, change, agent,
                           item("tool", "dynamicToolCall"), item("compact", "contextCompaction")]
         let mixed = TranscriptRow.project(operations)
@@ -95,7 +105,6 @@ enum TranscriptWorkTests {
         var approval = change
         approval.activity?.approvalBoundary = true
         for boundary in [replyMessage, approval, item("declined", "commandExecution", ["status": "declined"]),
-                         item("manual", "commandExecution", ["source": "userShell"]),
                          item("generated", "imageGeneration", ["fileId": "generated"]),
                          item("question", "userMessage", ["content": [["type": "text", "text": "继续"]]])] {
             let rows = TranscriptRow.project([first, search, boundary, tool, second])
@@ -104,6 +113,22 @@ enum TranscriptWorkTests {
                 preconditionFailure("The boundary must remain visible: \(boundary.id)")
             }
         }
-        print("PASS answers, approvals, manual commands and generated images stay visible")
+        let manual = item("manual", "commandExecution", ["source": "userShell"])
+        let groupedManual = TranscriptRow.project([first, manual, second])
+        precondition(groupedManual.count == 1 && groupedManual[0].messageCount == 3)
+
+        let startedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let started = SessionActivity.message([
+            "type": "commandExecution", "command": "swift build", "status": "inProgress",
+            "startedAtMs": Int64(startedAt.timeIntervalSince1970 * 1_000)
+        ], key: "timed", turn: "turn-1")!
+        let completedAt = startedAt.addingTimeInterval(12)
+        let completed = SessionActivity.message([
+            "type": "commandExecution", "command": "swift build", "status": "completed",
+            "startedAtMs": Int64(startedAt.timeIntervalSince1970 * 1_000),
+            "completedAtMs": Int64(completedAt.timeIntervalSince1970 * 1_000)
+        ], key: "timed", previous: started.activity, turn: "turn-1")!
+        precondition(completed.activity?.startedAt == startedAt && completed.activity?.completedAt == completedAt)
+        print("PASS approvals and generated images remain visible, while adjacent manual commands group")
     }
 }

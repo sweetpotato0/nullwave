@@ -24,7 +24,7 @@ enum TranscriptRow: Identifiable {
         guard message.role == "tool" else { return nil }
         if let turn = message.imageViewTurn { return turn }
         guard let activity = message.activity, !activity.approvalBoundary,
-              activity.status != "declined", activity.command?.userInitiated != true else { return nil }
+              activity.status != "declined" else { return nil }
         return activity.groupTurn
     }
 
@@ -71,13 +71,21 @@ struct WorkSummary {
     let failed: Bool
 
     init(_ messages: [SessionMessage]) {
-        let active = messages.last { $0.activity?.status == "inProgress" }
-        running = active != nil
+        let activeIndex = messages.indices.last { index in
+            Self.isRunning(messages[index], at: index, among: messages)
+        }
+        let active = activeIndex.map { messages[$0] }
+        running = activeIndex != nil
         failed = messages.contains { $0.activity?.commandFailed == true }
 
         if let active, let action = active.actions.last {
-            icon = action.icon(for: active.activity)
-            title = active.label(for: action)
+            if active.activity?.kind == .subAgentActivity || active.activity?.kind == .collabAgentToolCall {
+                icon = "person.2"
+                title = "正在调用子代理"
+            } else {
+                icon = action.icon(for: active.activity)
+                title = active.label(for: action)
+            }
         } else if messages.contains(where: { $0.activity?.status == "interrupted" }) {
             icon = "stop.circle"
             title = "操作已中断"
@@ -98,6 +106,10 @@ struct WorkSummary {
         } else if messages.allSatisfy({ $0.activity?.kind == .webSearch }) {
             icon = "globe"
             title = "已搜索网页"
+        } else if messages.allSatisfy({ $0.activity?.kind == .subAgentActivity || $0.activity?.kind == .collabAgentToolCall }),
+                  let agent = messages.last {
+            icon = "person.2"
+            title = agent.activity?.status == "interrupted" ? "子代理已中断" : "子代理已完成"
         } else if messages.count == 1, messages.first?.activity?.agentTargets.isEmpty == false {
             icon = "person.2"
             title = "子代理活动"
@@ -105,6 +117,28 @@ struct WorkSummary {
             icon = "list.bullet"
             title = "执行了 \(messages.count) 项操作"
         }
+    }
+
+    private static func isRunning(_ message: SessionMessage, at index: Int, among messages: [SessionMessage]) -> Bool {
+        guard let activity = message.activity, activity.status == "inProgress" else { return false }
+        switch activity.kind {
+        case .subAgentActivity:
+            guard let target = activity.agentTargets.first else { return true }
+            return !messages.dropFirst(index + 1).contains { later in
+                guard later.activity?.kind == .subAgentActivity,
+                      later.activity?.groupTurn == activity.groupTurn,
+                      let laterTarget = later.activity?.agentTargets.first else { return false }
+                return laterTarget.id == target.id && later.activity?.status != "inProgress"
+            }
+        case .collabAgentToolCall:
+            return activity.agentStates.isEmpty || activity.agentStates.values.contains(where: isActiveAgentState)
+        default:
+            return true
+        }
+    }
+
+    private static func isActiveAgentState(_ state: String) -> Bool {
+        ["started", "interacted", "running", "active", "inprogress", "in_progress"].contains(state.lowercased())
     }
 }
 
@@ -114,7 +148,14 @@ private struct WorkSummaryRow: View {
     // Combine adjacent image inspections only for display, not in the session's row cache.
     private var details: [SessionMessage] {
         var result = [SessionMessage]()
-        for message in messages {
+        for (index, message) in messages.enumerated() {
+            if let activity = message.activity, activity.kind == .subAgentActivity,
+               let target = activity.agentTargets.first,
+               messages.dropFirst(index + 1).contains(where: { later in
+                   later.activity?.kind == .subAgentActivity
+                       && later.activity?.groupTurn == activity.groupTurn
+                       && later.activity?.agentTargets.first?.id == target.id
+               }) { continue }
             if message.imageViewTurn != nil, result.last?.imageViewTurn != nil {
                 result[result.count - 1].images.append(contentsOf: message.images)
             } else {
@@ -189,8 +230,8 @@ private extension SessionMessage {
         guard let activity, activity.groupTurn != nil else { return text }
         switch activity.kind {
         case .fileChange, .contextCompaction: return text
-        case .subAgentActivity: return activity.status == "inProgress" ? "正在调用子代理" : text
-        case .collabAgentToolCall: return activity.status == "inProgress" ? "正在调用子代理" : text
+        case .subAgentActivity, .collabAgentToolCall:
+            return activity.status == "inProgress" ? "正在调用子代理" : "子代理已完成"
         default: return action.label(for: activity)
         }
     }

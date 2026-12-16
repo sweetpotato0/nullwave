@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 enum SidebarEntry: Identifiable {
     case live(WorkspaceSlot)
@@ -27,6 +28,7 @@ struct OneSidebar: View {
     let onOpen: () -> Void
     let onNew: () -> Void
     let onArchives: () -> Void
+    var onScheduledTasks: (String?) -> Void = { _ in }
     let onSelect: (UUID) -> Void
     let onResume: (String) -> Void
     let onStep: (Int) -> Void
@@ -38,6 +40,9 @@ struct OneSidebar: View {
     private var scale: CGFloat { CGFloat(min(130, max(85, zoomPercent))) / 100 }
     @State private var folded = Set<String>()
     @State private var search = ""
+    @State private var dropTargetSessionID: String?
+    @State private var dropTargetProjectPath: String?
+    @State private var dragNotice: String?
     @StateObject private var worktreeStatus = WorktreeDevelopmentStore()
     private var pinned: [String] { (try? JSONDecoder().decode([String].self, from: pins)) ?? [] }
     private var ordered: [Workspace] {
@@ -84,6 +89,14 @@ struct OneSidebar: View {
                 }.foregroundStyle(NWInk.muted).padding(.horizontal, 9).frame(height: 28)
                     .background(NWInk.base, in: Capsule()).overlay(Capsule().strokeBorder(NWInk.edge))
                     .padding(.horizontal, 14).padding(.bottom, 14)
+                Button { onScheduledTasks(nil) } label: {
+                    Label("定时任务", systemImage: "calendar.badge.clock")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(NWInk.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12).frame(height: 32)
+                        .background(NWInk.raised.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
+                }.buttonStyle(.plain).padding(.horizontal, 9).padding(.bottom, 5)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         if shelf.projects.isEmpty {
@@ -102,6 +115,12 @@ struct OneSidebar: View {
                             }
                         }
                     }.padding(.horizontal, 6).padding(.vertical, 3)
+                }
+                if let dragNotice {
+                    Label(dragNotice, systemImage: "info.circle")
+                        .font(.system(size: 10)).foregroundStyle(NWInk.amber)
+                        .lineLimit(2).padding(.horizontal, 13).padding(.vertical, 6)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
                 if !workspace.slots.isEmpty {
                     Divider().overlay(NWInk.edge)
@@ -245,8 +264,22 @@ struct OneSidebar: View {
                         onWheel(owner, .init(x: rect.midX, y: rect.midY))
                     }
                 }.frame(width: 29,height: 28)
-            }.padding(.leading, 9).padding(.trailing, 4).frame(height: 34 * scale)
+            }
+            .padding(.leading, 9).padding(.trailing, 4).frame(height: 34 * scale)
                 .background(current ? NWInk.raised : NWInk.panel, in: RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    if dropTargetProjectPath == url.path {
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(NWInk.cyan.opacity(0.8), lineWidth: 1.5)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .onDrop(of: [SidebarDragPayload.type], delegate: SidebarProjectDropDelegate(
+                    projectPath: url.path,
+                    dropTargetPath: $dropTargetProjectPath,
+                    perform: { payload in applySidebarDrop(payload, to: owner, relativeTo: nil) },
+                    onInvalidPayload: { showDragNotice("无法读取拖动的会话，请重试") }
+                ))
                 .contextMenu {
                     Button(pinned.contains(url.path) ? "取消固定" : "固定项目") {
                         var paths = pinned
@@ -255,6 +288,7 @@ struct OneSidebar: View {
                     }
                     Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                     Button("刷新会话列表") { owner.refreshHistory(); shelf.refreshBranch(for: owner) }
+                    Button("查看此项目的定时任务") { onScheduledTasks(url.path) }
                     Button("新建 Codex 工作台会话") { shelf.activate(owner); owner.newThread() }
                         .disabled(!owner.canOpenThread)
                     Divider()
@@ -317,9 +351,28 @@ struct OneSidebar: View {
                     .allowsHitTesting(false)
             }
         }
+        .overlay {
+            if dropTargetSessionID == item.id {
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(NWInk.cyan.opacity(0.8), lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
         .overlay(alignment: .leading) {
             if item.selected { Capsule().fill(accent).frame(width: 2, height: 21 * scale) }
         }
+        .onDrag {
+            SidebarDragPayload.provider(SidebarDragPayload(projectPath: owner.projectURL?.path ?? "", entryID: item.id))
+        }
+        .onDrop(of: [SidebarDragPayload.type], delegate: SidebarSessionDropDelegate(
+            targetID: item.id,
+            rowHeight: 43 * scale,
+            dropTargetID: $dropTargetSessionID,
+            perform: { payload, before in
+                applySidebarDrop(payload, to: owner, relativeTo: item.id, before: before)
+            },
+            onInvalidPayload: { showDragNotice("无法读取拖动的会话，请重试") }
+        ))
         .oneSecondaryAction("会话操作", in:"oneDesktop") { point in onSessionMenu(owner,item.entry,point) }
     }
 
@@ -338,6 +391,38 @@ struct OneSidebar: View {
         .accessibilityLabel(item.title + (item.presentation.map { "，" + $0.label } ?? ""))
         .accessibilityIdentifier("sidebar-session-" + item.id)
         .accessibilityValue(item.state)
+    }
+
+    private func applySidebarDrop(_ payload: SidebarDragPayload, to destination: Workspace,
+                                  relativeTo targetID: String?, before: Bool = false) {
+        if payload.projectPath == destination.projectURL?.path {
+            if let targetID { destination.reorderSidebarEntry(payload.entryID, relativeTo: targetID, before: before) }
+            else { destination.moveSidebarEntryToEnd(payload.entryID) }
+            return
+        }
+        guard shelf.moveSavedThread(payload.entryID, fromProjectPath: payload.projectPath,
+                                    to: destination, relativeTo: targetID, before: before) else {
+            let source = shelf.projects.first { $0.projectURL?.path == payload.projectPath }
+            let entry = source?.sidebarEntries?.first { $0.id == payload.entryID }
+            let message: String
+            if let entry, case .live = entry {
+                message = "正在运行的会话暂不能移动到其他项目"
+            } else {
+                message = "无法移动会话；请确认源项目与目标项目均已加载"
+            }
+            showDragNotice(message)
+            return
+        }
+    }
+
+    private func showDragNotice(_ message: String) {
+        withAnimation(.easeOut(duration: 0.16)) { dragNotice = message }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if dragNotice == message {
+                withAnimation(.easeOut(duration: 0.16)) { dragNotice = nil }
+            }
+        }
     }
 
     private func worktreeAccessory(_ worktree: WorktreeDevelopmentSnapshot,
@@ -376,6 +461,99 @@ struct OneSidebar: View {
         .frame(width: 42 * scale, height: 43 * scale, alignment: .center)
     }
 
+}
+
+private struct SidebarDragPayload: Codable {
+    static let type = UTType(exportedAs: "com.nullwave.sidebar-entry")
+
+    let projectPath: String
+    let entryID: String
+
+    static func provider(_ payload: SidebarDragPayload) -> NSItemProvider {
+        let provider = NSItemProvider()
+        guard let data = try? JSONEncoder().encode(payload) else { return provider }
+        provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .ownProcess) { completion in
+            completion(data, nil)
+            return nil
+        }
+        return provider
+    }
+
+    static func load(from provider: NSItemProvider, completion: @escaping (SidebarDragPayload?) -> Void) {
+        provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
+            let payload = data.flatMap { try? JSONDecoder().decode(SidebarDragPayload.self, from: $0) }
+            DispatchQueue.main.async { completion(payload) }
+        }
+    }
+}
+
+private struct SidebarSessionDropDelegate: DropDelegate {
+    let targetID: String
+    let rowHeight: CGFloat
+    @Binding var dropTargetID: String?
+    let perform: (SidebarDragPayload, Bool) -> Void
+    let onInvalidPayload: () -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [SidebarDragPayload.type])
+    }
+
+    func dropEntered(info: DropInfo) {
+        dropTargetID = targetID
+    }
+
+    func dropExited(info: DropInfo) {
+        if dropTargetID == targetID { dropTargetID = nil }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard let provider = info.itemProviders(for: [SidebarDragPayload.type]).first else { return false }
+        let before = info.location.y < rowHeight / 2
+        SidebarDragPayload.load(from: provider) { payload in
+            if let payload {
+                perform(payload, before)
+            } else { onInvalidPayload() }
+            if dropTargetID == targetID { dropTargetID = nil }
+        }
+        return true
+    }
+}
+
+private struct SidebarProjectDropDelegate: DropDelegate {
+    let projectPath: String
+    @Binding var dropTargetPath: String?
+    let perform: (SidebarDragPayload) -> Void
+    let onInvalidPayload: () -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [SidebarDragPayload.type])
+    }
+
+    func dropEntered(info: DropInfo) {
+        dropTargetPath = projectPath
+    }
+
+    func dropExited(info: DropInfo) {
+        if dropTargetPath == projectPath { dropTargetPath = nil }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard let provider = info.itemProviders(for: [SidebarDragPayload.type]).first else { return false }
+        SidebarDragPayload.load(from: provider) { payload in
+            if let payload { perform(payload) }
+            else { onInvalidPayload() }
+            if dropTargetPath == projectPath { dropTargetPath = nil }
+        }
+        return true
+    }
 }
 
 private struct SidebarSessionItem: Identifiable {

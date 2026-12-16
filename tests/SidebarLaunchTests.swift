@@ -29,6 +29,29 @@ enum SidebarLaunchTests {
     }
 
     static func main() async throws {
+        check(Workspace.reorderedSidebarOrder(["one", "two", "three"], moving: "three",
+                                              relativeTo: "one", before: true) == ["three", "one", "two"],
+              "dragging a session above another preserves the relative order of the remaining rows")
+        check(Workspace.reorderedSidebarOrder(["one", "two", "three"], moving: "one",
+                                              relativeTo: "three", before: false) == ["two", "three", "one"],
+              "dragging a session below another inserts it after the target")
+
+        let movedThread = SessionThread(id: "moved-thread", title: "Moved session", updatedAt: nil, cwd: "/original/project")
+        let transferSource = Workspace()
+        transferSource.acceptMovedThread(movedThread, relativeTo: nil, before: false)
+        let extractedThread = transferSource.removeSavedThreadForMove(movedThread.id)
+        check(extractedThread == movedThread && (ids(transferSource)?.isEmpty ?? true),
+              "moving a saved session removes its source row and retains its original thread details")
+        let transferDestination = Workspace()
+        transferDestination.acceptMovedThread(movedThread, relativeTo: nil, before: false)
+        check(ids(transferDestination) == [movedThread.id],
+              "a project accepts and displays a moved session before its history index loads")
+        let transferSnapshot = SavedProject(path: "/target/project", threads: [], selectedThread: nil,
+                                            assignedThreads: [movedThread])
+        let restoredTransfer = try JSONDecoder().decode(SavedProject.self, from: JSONEncoder().encode(transferSnapshot))
+        check(restoredTransfer.assignedThreads == [movedThread],
+              "a moved session's project assignment survives snapshot serialization")
+
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).resolvingSymlinksInPath()
         let project = root.appendingPathComponent("project", isDirectory: true)
         let fm = FileManager.default

@@ -107,6 +107,13 @@ final class TerminalSkillCompletion: ObservableObject {
     private var commandServiceTier: String?
     private var modelRecords: [String: [[String: Any]]] = [:]
     private var modelRequests = Set<String>()
+    private var experimentalFeatureOverrides: [String: Bool] = [:]
+    private var experimentalFeatureProjectPath: String?
+    private var mcpServersByRowID: [String: [String: Any]] = [:]
+    private var activeMcpOAuthServer: String?
+    private var activeMcpOAuthThreadID: String?
+    private var activeMcpOAuthLoginID: String?
+    var openMcpAuthorizationURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
 
     func update(editor: NSTextView, session: Session) {
         self.editor = editor
@@ -199,6 +206,11 @@ final class TerminalSkillCompletion: ObservableObject {
         guard mention != nil else { return false }
         if code == 53 { dismiss(); return true }
         if menu == nil, mention?.kind == .mention, code == 123 || code == 124 { selectFilter(filter + (code == 123 ? -1 : 1)); return true }
+        if code == 49, menu == "/experimental" {
+            guard !loading, matches.indices.contains(selected), case .feature = matches[selected].action else { return true }
+            choose(matches[selected], session: session)
+            return true
+        }
         guard !matches.isEmpty else { return [36, 48, 76].contains(code) }
         switch code {
         case 125: userMovedSelection = true; selected = (selected + 1) % matches.count
@@ -219,6 +231,10 @@ final class TerminalSkillCompletion: ObservableObject {
         dismissed = nil
         update(editor: editor, session: session)
 
+        if command.normalizedName == "mcp" {
+            loadMcpServers(session, filter: command.arguments)
+            return true
+        }
         if !command.isKnown || !command.arguments.isEmpty {
             openCodexTUI(text, session: session)
             return true
@@ -234,12 +250,12 @@ final class TerminalSkillCompletion: ObservableObject {
 
     private func openCodexTUI(_ command: String, session: Session) {
         guard let editor else { return }
-        editor.insertText("", replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
-        editor.window?.makeFirstResponder(editor)
         guard let openCodexTUI = session.onOpenCodexTUI else {
             notice = "此工作台视图暂时无法切换到 Codex CLI。"
             return
         }
+        editor.insertText("", replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+        editor.window?.makeFirstResponder(editor)
         openCodexTUI(command)
     }
     func choose(_ row: ComposerRow, session: Session) {
@@ -285,26 +301,36 @@ final class TerminalSkillCompletion: ObservableObject {
         case .settings(let params): set(params, session: session)
         case .feature(let name, let value):
             if menu == "/experimental" {
+                guard !loading else { return }
+                synchronizeExperimentalFeatureOverrides(for: session)
                 loading = true
                 let menuTitle = menu ?? "/experimental"
                 let requestRevision = UUID()
                 menuRevision = requestRevision
                 var params: [String: Any] = ["limit": 100]
                 if let threadID = session.threadID { params["threadId"] = threadID }
-                session.composerRequest("experimentalFeature/enablement/set", ["enablement": [name: value]]) { [weak self] _, problem in
+                let previousEnabled = experimentalFeatureOverrides[name] ?? !value
+                updateExperimentalFeatureRow(name, enabled: value)
+                session.composerRequest("experimentalFeature/enablement/set", ["enablement": [name: value]]) { [weak self] response, problem in
                     guard let self else { return }
+                    if problem == nil {
+                        let updated = response?["enablement"] as? [String: Bool] ?? [:]
+                        let enabled = updated[name] ?? value
+                        self.experimentalFeatureOverrides[name] = enabled
+                        self.updateExperimentalFeatureRow(name, enabled: enabled)
+                    } else {
+                        self.updateExperimentalFeatureRow(name, enabled: previousEnabled)
+                    }
+                    guard self.menu == menuTitle, self.menuRevision == requestRevision else { return }
                     ComposerCatalog.pages(session, "experimentalFeature/list", params) { records, error in
                         guard self.menu == menuTitle, self.menuRevision == requestRevision else { return }
                         let selectedID = self.matches.indices.contains(self.selected) ? self.matches[self.selected].id : nil
-                        let rows: [ComposerRow] = records.compactMap { item -> ComposerRow? in
-                            guard let id = item["name"] as? String, let enabled = item["enabled"] as? Bool,
-                                  item["stage"] as? String == "beta" else { return nil }
-                            return ComposerRow((enabled ? "[x] " : "[ ] ") + (item["displayName"] as? String ?? id),
-                                              item["description"] as? String ?? id, .feature(id, !enabled), id: id)
+                        if error == nil {
+                            let rows = self.experimentalFeatureRows(records)
+                            self.matches = rows
+                            self.selected = selectedID.flatMap { id in rows.firstIndex { $0.id == id } }
+                                ?? min(self.selected, max(0, rows.count - 1))
                         }
-                        self.matches = rows
-                        self.selected = selectedID.flatMap { id in rows.firstIndex { $0.id == id } }
-                            ?? min(self.selected, max(0, rows.count - 1))
                         self.loading = false
                         self.notice = problem ?? error ?? (name + (value ? " · enabled" : " · disabled"))
                     }
@@ -323,7 +349,159 @@ final class TerminalSkillCompletion: ObservableObject {
             replace(value)
         case .keymap(let commandReturn):
             UserDefaults.standard.set(commandReturn, forKey: "oneComposerCommandReturn"); replace(""); notice = commandReturn ? "⌘Return 发送 · Return 换行" : "Return 发送 · Shift-Return 换行"
-        case .detail: replace(""); notice = row.detail
+        case .detail:
+            if row.id == "mcp-back" {
+                loadMcpServers(session)
+            } else if row.id == "mcp-refresh" {
+                loadMcpServers(session)
+            } else if row.id.hasPrefix("mcp-login:"),
+                      let server = mcpServersByRowID[String(row.id.dropFirst("mcp-login:".count))] {
+                beginMcpOAuthLogin(server, session: session)
+            } else if menu == "/mcp", let server = mcpServersByRowID[row.id] {
+                if server["authStatus"] as? String == "notLoggedIn"
+                    || server["runtimeStatus"] as? String == "authenticationRequired" {
+                    beginMcpOAuthLogin(server, session: session)
+                } else {
+                    showMcpServer(server, rowID: row.id)
+                }
+            } else if menu?.hasPrefix("/mcp") == true {
+                notice = row.detail
+            } else {
+                replace(""); notice = row.detail
+            }
+        }
+    }
+
+    private func loadMcpServers(_ session: Session, filter: String = "", completionNotice: String? = nil) {
+        choices("/mcp", [])
+        loading = true
+        let revision = UUID()
+        menuRevision = revision
+        var params: [String: Any] = ["limit": 100, "detail": "toolsAndAuthOnly"]
+        if let threadID = session.threadID { params["threadId"] = threadID }
+        ComposerCatalog.pages(session, "mcpServerStatus/list", params) { [weak self] records, error in
+            guard let self, self.menu == "/mcp", self.menuRevision == revision else { return }
+            self.mcpServersByRowID = [:]
+            var rows = records.enumerated().compactMap { index, server -> ComposerRow? in
+                guard let name = server["name"] as? String else { return nil }
+                let rowID = "mcp-server:\(index)"
+                self.mcpServersByRowID[rowID] = server
+                let auth = Self.mcpAuthLabel(server["authStatus"] as? String)
+                let runtime = Self.mcpRuntimeLabel(server["runtimeStatus"] as? String)
+                let toolCount = (server["tools"] as? [String: Any])?.count ?? 0
+                let resourceCount = (server["resources"] as? [[String: Any]])?.count ?? 0
+                let detail = ([runtime, auth, "\(toolCount) 个工具", resourceCount > 0 ? "\(resourceCount) 个资源" : nil]
+                    .compactMap { $0 }).joined(separator: " · ")
+                let info = server["serverInfo"] as? [String: Any]
+                let title = info?["title"] as? String ?? name
+                let description = info?["description"] as? String
+                return ComposerRow(title, [detail, description].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                                   .detail, id: rowID)
+            }
+            rows = ComposerCatalog.ranked(rows, filter)
+            if rows.isEmpty {
+                let message = records.isEmpty ? "当前没有配置 MCP 服务" : "没有匹配的 MCP 服务"
+                rows = [ComposerRow(message, "", .detail, id: "mcp-empty")]
+            }
+            rows.append(ComposerRow("刷新 MCP 服务", "重新读取当前会话的工具和登录状态", .detail, id: "mcp-refresh"))
+            self.matches = rows
+            self.selected = min(self.selected, max(0, rows.count - 1))
+            self.loading = false
+            self.notice = error ?? completionNotice
+        }
+    }
+
+    private func showMcpServer(_ server: [String: Any], rowID: String) {
+        let name = server["name"] as? String ?? "MCP"
+        var rows = [ComposerRow("所有 MCP 服务", "返回服务器列表", .detail, id: "mcp-back")]
+        if ["oAuth", "notLoggedIn"].contains(server["authStatus"] as? String ?? "") {
+            rows.append(ComposerRow("重新登录", "在浏览器中完成此服务器的授权", .detail, id: "mcp-login:" + rowID))
+        }
+        let tools = server["tools"] as? [String: Any] ?? [:]
+        rows.append(contentsOf: tools.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.map { toolName in
+            let tool = tools[toolName] as? [String: Any]
+            let description = tool?["description"] as? String ?? ""
+            return ComposerRow(toolName, description, .detail, id: "mcp-tool:\(rowID):\(toolName)")
+        })
+        if let error = server["toolsError"] as? String, !error.isEmpty {
+            rows.append(ComposerRow("工具读取失败", error, .detail, id: "mcp-tools-error:" + rowID))
+        }
+        if tools.isEmpty && rows.count == 1 {
+            rows.append(ComposerRow("没有可用工具", "服务器未返回工具列表", .detail, id: "mcp-empty-tools:" + rowID))
+        }
+        choices("/mcp · " + name, rows)
+        notice = nil
+    }
+
+    private func beginMcpOAuthLogin(_ server: [String: Any], session: Session) {
+        guard let name = server["name"] as? String else { return }
+        let threadID = session.threadID
+        var params: [String: Any] = ["name": name]
+        if let threadID { params["threadId"] = threadID }
+        if let environmentID = server["environmentId"] as? String { params["environmentId"] = environmentID }
+        activeMcpOAuthServer = name
+        activeMcpOAuthThreadID = threadID
+        activeMcpOAuthLoginID = nil
+        session.mcpOAuthLoginDidComplete = { [weak self, weak session] completedName, completedThreadID, loginID, success, error in
+            guard let self, let session,
+                  self.activeMcpOAuthServer == completedName,
+                  self.activeMcpOAuthThreadID == nil || completedThreadID == nil
+                    || self.activeMcpOAuthThreadID == completedThreadID,
+                  self.activeMcpOAuthLoginID == nil || loginID == nil || self.activeMcpOAuthLoginID == loginID else { return }
+            self.activeMcpOAuthServer = nil
+            self.activeMcpOAuthThreadID = nil
+            self.activeMcpOAuthLoginID = nil
+            let result = success ? "\(completedName) 已完成登录" : "\(completedName) 登录失败：\(error ?? "请重试")"
+            if self.menu?.hasPrefix("/mcp") == true {
+                self.loadMcpServers(session, completionNotice: result)
+            } else {
+                self.notice = result
+            }
+        }
+        session.composerRequest("mcpServer/oauth/login", params) { [weak self] response, problem in
+            guard let self else { return }
+            if let problem {
+                self.activeMcpOAuthServer = nil
+                self.activeMcpOAuthThreadID = nil
+                self.activeMcpOAuthLoginID = nil
+                self.notice = "无法启动 MCP 登录：" + problem
+                return
+            }
+            guard let value = response?["authorizationUrl"] as? String,
+                  let url = URL(string: value), let scheme = url.scheme?.lowercased(),
+                  ["https", "http"].contains(scheme), url.host != nil else {
+                self.notice = "Codex 未返回有效的 MCP 授权地址。"
+                return
+            }
+            self.activeMcpOAuthLoginID = response?["loginId"] as? String
+            guard self.openMcpAuthorizationURL(url) else {
+                self.notice = "无法打开 MCP 授权页面：" + (url.host ?? name)
+                return
+            }
+            self.notice = "已打开 \(name) 的登录页面，完成授权后状态会自动更新。"
+        }
+    }
+
+    private static func mcpAuthLabel(_ value: String?) -> String {
+        switch value {
+        case "oAuth": return "OAuth 已授权"
+        case "bearerToken": return "令牌认证"
+        case "notLoggedIn": return "未登录"
+        case "unsupported": return "不支持登录"
+        default: return "身份状态未知"
+        }
+    }
+
+    private static func mcpRuntimeLabel(_ value: String?) -> String? {
+        switch value {
+        case "starting": return "启动中"
+        case "connected": return "已连接"
+        case "authenticationRequired": return "需要登录"
+        case "failed": return "连接失败"
+        case "cancelled": return "已取消"
+        case "disabled": return "已停用"
+        case "notStarted": return "尚未启动"
+        default: return nil
         }
     }
     private func chooseModelScope(model: String, effort: String, canChangeDefault: Bool, session: Session) {
@@ -390,6 +568,34 @@ final class TerminalSkillCompletion: ObservableObject {
         selected = 0
         loading = false
     }
+
+    private func experimentalFeatureRows(_ records: [[String: Any]]) -> [ComposerRow] {
+        records.compactMap { item in
+            guard let id = item["name"] as? String, let enabled = item["enabled"] as? Bool,
+                  item["stage"] as? String == "beta" else { return nil }
+            let currentValue = experimentalFeatureOverrides[id] ?? enabled
+            return ComposerRow((currentValue ? "[x] " : "[ ] ") + (item["displayName"] as? String ?? id),
+                               item["description"] as? String ?? id, .feature(id, !currentValue), id: id)
+        }
+    }
+
+    private func synchronizeExperimentalFeatureOverrides(for session: Session) {
+        let projectPath = session.projectURL?.path
+        if experimentalFeatureProjectPath != projectPath {
+            experimentalFeatureProjectPath = projectPath
+            experimentalFeatureOverrides.removeAll()
+        }
+    }
+
+    private func updateExperimentalFeatureRow(_ feature: String, enabled: Bool) {
+        guard let index = matches.firstIndex(where: { $0.id == feature }) else { return }
+        let currentName = matches[index].name
+        let displayName = currentName.hasPrefix("[x] ") || currentName.hasPrefix("[ ] ")
+            ? String(currentName.dropFirst(4)) : currentName
+        matches[index] = ComposerRow((enabled ? "[x] " : "[ ] ") + displayName, matches[index].detail,
+                                     .feature(feature, !enabled), id: feature)
+    }
+
     private func set(_ values: [String: Any], session: Session) {
         var params = values
         if var collaborationMode = params["collaborationMode"] as? [String: Any] {
@@ -469,14 +675,11 @@ final class TerminalSkillCompletion: ObservableObject {
                 return ComposerRow(id, detail, .settings(["permissions": id]))
             }
         }
+        case "mcp": loadMcpServers(session)
         case "experimental":
             var params: [String: Any] = ["limit": 100]; if let id = session.threadID { params["threadId"] = id }
-            list("experimentalFeature/list", params: params) { records in
-                records.compactMap { item in
-                    guard let id = item["name"] as? String, let enabled = item["enabled"] as? Bool, item["stage"] as? String == "beta" else { return nil }
-                    return ComposerRow((enabled ? "[x] " : "[ ] ") + (item["displayName"] as? String ?? id), item["description"] as? String ?? id, .feature(id, !enabled), id: id)
-                }
-            }
+            synchronizeExperimentalFeatureOverrides(for: session)
+            list("experimentalFeature/list", params: params) { self.experimentalFeatureRows($0) }
         case "presets": choices("/presets", ComposerCatalog.presets())
         case "ide":
             let current = ComposerCatalog.currentFile(in: session.projectURL).map { [ComposerRow("Current file", $0, .file($0))] } ?? []

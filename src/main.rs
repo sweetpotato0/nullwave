@@ -53,6 +53,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             git::history(&project, Path::new(OsStr::from_bytes(&path)))?
         }
+        Some("git-nested") => {
+            let mut input = Vec::new();
+            io::stdin().take(8193).read_to_end(&mut input)?;
+            if input.len() > 8192 || input.contains(&0) {
+                return Err("仓库路径无效。".into());
+            }
+            git::nested_repository(&project, Path::new(OsStr::from_bytes(&input)))?
+        }
         Some("git-graph") => git::graph(&project)?,
         Some("git-commit") => {
             let mut revision = String::new();

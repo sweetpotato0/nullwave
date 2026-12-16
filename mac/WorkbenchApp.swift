@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
-private enum StationDestination: Equatable { case terminal, matrix, dashboard, files }
+private enum StationDestination: Equatable { case terminal, matrix, dashboard, files, scheduledTasks }
 private enum Layer { case settings, palette, newProject, prompts, wheel, sessionMenu, rename, handoff, archive }
 
 @MainActor
@@ -196,10 +196,15 @@ struct WorkbenchApp: App {
 @MainActor
 final class SharedWorkbenchState: ObservableObject {
     let shelf: ProjectShelf
+    let scheduledTasks: ScheduledTaskStore
     let changes = GitChanges()
     let inspector = StationInspectorState()
     @Published var worktreeFileContext: (project: URL, root: URL)?
-    init() { shelf = Desktop.launchShelf() }
+    @Published var scheduledTasksPanelProject: String?
+    init() {
+        shelf = Desktop.launchShelf()
+        scheduledTasks = ScheduledTaskStore(shelf: shelf)
+    }
 }
 
 private struct WindowChrome: NSViewRepresentable {
@@ -282,6 +287,48 @@ private struct Desktop: View {
         })
     }
 
+    private var stationTopBar: some View {
+        OneTopBar(shelf: shelf, workspace: workspace, sub2APIBilling: sub2APIBilling, sidebar: sidebar,
+                  overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
+                  onPrompts: showPrompts, onHandoff: openHandoff,
+                  onDashboard: openDashboard, run: run, onSummary: showSummaryItem)
+            .background(TitleDrag())
+    }
+
+    private func projectSidebar(width: CGFloat) -> some View {
+        OneSidebar(shelf: shelf, workspace: workspace, filesOpen: filesOpen,
+                   overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
+                   onOverview: showOverview, onUsage: showUsage,
+                   onFiles: openFiles, onWorktreeFiles: openWorktreeFiles,
+                   onOpen: chooseProject, onNew: showNewProject, onArchives: showArchives,
+                   onScheduledTasks: showScheduledTasks,
+                   onSelect: select, onResume: resumeThread, onStep: stepSession,
+                   onWheel: showAgentWheel, onSessionMenu: showSessionMenu)
+            .frame(width: width)
+    }
+
+    private func showOverview(_ point: CGPoint) { toggleDetail(.matrix, from: point) }
+    private func showUsage(_ point: CGPoint) { toggleDetail(.dashboard, from: point) }
+    private func openFiles() {
+        worktreeFileContext = nil
+        shared.worktreeFileContext = nil
+        navigate(.files)
+    }
+    private func openWorktreeFiles(owner: Workspace, root: URL) {
+        let context = (owner.projectURL ?? root, root)
+        worktreeFileContext = context
+        shared.worktreeFileContext = context
+        shelf.activate(owner)
+        navigate(.files)
+    }
+    private func showNewProject() { show(.newProject) }
+    private func showArchives() { layer = .archive }
+    private func showAgentWheel(owner: Workspace, point: CGPoint) {
+        wheelProject = owner
+        wheelCenter = point
+        layer = .wheel
+    }
+
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
@@ -290,33 +337,10 @@ private struct Desktop: View {
             ZStack {
                 OneStyle.background(theme)
                 VStack(spacing: 0) {
-                    OneTopBar(shelf: shelf, workspace: workspace, sub2APIBilling: sub2APIBilling, sidebar: sidebar,
-                              overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
-                              onPrompts: { show(.prompts) }, onHandoff: openHandoff,
-                              onDashboard: { navigate(.dashboard) }, run: run, onSummary: showSummaryItem)
-                        .background(TitleDrag())
+                    stationTopBar
                     HStack(spacing: 0) {
                         if sidebar {
-                            OneSidebar(shelf: shelf, workspace: workspace, filesOpen: filesOpen,
-                                       overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
-                                       onOverview: { point in toggleDetail(.matrix, from: point) },
-                                       onUsage: { point in toggleDetail(.dashboard, from: point) },
-                                       onFiles: { worktreeFileContext = nil; shared.worktreeFileContext = nil; navigate(.files) },
-                                       onWorktreeFiles: { owner, root in
-                                           worktreeFileContext = (owner.projectURL ?? root, root)
-                                           shared.worktreeFileContext = worktreeFileContext
-                                           shelf.activate(owner)
-                                           navigate(.files)
-                                       },
-                                       onOpen: chooseProject, onNew: { show(.newProject) },
-                                       onArchives: { layer = .archive },
-                                       onSelect: select, onResume: resumeThread, onStep: stepSession,
-                                       onWheel: { owner, point in wheelProject = owner; wheelCenter = point; layer = .wheel },
-                                       onSessionMenu: { owner, entry, point in
-                                           menuTarget = TargetSessionMenu(owner: owner, entry: entry, point: point)
-                                           layer = .sessionMenu
-                                       })
-                                .frame(width: sideWidth)
+                            projectSidebar(width: sideWidth)
                             StationColumnDivider(width: $projectIndexWidth, visibleWidth: sideWidth,
                                                  limits: limits, defaultWidth: 244, label: "调整项目与会话列表宽度")
                         }
@@ -380,6 +404,7 @@ private struct Desktop: View {
             if shared.worktreeFileContext?.project != current { shared.worktreeFileContext = nil }
         }
         .onChange(of: restore) { enabled in shelf.save(enabled: enabled) }
+        .task { shared.scheduledTasks.start() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             shelf.save(enabled: restore)
             for project in shelf.projects {
@@ -400,14 +425,12 @@ private struct Desktop: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("local.codexworkbench.archiveThread"))) { note in
             guard let id = note.object as? String else { return }
-            let owner = shelf.projects.first { workspace in
-                workspace.slots.contains { $0.nativeID == id } || workspace.history.contains { $0.id == id }
-            }
+            let owner = workspaceOwningConversation(id)
             owner?.archiveThread(id)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("local.codexworkbench.deleteThread"))) { note in
             guard let id = note.object as? String else { return }
-            shelf.projects.first { $0.slots.contains(where: { $0.nativeID == id }) || $0.history.contains(where: { $0.id == id }) }?.deleteThread(id)
+            workspaceOwningConversation(id)?.deleteThread(id)
         }
         .onExitCommand {
             if layer != nil { layer = nil }
@@ -484,6 +507,12 @@ private struct Desktop: View {
             ZStack(alignment: .topTrailing) {
                 if destination == .matrix {
                     OneMatrix(shelf: shelf, workspace: workspace, onSelect: openOverviewSession, onNew: startThread)
+                } else if destination == .scheduledTasks {
+                    ScheduledTasksPanel(store: shared.scheduledTasks, projects: shelf.projects.compactMap(\.projectURL),
+                                        projectPath: shared.scheduledTasksPanelProject,
+                                        defaultProjectPath: workspace.projectURL?.path,
+                                        onOpenConversation: openScheduledTaskConversation,
+                                        onClose: closeDetail)
                 } else {
                     OneDashboard(shelf: shelf, workspace: workspace)
                 }
@@ -763,13 +792,48 @@ private struct Desktop: View {
             }
             closeDetail()
             filesOpen = true
-        case .matrix, .dashboard:
+        case .matrix, .dashboard, .scheduledTasks:
             withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
                 detailOrigin = CGPoint(x: 0, y: 82)
                 detail = target
             }
         }
     }
+
+    private func openScheduledTaskConversation(_ run: ScheduledTaskRun) {
+        let project = URL(fileURLWithPath: run.projectPath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+        shelf.open(project)
+        guard let owner = shelf.projects.first(where: { $0.projectURL == project }) else { return }
+        if let slot = owner.slots.first(where: { $0.conversationID == run.conversationID }) {
+            owner.selectSlot(slot.id)
+            navigate(.terminal)
+        } else if let id = run.conversationID {
+            owner.openScheduledConversation(id: id, title: run.taskName, agent: run.agent)
+            navigate(.terminal)
+        }
+    }
+
+    private func workspaceOwningConversation(_ id: String) -> Workspace? {
+        for candidate in shelf.projects {
+            if candidate.slots.contains(where: { $0.nativeID == id }) || candidate.history.contains(where: { $0.id == id }) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private func showScheduledTasks(_ projectPath: String?) {
+        shared.scheduledTasksPanelProject = projectPath
+        navigate(.scheduledTasks)
+    }
+
+    private func showSessionMenu(owner: Workspace, entry: SidebarEntry, point: CGPoint) {
+        menuTarget = TargetSessionMenu(owner: owner, entry: entry, point: point)
+        layer = .sessionMenu
+    }
+
+    private func showPrompts() { show(.prompts) }
+    private func openDashboard() { navigate(.dashboard) }
 
     private func toggleDetail(_ target: StationDestination, from point: CGPoint) {
         layer = nil
