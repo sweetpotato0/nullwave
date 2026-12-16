@@ -16,9 +16,9 @@ struct SessionContextMenu: View {
     let dismiss: () -> Void
     @State private var reviews = false
     @State private var hovering: String?
-    private let ink = OneStyle.ink(0xcdd6f4)
-    private let blue = OneStyle.ink(0x89b4fa)
-    private let panel = OneStyle.ink(0x181825)
+    private var ink: Color { NWInk.text }
+    private var blue: Color { NWInk.cyan }
+    private var panel: Color { NWInk.panel }
 
     private var slot: WorkspaceSlot? {
         switch target.entry {
@@ -102,18 +102,18 @@ struct SessionContextMenu: View {
 
     private var menuSurface: some View {
         RoundedRectangle(cornerRadius: 9).fill(panel)
-            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.13)))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(NWInk.edge))
             .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
     }
 
     private var separator: some View {
-        Rectangle().fill(.white.opacity(0.12)).frame(height: 1).padding(.horizontal, 5).padding(.vertical, 3)
+        Rectangle().fill(NWInk.edge).frame(height: 1).padding(.horizontal, 5).padding(.vertical, 3)
     }
 
     private func row(_ title: String, _ icon: String, submenu: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: icon).frame(width: 15).foregroundColor(submenu ? OneStyle.ink(0xa6e3a1) : ink.opacity(0.76))
+                Image(systemName: icon).frame(width: 15).foregroundColor(submenu ? NWInk.green : ink.opacity(0.76))
                 Text(title)
                 Spacer()
                 if submenu { Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.green) }

@@ -7,15 +7,16 @@ struct OneToolGlyph: View {
     var tint: Color? = nil
 
     static func tint(for tool: WorkbenchTool) -> Color {
+        let light = OneStyle.isLight(ThemeAppearance.shared.effectiveTheme)
         switch tool {
         case .claude: return NWInk.amber
         case .codex: return NWInk.green
-        case .shell: return OneStyle.ink(0x8ee7ce)
-        case .kimi: return OneStyle.ink(0x9cd7ff)
-        case .grok: return OneStyle.ink(0xf3dfa0)
-        case .antigravity: return OneStyle.ink(0xcab7f8)
-        case .cursor: return OneStyle.ink(0x67c7ff)
-        case .codebuddy: return OneStyle.ink(0x9fe3c1)
+        case .shell: return OneStyle.ink(light ? 0x176650 : 0x8ee7ce)
+        case .kimi: return OneStyle.ink(light ? 0x245f91 : 0x9cd7ff)
+        case .grok: return OneStyle.ink(light ? 0x805a12 : 0xf3dfa0)
+        case .antigravity: return OneStyle.ink(light ? 0x70509a : 0xcab7f8)
+        case .cursor: return OneStyle.ink(light ? 0x146292 : 0x67c7ff)
+        case .codebuddy: return OneStyle.ink(light ? 0x246743 : 0x9fe3c1)
         }
     }
 
@@ -55,8 +56,8 @@ struct OneToolGlyph: View {
     }
 
     private static let officialImages: [WorkbenchTool: NSImage] = {
-        [WorkbenchTool.codex, .claude].reduce(into: [WorkbenchTool: NSImage]()) { images, tool in
-            let name = tool == .codex ? "ToolIcons-codex" : "ToolIcons-claude"
+        [WorkbenchTool.codex, .claude, .cursor].reduce(into: [WorkbenchTool: NSImage]()) { images, tool in
+            let name = "ToolIcons-" + tool.rawValue
             guard let url = Bundle.main.url(forResource: name, withExtension: "svg"),
                   let image = NSImage(contentsOf: url) else { return }
             image.isTemplate = true

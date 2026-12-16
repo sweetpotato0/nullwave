@@ -722,6 +722,11 @@ private struct LiveTerminal: View {
                         .accessibilityIdentifier("codex-queue-start-next")
                 }
             }
+            Text(session.readyStatusText == "已中断" && session.canSend
+                 ? "已暂停，点击运行下一条继续" : "当前回合结束后，按顺序自动发送")
+                .font(typography.font(size: max(9, pointSize * 0.68)))
+                .foregroundStyle(TerminalInk.subtle)
+                .accessibilityIdentifier("codex-queue-timing")
             ForEach(session.queuedSubmissions) { queued in
                 let index = session.queuedSubmissions.firstIndex(where: { $0.id == queued.id }) ?? 0
                 HStack(spacing: 7) {
@@ -910,6 +915,9 @@ private struct TranscriptScrollObserver: NSViewRepresentable {
         var changed: ((Bool) -> Void)?
         private weak var observedScrollView: NSScrollView?
         private var tokens: [NSObjectProtocol] = []
+        private var following = true
+        private var userScrolling = false
+        private var updateScheduled = false
 
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); attach() }
         override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); attach() }
@@ -922,6 +930,13 @@ private struct TranscriptScrollObserver: NSViewRepresentable {
             guard observedScrollView !== scrollView else { updatePosition(); return }
             detach()
             observedScrollView = scrollView
+            for name in [NSScrollView.willStartLiveScrollNotification, NSScrollView.didEndLiveScrollNotification] {
+                tokens.append(NotificationCenter.default.addObserver(forName: name, object: scrollView, queue: .main) { [weak self] notification in
+                    guard let self else { return }
+                    self.userScrolling = notification.name == NSScrollView.willStartLiveScrollNotification
+                    self.updatePosition(userInitiated: true)
+                })
+            }
             scrollView.contentView.postsBoundsChangedNotifications = true
             tokens.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification,
                                                                   object: scrollView.contentView, queue: .main) { [weak self] _ in
@@ -937,14 +952,36 @@ private struct TranscriptScrollObserver: NSViewRepresentable {
             DispatchQueue.main.async { [weak self] in self?.updatePosition() }
         }
 
-        func updatePosition() {
+        func updatePosition(userInitiated: Bool = false) {
             guard let scrollView = observedScrollView,
                   let document = scrollView.documentView else { return }
             let visible = document.visibleRect
             let bottomGap = document.isFlipped
                 ? document.bounds.maxY - visible.maxY
                 : visible.minY - document.bounds.minY
-            changed?(bottomGap <= 28)
+            if userInitiated || userScrolling {
+                following = bottomGap <= 28
+            } else if bottomGap <= 28 {
+                following = true
+            }
+            changed?(following)
+            // Layout growth is not a request to leave the latest message. Wait for
+            // the current layout pass before moving the clip view to its new end.
+            guard following, !userScrolling, bottomGap > 1, !updateScheduled else { return }
+            updateScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.updateScheduled = false
+                guard self.following, !self.userScrolling,
+                      let scrollView = self.observedScrollView,
+                      let document = scrollView.documentView else { return }
+                let clip = scrollView.contentView
+                let y = document.isFlipped
+                    ? max(document.bounds.minY, document.bounds.maxY - clip.bounds.height)
+                    : document.bounds.minY
+                clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
+                scrollView.reflectScrolledClipView(clip)
+            }
         }
 
         func detach() {
@@ -1117,15 +1154,21 @@ private struct ChangeSnippet: View {
         return Array(result[lower..<upper])
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                HStack(spacing: 6) {
-                    Text(row.number).frame(width: 34, alignment: .trailing).foregroundStyle(TerminalInk.subtle)
-                    Text(String(row.kind)).frame(width: 10).foregroundStyle(row.kind == "+" ? TerminalInk.green : row.kind == "-" ? TerminalInk.pink : TerminalInk.subtle)
-                    Text(row.text).lineLimit(1).foregroundStyle(row.kind == "+" ? TerminalInk.green : row.kind == "-" ? TerminalInk.pink : TerminalInk.text)
-                }.font(typography.font(size: typography.pointSize * 0.88)).frame(maxWidth: .infinity, alignment: .leading)
+        ScrollView(.horizontal, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    HStack(spacing: 6) {
+                        Text(row.number).frame(width: 34, alignment: .trailing).foregroundStyle(TerminalInk.subtle)
+                        Text(String(row.kind)).frame(width: 10).foregroundStyle(row.kind == "+" ? TerminalInk.green : row.kind == "-" ? TerminalInk.pink : TerminalInk.subtle)
+                        Text(row.text).fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(row.kind == "+" ? TerminalInk.green : row.kind == "-" ? TerminalInk.pink : TerminalInk.text)
+                    }
+                    .font(typography.font(size: typography.pointSize * 0.88))
+                }
             }
-        }.padding(6).background(TerminalInk.input.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
+            .padding(6)
+        }
+        .background(TerminalInk.input.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
     }
 }
 

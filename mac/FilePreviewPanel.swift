@@ -137,7 +137,6 @@ struct FilePreviewPanel: View {
     @AppStorage("oneTheme") private var savedTheme = "Phosphor"
     @ObservedObject private var themeAppearance = ThemeAppearance.shared
     private var theme: String { themeAppearance.previewTheme ?? savedTheme }
-    @AppStorage("nullwave.fileWordWrap") private var wrap = true
     @AppStorage("nullwave.editorTabSize") private var tabSize = 4
     @AppStorage("nullwave.filePreviewZoom") private var zoom = 100
     @State private var reading = true
@@ -198,7 +197,7 @@ struct FilePreviewPanel: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             FileDocumentView(text: text, path: loadedPath, mode: .source, lines: code,
-                             typography: typography, size: size, wrap: wrap, tabSize: tabSize,
+                             typography: typography, size: size, wrap: false, tabSize: tabSize,
                              theme: theme, editable: false,
                              linkFocus: linkRequest,
                              onEdit: { _ in }, onReference: { _ in })

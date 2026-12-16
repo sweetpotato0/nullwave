@@ -1,66 +1,45 @@
 import SwiftUI
 
-/// Preserve item identity and ordering. A compound command still counts as one
-/// message in Session's incremental cache, even when it has several actions.
+/// Preserve item identity and order. A consecutive run of operations stays one
+/// row in Session's incremental cache, with its original messages retained.
 enum TranscriptRow: Identifiable {
     case message(SessionMessage)
-    case activities([SessionMessage])
-    case fileChanges([SessionMessage])
     case work([SessionMessage])
-    case imageViews([SessionMessage])
 
     var id: String {
         switch self {
         case .message(let message): return message.id
-        case .activities(let messages), .fileChanges(let messages), .work(let messages), .imageViews(let messages): return messages[0].id
+        case .work(let messages): return messages[0].id
         }
     }
 
     var messageCount: Int {
         switch self {
         case .message: return 1
-        case .activities(let messages), .fileChanges(let messages), .work(let messages), .imageViews(let messages): return messages.count
+        case .work(let messages): return messages.count
         }
     }
 
-    private enum Group: Equatable {
-        case activities(turn: String)
-        case fileChanges
-        case work(turn: String)
-        case imageViews(turn: String)
-
-        init?(_ message: SessionMessage) {
-            guard message.role == "tool" else { return nil }
-            if let turn = message.imageViewTurn {
-                self = .imageViews(turn: turn)
-            } else if let activity = message.activity,
-                      !activity.fileChanges.isEmpty || activity.command != nil,
-                      let turn = activity.groupTurn {
-                self = .work(turn: turn)
-            } else if let activity = message.activity, let turn = activity.groupTurn,
-                      !activity.approvalBoundary, activity.status != "declined", activity.command?.userInitiated != true {
-                self = .activities(turn: turn)
-            } else { return nil }
-        }
+    private static func workTurn(_ message: SessionMessage) -> String? {
+        guard message.role == "tool" else { return nil }
+        if let turn = message.imageViewTurn { return turn }
+        guard let activity = message.activity, !activity.approvalBoundary,
+              activity.status != "declined", activity.command?.userInitiated != true else { return nil }
+        return activity.groupTurn
     }
 
     static func project<Messages: Sequence>(_ messages: Messages) -> [Self] where Messages.Element == SessionMessage {
         var rows = [Self](), pending = [SessionMessage]()
-        var group: Group?
+        var turn: String?
         func flush() {
-            switch group {
-            case .activities: rows.append(.activities(pending))
-            case .fileChanges: rows.append(.fileChanges(pending))
-            case .work: rows.append(.work(pending))
-            case .imageViews: rows.append(.imageViews(pending))
-            case nil: return
-            }
+            guard !pending.isEmpty else { return }
+            rows.append(.work(pending))
             pending = []
         }
         for message in messages {
-            let next = Group(message)
-            if next != group { flush(); group = next }
-            if group == nil { rows.append(.message(message)) }
+            let next = workTurn(message)
+            if next != turn { flush(); turn = next }
+            if turn == nil { rows.append(.message(message)) }
             else { pending.append(message) }
         }
         flush()
@@ -80,37 +59,80 @@ struct TranscriptRowView: View {
                     TranscriptWebPreviewCard(url: url, showDestination: message.webPreviews.count > 1)
                 }
             }
-        case .activities(let messages): ActivitySummaryRow(messages: messages)
-        case .fileChanges(let messages): FileChangeSummaryRow(messages: messages)
         case .work(let messages): WorkSummaryRow(messages: messages)
-        case .imageViews(let messages):
-            let images = messages.flatMap(\.images)
-            TranscriptDisclosure(icon: "photo.on.rectangle.angled", summary: "已查看 \(images.count) 张图像") {
-                TranscriptImageGallery(images: images, compact: true)
-            }
         }
     }
 }
 
-struct WorkSummaryRow: View {
+struct WorkSummary {
+    let icon: String
+    let title: String
+    let running: Bool
+    let failed: Bool
+
+    init(_ messages: [SessionMessage]) {
+        let active = messages.last { $0.activity?.status == "inProgress" }
+        running = active != nil
+        failed = messages.contains { $0.activity?.commandFailed == true }
+
+        if let active, let action = active.actions.last {
+            icon = action.icon(for: active.activity)
+            title = active.label(for: action)
+        } else if messages.contains(where: { $0.activity?.status == "interrupted" }) {
+            icon = "stop.circle"
+            title = "操作已中断"
+        } else if failed {
+            icon = "list.bullet"
+            title = messages.count == 1 ? "操作失败" : "共 \(messages.count) 项操作"
+        } else if messages.allSatisfy({ $0.activity?.command != nil }) {
+            icon = "terminal"
+            title = "运行了命令"
+        } else if messages.allSatisfy({ $0.activity?.kind == .fileChange || $0.activity?.fileChanges.isEmpty == false }) {
+            let count = messages.reduce(0) { $0 + ($1.activity?.fileChanges.count ?? 0) }
+            icon = "pencil.line"
+            title = count == 0 ? "文件修改" : "修改了 \(count) 个文件"
+        } else if messages.allSatisfy({ $0.imageViewTurn != nil }) {
+            let count = messages.reduce(0) { $0 + $1.images.count }
+            icon = "photo.on.rectangle.angled"
+            title = "已查看 \(count) 张图像"
+        } else if messages.allSatisfy({ $0.activity?.kind == .webSearch }) {
+            icon = "globe"
+            title = "已搜索网页"
+        } else if messages.count == 1, messages.first?.activity?.agentTargets.isEmpty == false {
+            icon = "person.2"
+            title = "子代理活动"
+        } else {
+            icon = "list.bullet"
+            title = "执行了 \(messages.count) 项操作"
+        }
+    }
+}
+
+private struct WorkSummaryRow: View {
     let messages: [SessionMessage]
-    private var fileChanges: [SessionMessage] { messages.filter { !($0.activity?.fileChanges.isEmpty ?? true) } }
-    private var commands: [SessionMessage] { messages.filter { $0.activity?.command != nil } }
-    private var running: Bool { messages.last?.activity?.status == "inProgress" }
-    private var failed: Bool { messages.contains { $0.activity?.commandFailed == true } }
+
+    // Combine adjacent image inspections only for display, not in the session's row cache.
+    private var details: [SessionMessage] {
+        var result = [SessionMessage]()
+        for message in messages {
+            if message.imageViewTurn != nil, result.last?.imageViewTurn != nil {
+                result[result.count - 1].images.append(contentsOf: message.images)
+            } else {
+                result.append(message)
+            }
+        }
+        return result
+    }
 
     var body: some View {
-        let summary: String = {
-            if fileChanges.isEmpty { return "运行了 \(commands.count == 1 ? "命令" : "\(commands.count) 条命令")" }
-            if commands.isEmpty { return "修改了 \(fileChanges.reduce(0) { $0 + ($1.activity?.fileChanges.count ?? 0) }) 个文件" }
-            return "运行了 \(commands.count) 条命令 · 修改了 \(fileChanges.reduce(0) { $0 + ($1.activity?.fileChanges.count ?? 0) }) 个文件"
-        }()
-        TranscriptDisclosure(icon: fileChanges.isEmpty ? "terminal" : "hammer",
-                             summary: summary, running: running, failed: failed) {
+        let summary = WorkSummary(messages)
+        TranscriptDisclosure(icon: summary.icon, summary: summary.title, running: summary.running, failed: summary.failed) {
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(messages) { message in
-                    if !((message.activity?.fileChanges.isEmpty) ?? true) {
-                        FileChangeRow(message: message)
+                ForEach(details) { message in
+                    if message.imageViewTurn != nil {
+                        TranscriptImageGallery(images: message.images, compact: true)
+                    } else if message.activity?.fileChanges.isEmpty == false || message.activity?.agentTargets.isEmpty == false {
+                        TerminalItem(message: message)
                     } else {
                         ActivityDetailRow(message: message, compact: true)
                     }
@@ -121,7 +143,14 @@ struct WorkSummaryRow: View {
 }
 
 private extension CommandAction {
-    var icon: String {
+    func icon(for activity: SessionActivity?) -> String {
+        switch activity?.kind {
+        case .webSearch: return "globe"
+        case .fileChange: return "pencil.line"
+        case .subAgentActivity, .collabAgentToolCall: return "person.2"
+        case .contextCompaction: return "rectangle.compress.vertical"
+        default: break
+        }
         switch self {
         case .read: return "book"
         case .search: return "magnifyingglass"
@@ -156,6 +185,16 @@ private extension CommandAction {
 }
 
 private extension SessionMessage {
+    func label(for action: CommandAction) -> String {
+        guard let activity, activity.groupTurn != nil else { return text }
+        switch activity.kind {
+        case .fileChange, .contextCompaction: return text
+        case .subAgentActivity: return activity.status == "inProgress" ? "正在调用子代理" : text
+        case .collabAgentToolCall: return activity.status == "inProgress" ? "正在调用子代理" : text
+        default: return action.label(for: activity)
+        }
+    }
+
     var actions: [CommandAction] {
         if activity?.backgroundExit != nil { return [.run(text)] }
         return activity?.command?.actions ?? [.tool(String(text.prefix { !$0.isNewline }))]
@@ -180,55 +219,6 @@ private struct ActivityLabel: View {
                                                     endPoint: UnitPoint(x: x + 0.3, y: 0.5)))
             }
         } else { text }
-    }
-}
-
-struct ActivitySummaryRow: View {
-    let messages: [SessionMessage]
-
-    var body: some View {
-        let active = messages.last { $0.activity?.status == "inProgress" }
-        if let current = active ?? messages.last, let action = current.actions.last {
-            let finishedGroup = active == nil && (messages.count > 1 || current.actions.count > 1)
-            let failed = messages.contains { $0.activity?.commandFailed == true }
-            TranscriptDisclosure(icon: finishedGroup ? "terminal" : action.icon,
-                                 summary: finishedGroup ? "运行了命令" : action.label(for: current.activity),
-                                 running: active != nil, failed: failed) {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(messages) { message in
-                        ActivityDetailRow(message: message, compact: true)
-                    }
-                }
-            }
-        }
-    }
-}
-
-struct FileChangeSummaryRow: View {
-    let messages: [SessionMessage]
-
-    private var changes: [FileChangeReference] { messages.flatMap { $0.activity?.fileChanges ?? [] } }
-    private var active: Bool { messages.last?.activity?.status == "inProgress" }
-    private var failed: Bool { messages.contains { $0.activity?.commandFailed == true } }
-    private var aggregate: SessionMessage? {
-        guard var message = messages.last else { return nil }
-        var activity = message.activity ?? SessionActivity()
-        activity.fileChanges = changes
-        message.activity = activity
-        message.text = (active ? "正在修改 " : "已修改 ") + "\(changes.count) 个文件"
-        return message
-    }
-
-    var body: some View {
-        TranscriptDisclosure(icon: "pencil.line",
-                             summary: (active ? "正在修改 " : "已修改 ") + "\(changes.count) 个文件",
-                             running: active, failed: failed) {
-            VStack(alignment: .leading, spacing: 6) {
-                if let aggregate {
-                    FileChangeRow(message: aggregate)
-                }
-            }
-        }
     }
 }
 
@@ -283,12 +273,12 @@ struct ActivityDetailRow: View {
             (activity?.status == "inProgress" ? TerminalInk.cyan : TerminalInk.subtle)
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(message.actions.enumerated()), id: \.offset) { _, action in
-                let label = activity?.groupTurn == nil ? message.text : action.label(for: activity)
+                let label = message.label(for: action)
                 Button { preview?(message, source) } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: action.icon).frame(width: size)
+                        Image(systemName: action.icon(for: activity)).frame(width: size)
                         Text(verbatim: label).lineLimit(1).truncationMode(.tail)
-                        if activity?.toolTitle != nil, message.text != "网页搜索" {
+                        if activity?.toolTitle != nil, activity?.kind != .webSearch {
                             Text(verbatim: message.text).font(.caption).lineLimit(1).foregroundStyle(TerminalInk.subtle)
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())

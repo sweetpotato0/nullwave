@@ -4,6 +4,14 @@ import AppKit
 final class FileSelectionTextView: NSTextView {
     var lineIndex = FileDocumentLines("")
     override var acceptsFirstResponder: Bool { true }
+    var onFind: (() -> Void)?
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command), event.charactersIgnoringModifiers?.lowercased() == "f" {
+            onFind?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         super.mouseDown(with: event)

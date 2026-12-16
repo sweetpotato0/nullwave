@@ -4,7 +4,6 @@ import AppKit
 struct TerminalAnswer: View {
     let source: String
     @Environment(\.nativeTerminalType) private var typography
-    @Environment(\.isOverviewPreview) private var isOverviewPreview
     @ObservedObject private var themeAppearance = ThemeAppearance.shared
     @State private var cursor = TranscriptMarkdownCursor()
 
@@ -79,11 +78,7 @@ struct TerminalAnswer: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(TerminalInk.prompt, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         case .table(let rows, let alignments):
-            if isOverviewPreview {
-                table(rows, alignments)
-            } else {
-                ScrollView(.horizontal) { table(rows, alignments) }
-            }
+            table(rows, alignments)
         }
     }
 
@@ -104,15 +99,16 @@ struct TerminalAnswer: View {
                         inline(rows[rowIndex][columnIndex])
                             .font(typography.font(size: typography.pointSize * 0.9, weight: rowIndex == 0 ? .semibold : .regular))
                             .multilineTextAlignment(textAlignment(alignment))
-                            .frame(minWidth: 72, maxWidth: 260, alignment: frameAlignment(alignment))
+                            .frame(maxWidth: .infinity, alignment: frameAlignment(alignment))
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 9).padding(.vertical, 6)
                             .background(rowIndex == 0 ? TerminalInk.prompt : TerminalInk.raised.opacity(rowIndex.isMultiple(of: 2) ? 0.32 : 0.12))
                     }
                 }
-                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 

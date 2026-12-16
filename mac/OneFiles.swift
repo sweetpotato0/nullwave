@@ -649,6 +649,18 @@ struct OneFiles: View {
     @State private var branch: String?
     @State private var includeHidden = false
     @State private var includeIgnored = false
+    @State private var editorFindText = ""
+    @State private var editorFindVisible = false
+    @State private var editorFindQuery = ""
+    @State private var editorFindCaseSensitive = false
+    @State private var editorFindWholeWord = false
+    @State private var editorFindRegex = false
+    @State private var editorFindIndex = 0
+    @State private var activeFindMatch: NSRange?
+    @FocusState private var editorFindFocused: Bool
+    @State private var quickOpen = false
+    @State private var quickSelection = 0
+    @State private var collapsedSearchPaths = Set<String>()
     @State private var searchMode = 0
     @State private var searchQuery = ""
     @State private var fileMatches: [String] = []
@@ -748,6 +760,23 @@ struct OneFiles: View {
                 window.makeFirstResponder(nil)
                 if let path = browser.selection { focusedFilePath = path }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("nullwave.searchProject"))) { notification in
+            guard isTabActive, showsTree else { return }
+            searchMode = notification.object as? Int ?? 0
+            quickOpen = searchMode == 0
+            searchQuery = ""
+            runSearch()
+            if quickOpen { searchFieldFocused = true }
+        }
+        .sheet(isPresented: $quickOpen) { quickOpenPanel }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("nullwave.selectFileSearchMatch"))) { notification in
+            guard let value = notification.object as? NSValue else { return }
+            activeFindMatch = value.rangeValue
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("nullwave.findInFile"))) { _ in
+            guard isTabActive, browser.selection != nil, !showChanges else { return }
+            openEditorFind()
         }
         .onChange(of: searchQuery) { _ in runSearch() }
         .onChange(of: searchMode) { _ in runSearch() }
@@ -970,6 +999,48 @@ struct OneFiles: View {
         .padding(.vertical, 6)
     }
 
+    private var contentPaths: [String] {
+        var seen = Set<String>()
+        return contentMatches.compactMap { seen.insert($0.path).inserted ? $0.path : nil }
+    }
+
+    private var quickOpenPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            PaletteSearch(query: $searchQuery, move: { delta in
+                quickSelection = min(max(0, fileMatches.count - 1), max(0, quickSelection + delta))
+            }, execute: {
+                if fileMatches.indices.contains(quickSelection) { openSearchFile(fileMatches[quickSelection]) }
+            }, close: { quickOpen = false }, placeholder: "按名称搜索文件")
+                .frame(height: 30)
+            ScrollViewReader { reader in
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(Array(fileMatches.enumerated()), id: \.element) { index, path in
+                            Button { openSearchFile(path) } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "doc.text").foregroundStyle(palette.blue)
+                                    Text((path as NSString).lastPathComponent).fontWeight(.medium)
+                                    Text((path as NSString).deletingLastPathComponent).foregroundStyle(fileMuted).lineLimit(1).truncationMode(.middle)
+                                    Spacer()
+                                }.padding(8).contentShape(Rectangle())
+                                    .background(index == quickSelection ? palette.blue.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                            }.buttonStyle(.plain).id(index)
+                        }
+                    }
+                }
+                .onChange(of: quickSelection) { reader.scrollTo($0) }
+            }
+            if let searchError { Text(searchError).foregroundStyle(palette.pink) }
+        }.padding(16).frame(width: 680, height: 440)
+            .onMoveCommand { direction in
+                if direction == .down { quickSelection = min(max(0, fileMatches.count - 1), quickSelection + 1) }
+                if direction == .up { quickSelection = max(0, quickSelection - 1) }
+            }
+            .onExitCommand { quickOpen = false }
+            .onChange(of: searchQuery) { _ in quickSelection = 0 }
+            .onAppear { searchFieldFocused = true; runSearch() }
+    }
+
     private var searchPanel: some View {
         VStack(spacing: 5) {
             HStack(spacing: 5) {
@@ -984,6 +1055,10 @@ struct OneFiles: View {
                 }.labelsHidden().pickerStyle(.segmented).frame(width: 94).controlSize(.small)
             }
             if !searchQuery.isEmpty {
+                if searchMode == 1 {
+                    Text("\(contentPaths.count) 个文件，\(contentMatches.count) 处匹配（最多 200 行）")
+                        .font(.system(size: 10)).foregroundStyle(fileMuted)
+                }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         if let searchError { Text(searchError).font(.system(size: 10)).foregroundStyle(palette.pink).padding(6) }
@@ -995,19 +1070,25 @@ struct OneFiles: View {
                                 }.buttonStyle(.plain)
                             }
                         } else {
-                            ForEach(Array(contentMatches.enumerated()), id: \.offset) { _, hit in
-                                Button { openSearchHit(hit) } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(hit.path):\(hit.line)").font(NWInk.mono(9, .medium)).foregroundStyle(palette.blue).lineLimit(1)
-                                        Text(hit.text).font(.system(size: 10)).foregroundStyle(palette.text).lineLimit(2)
-                                    }.frame(maxWidth: .infinity, alignment: .leading).padding(5)
-                                }.buttonStyle(.plain)
+                            ForEach(contentPaths, id: \.self) { path in
+                                DisclosureGroup(isExpanded: Binding(get: { !collapsedSearchPaths.contains(path) }, set: { if $0 { collapsedSearchPaths.remove(path) } else { collapsedSearchPaths.insert(path) } })) {
+                                    ForEach(Array(contentMatches.filter { $0.path == path }.enumerated()), id: \.offset) { _, hit in
+                                        Button { openSearchHit(hit) } label: {
+                                            HStack(alignment: .top, spacing: 5) {
+                                                Text("\(hit.line)").foregroundStyle(palette.blue)
+                                                Text(hit.text).lineLimit(2)
+                                            }.font(.system(size: 11)).frame(maxWidth: .infinity, alignment: .leading).padding(4)
+                                        }.buttonStyle(.plain)
+                                    }
+                                } label: {
+                                    Text(path).font(.system(size: 11, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                                }
                             }
                         }
                         if searchError == nil && searchMode == 0 && fileMatches.isEmpty { Text("没有匹配文件").font(.system(size: 10)).foregroundStyle(fileMuted).padding(6) }
                         if searchError == nil && searchMode == 1 && contentMatches.isEmpty { Text("没有内容匹配").font(.system(size: 10)).foregroundStyle(fileMuted).padding(6) }
                     }
-                }.frame(maxHeight: 180)
+                }.frame(maxHeight: searchMode == 1 ? .infinity : 180)
             }
         }.padding(.horizontal, 5).padding(.vertical, 5)
     }
@@ -1016,7 +1097,7 @@ struct OneFiles: View {
         searchTask?.cancel(); let revision = UUID(); searchRevision = revision
         fileMatches = []; contentMatches = []; searchError = nil
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return }
+        guard !query.isEmpty || quickOpen else { return }
         let root = project, mode = searchMode
         searchTask = Task {
             do {
@@ -1039,14 +1120,15 @@ struct OneFiles: View {
 
     private func openSearchFile(_ path: String) {
         navigate {
-            browser.showingDiff = false; searchQuery = ""; rootOpen = true
+            browser.showingDiff = false; quickOpen = false; rootOpen = true
             browser.revealFile(path, root: project)
         }
     }
 
     private func openSearchHit(_ hit: (path: String, line: Int, text: String)) {
         navigate {
-            browser.showingDiff = false; searchQuery = ""; rootOpen = true
+            browser.showingDiff = false; rootOpen = true
+            browser.markdownSource = true
             browser.documentPosition.requestedLine = hit.line
             browser.revealFile(hit.path, root: project)
         }
@@ -1163,6 +1245,9 @@ struct OneFiles: View {
                 }.font(.caption).padding(8)
             }
             preview.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .topTrailing) {
+                    if editorFindVisible { editorFindPanel.padding(.top, 8).padding(.trailing, 12).zIndex(2) }
+                }
         }
     }
 
@@ -1522,13 +1607,78 @@ struct OneFiles: View {
 
     private func fileText(_ text: String, path: String, mode: FileDocumentMode, lines: [FileCodeLine]? = nil) -> some View {
         FileDocumentView(text: text, path: path, mode: mode, lines: lines, typography: typography, size: fileSize,
-                         wrap: wrap, tabSize: tabSize, theme: theme, editable: !readOnly && mode == .editor && !browser.saving,
+                         wrap: mode == .diff ? false : wrap, tabSize: tabSize, theme: theme,
+                         editable: !readOnly && mode == .editor && !browser.saving,
                          isTabActive: isTabActive, position: browser.documentPosition, linkFocus: browser.linkFocus,
                          lineAnnotations: mode == .source && browser.gitLensEnabled && gitLensBlameEnabled ? browser.gitLens?.lines : nil,
+                         onFind: { openEditorFind() }, findMatch: activeFindMatch,
+                         onRenderedText: { rendered in
+                             editorFindText = rendered
+                             editorFindIndex = 0
+                             applyEditorFindSelection()
+                         },
+                         onBlameClick: nil,
                          onEdit: { browser.draft = $0 }, onReference: { range in
             if let onReferenceRange { onReferenceRange(path, range.lowerBound, range.upperBound) }
             else { onReference(path) }
         }).id(path)
+    }
+
+    private var editorFindRanges: [NSRange] {
+        guard !editorFindQuery.isEmpty, !showChanges else { return [] }
+        let source = editorFindText
+        let literal = editorFindRegex ? editorFindQuery : NSRegularExpression.escapedPattern(for: editorFindQuery)
+        let pattern = editorFindWholeWord ? "(?<![\\p{L}\\p{N}_])(?:" + literal + ")(?![\\p{L}\\p{N}_])" : literal
+        guard let expression = try? NSRegularExpression(pattern: pattern,
+            options: editorFindCaseSensitive ? [] : [.caseInsensitive]) else { return [] }
+        return expression.matches(in: source, range: NSRange(location: 0, length: source.utf16.count)).map(\.range)
+    }
+
+    private func openEditorFind() {
+        editorFindVisible = true
+        searchFieldFocused = false
+        editorFindFocused = false
+        DispatchQueue.main.async { editorFindFocused = true }
+    }
+
+    private var editorFindPanel: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 4) {
+                TextField("查找", text: $editorFindQuery).textFieldStyle(.plain).frame(width: 150)
+                    .focused($editorFindFocused)
+                    .onSubmit { stepEditorFind(1) }
+                Toggle("Aa", isOn: $editorFindCaseSensitive).toggleStyle(.button).help("区分大小写")
+                Toggle("ab", isOn: $editorFindWholeWord).toggleStyle(.button).help("全词匹配")
+                Toggle(".*", isOn: $editorFindRegex).toggleStyle(.button).help("正则表达式")
+                Text(editorFindRanges.isEmpty ? "0/0" : "\(min(editorFindIndex + 1, editorFindRanges.count))/\(editorFindRanges.count)")
+                    .font(.system(size: 10, design: .monospaced)).foregroundStyle(fileMuted).frame(minWidth: 36)
+                Button { stepEditorFind(-1) } label: { Image(systemName: "chevron.up") }.help("上一个")
+                Button { stepEditorFind(1) } label: { Image(systemName: "chevron.down") }.help("下一个")
+                Button { editorFindVisible = false; activeFindMatch = nil } label: { Image(systemName: "xmark") }.help("关闭查找")
+            }
+            if editorFindRegex && !editorFindQuery.isEmpty && (try? NSRegularExpression(pattern: editorFindQuery)) == nil {
+                Text("正则表达式无效").font(.system(size: 10)).foregroundStyle(palette.pink)
+            }
+        }.padding(8).background(OneStyle.sidebar(theme), in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.blue.opacity(0.45)))
+            .shadow(color: .black.opacity(0.3), radius: 12, y: 5)
+            .onChange(of: editorFindQuery) { _ in editorFindIndex = 0; applyEditorFindSelection() }
+            .onChange(of: editorFindCaseSensitive) { _ in editorFindIndex = 0; applyEditorFindSelection() }
+            .onChange(of: editorFindWholeWord) { _ in editorFindIndex = 0; applyEditorFindSelection() }
+            .onChange(of: editorFindRegex) { _ in editorFindIndex = 0; applyEditorFindSelection() }
+            .onExitCommand { editorFindVisible = false; editorFindFocused = false; activeFindMatch = nil }
+            .onAppear { DispatchQueue.main.async { editorFindFocused = true } }
+    }
+
+    private func stepEditorFind(_ delta: Int) {
+        let count = editorFindRanges.count
+        guard count > 0 else { return }
+        editorFindIndex = (editorFindIndex + delta + count) % count
+        applyEditorFindSelection()
+    }
+
+    private func applyEditorFindSelection() {
+        activeFindMatch = editorFindVisible && editorFindRanges.indices.contains(editorFindIndex) ? editorFindRanges[editorFindIndex] : nil
     }
 
     @ViewBuilder private var preview: some View {
@@ -1649,6 +1799,33 @@ private struct GitLensHistorySheet: View {
 
 extension Notification.Name { static let gitLensCompare = Notification.Name("nullwave.gitLens.compare") }
 
+
+private struct GitGraphTrack: View {
+    let row: GitGraphLayout.Row
+    private let colors: [Color] = [.teal, .blue, .purple, .orange, .pink, .green]
+    var body: some View {
+        Canvas { context, size in
+            let middle = size.height / 2
+            func x(_ lane: Int) -> CGFloat { 8 + CGFloat(lane) * 14 }
+            func edge(_ edge: GitGraphLayout.Edge, top: Bool) {
+                let start = CGPoint(x: x(edge.from), y: top ? 0 : middle)
+                let end = CGPoint(x: x(edge.to), y: top ? middle : size.height)
+                var path = Path()
+                path.move(to: start)
+                path.addCurve(to: end, control1: CGPoint(x: start.x, y: start.y + (end.y - start.y) * 0.65),
+                              control2: CGPoint(x: end.x, y: end.y - (end.y - start.y) * 0.65))
+                context.stroke(path, with: .color(colors[edge.color % colors.count]),
+                               style: StrokeStyle(lineWidth: 2, lineCap: .butt))
+            }
+            for line in row.incoming { edge(line, top: true) }
+            for line in row.outgoing { edge(line, top: false) }
+            let node = Path(ellipseIn: CGRect(x: x(row.lane) - 4, y: middle - 4, width: 8, height: 8))
+            context.fill(node, with: .color(colors[row.color % colors.count]))
+            context.stroke(node, with: .color(.primary.opacity(0.65)), lineWidth: 1)
+        }.accessibilityHidden(true)
+    }
+}
+
 private struct GitLensGraphSheet: View {
     let project: URL
     @State private var commits: [GitCommit] = []
@@ -1661,7 +1838,10 @@ private struct GitLensGraphSheet: View {
     @State private var leftWidth: CGFloat = 260
     @State private var middleWidth: CGFloat = 250
     private var selectedCommit: GitCommit? { commits.first { $0.hash == selectedHash } }
-    private var visible: [GitCommit] { commits.filter { query.isEmpty || "\($0.subject) \($0.author) \($0.hash) \($0.refs)".localizedCaseInsensitiveContains(query) } }
+    private var topology: GitGraphLayout { GitGraphLayout(commits: commits.map { ($0.hash, $0.parents) }) }
+    private func matches(_ commit: GitCommit) -> Bool {
+        query.isEmpty || "\(commit.subject) \(commit.author) \(commit.hash) \(commit.refs)".localizedCaseInsensitiveContains(query)
+    }
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -1676,15 +1856,13 @@ private struct GitLensGraphSheet: View {
             GeometryReader { geometry in
                 HStack(spacing: 0) {
                 ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(visible) { commit in
+                    let graph = topology
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(commits.enumerated()), id: \.element.hash) { index, commit in
                             Button { select(commit) } label: {
                                 HStack(spacing: 8) {
-                                    VStack(spacing: 0) {
-                                        Rectangle().fill(.teal.opacity(0.55)).frame(width: 2, height: 8)
-                                        Circle().stroke(.teal, lineWidth: 2).frame(width: 9, height: 9)
-                                        Rectangle().fill(.teal.opacity(0.55)).frame(width: 2, height: 8)
-                                    }.frame(width: 12)
+                                    GitGraphTrack(row: graph.rows[index])
+                                        .frame(width: CGFloat(graph.rows.map(\.width).max() ?? 1) * 14 + 8, height: 52)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(commit.subject).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                                         HStack(spacing: 4) {
@@ -1693,7 +1871,8 @@ private struct GitLensGraphSheet: View {
                                             Spacer(minLength: 2); Text(commit.hash.prefix(7)).monospaced()
                                         }.font(.caption2).foregroundStyle(.secondary)
                                     }
-                                }.padding(.horizontal, 7).padding(.vertical, 7)
+                                }.padding(.horizontal, 7).frame(height: 52)
+                                    .opacity(matches(commit) ? 1 : 0.3)
                                     .contentShape(Rectangle())
                                     .background(selectedHash == commit.hash ? Color.accentColor.opacity(0.24) : .clear, in: RoundedRectangle(cornerRadius: 5))
                             }

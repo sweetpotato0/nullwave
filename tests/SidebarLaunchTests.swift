@@ -118,8 +118,8 @@ enum SidebarLaunchTests {
             }
             check(firstIDs == historyIDs && session.messages.first?.text == thread,
                   "\(thread) first nonempty transcript contains both turns in order (\(firstIDs.count)/\(historyIDs.count) items)")
-            check(session.transcriptRows.map(\.messageCount) == [1, 1, 1, 3, 1, 1, 1, 1],
-                  "\(thread) shows the three adjacent commands as a single group before resume")
+            check(session.transcriptRows.map(\.messageCount) == [1, 1, 5, 1, 1, 1],
+                  "\(thread) groups agent activity with the three adjacent commands before resume")
             check(session.threadID == nil && !session.canSend, "\(thread) stays non-writable while resume is pending")
         }
         func releaseHistory(_ session: Session, _ thread: String) async throws {

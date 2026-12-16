@@ -146,6 +146,9 @@ struct FileDocumentView: NSViewRepresentable {
     var position: FileDocumentPosition?
     let linkFocus: TranscriptFileRequest?
     var lineAnnotations: [GitLensBlame.Line?]?
+    var onFind: (() -> Void)?
+    var findMatch: NSRange?
+    var onRenderedText: ((String) -> Void)?
     var onBlameClick: ((GitLensBlame.Line) -> Void)?
     let onEdit: (String) -> Void
     let onReference: (ClosedRange<Int>) -> Void
@@ -157,6 +160,8 @@ struct FileDocumentView: NSViewRepresentable {
         var lastAnnotations: [GitLensBlame.Line?]?
         var lastAnnotationText = ""
         var highlightedLink: NSRange?
+        var highlightedFind: NSRange?
+        var renderedText: String?
         init(_ owner: FileDocumentView) { self.owner = owner }
 
         func textViewDidChangeSelection(_ notification: Notification) {
@@ -226,12 +231,13 @@ struct FileDocumentView: NSViewRepresentable {
         let last = coordinator.last
         coordinator.owner = self
         view.onBlameClick = { [weak host] line in host?.showBlame(line) }
+        view.onFind = onFind
         if !isTabActive {
             if let window = view.window, window.firstResponder === view {
                 window.makeFirstResponder(nil)
             }
             view.isEditable = false
-            view.isSelectable = false
+            view.isSelectable = true
             view.updateSelectionAction()
             return
         }
@@ -319,7 +325,7 @@ struct FileDocumentView: NSViewRepresentable {
         let newReference = last?.linkFocus?.id != linkFocus?.id || last?.mode != mode || last?.path != path
         let focusChanged = newReference || last?.text != text
         if focusChanged { host.focusLine(at: nil) }
-        if let requestedLine = position?.requestedLine, focusChanged, mode == .editor || mode == .source {
+        if let requestedLine = position?.requestedLine, !text.isEmpty, mode == .editor || mode == .source {
             position?.requestedLine = nil
             let line = min(max(0, requestedLine - 1), view.lineIndex.starts.count - 1)
             if !view.lineIndex.starts.isEmpty { host.focusLine(at: view.lineIndex.starts[line]) }
@@ -351,11 +357,42 @@ struct FileDocumentView: NSViewRepresentable {
             // The clip view obtains its final viewport after the representable is mounted.
             DispatchQueue.main.async { [weak scroll, weak coordinator] in
                 guard let scroll, let coordinator, coordinator.owner.isTabActive,
-                      coordinator.last?.path == bookmark.path, coordinator.last?.linkFocus?.id == bookmark.linkID else { return }
+                      coordinator.last?.path == bookmark.path, coordinator.last?.linkFocus?.id == bookmark.linkID,
+                      coordinator.highlightedFind == nil else { return }
                 var rect = scroll.contentView.bounds
                 rect.origin = bookmark.origin
                 scroll.contentView.scroll(to: scroll.contentView.constrainBoundsRect(rect).origin)
                 scroll.reflectScrolledClipView(scroll.contentView)
+            }
+        }
+        // Find offsets belong to the final displayed string, including Markdown rendering.
+        if coordinator.renderedText != view.string {
+            coordinator.renderedText = view.string
+            let rendered = view.string
+            DispatchQueue.main.async { [weak coordinator] in
+                guard let coordinator, coordinator.owner.path == path,
+                      coordinator.owner.mode == mode, coordinator.renderedText == rendered else { return }
+                coordinator.owner.onRenderedText?(rendered)
+            }
+        }
+        if coordinator.highlightedFind != findMatch || focusChanged {
+            if let previous = coordinator.highlightedFind {
+                if findMatch == nil, view.selectedRange() == previous {
+                    view.setSelectedRange(NSRange(location: min(previous.location, view.string.utf16.count), length: 0))
+                }
+                view.layoutManager?.removeTemporaryAttribute(.backgroundColor,
+                    forCharacterRange: NSIntersectionRange(previous, NSRange(location: 0, length: view.string.utf16.count)))
+            }
+            coordinator.highlightedFind = nil
+            if let findMatch, findMatch.location != NSNotFound,
+               findMatch.location <= view.string.utf16.count,
+               findMatch.length <= view.string.utf16.count - findMatch.location {
+                host.focusLine(at: nil)
+                view.setSelectedRange(findMatch)
+                view.layoutManager?.addTemporaryAttribute(.backgroundColor,
+                    value: NSColor.systemYellow.withAlphaComponent(0.38), forCharacterRange: findMatch)
+                view.scrollRangeToVisible(findMatch)
+                coordinator.highlightedFind = findMatch
             }
         }
     }

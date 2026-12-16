@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 enum TranscriptWorkTests {
-    static func main() {
+    @MainActor static func main() {
         func command(_ id: String, turn: String) -> SessionMessage {
             let info = CommandExecutionInfo(item: ["command": "swift build"], turn: turn, previous: nil)
             var activity = SessionActivity()
@@ -48,5 +48,62 @@ enum TranscriptWorkTests {
         precondition(beforeReply.map(\.id) == ["command-1", "change-1"] && reply.id == "reply")
         precondition(afterReply.map(\.id) == ["command-2"])
         print("PASS adjacent commands and file changes group in order and retain boundaries")
+
+        func item(_ id: String, _ type: String, _ fields: [String: Any] = [:]) -> SessionMessage {
+            var data = fields
+            data["id"] = id
+            data["type"] = type
+            return Session.project(data, turn: "turn-1", directory: nil)!
+        }
+        let search = item("search", "webSearch", ["query": "SwiftUI"])
+        let read = item("read", "commandExecution", [
+            "command": "cat App.swift", "commandActions": [["type": "read", "path": "Sources/App.swift"]]
+        ])
+        let tool = item("mcp", "mcpToolCall", ["server": "example", "tool": "lookup"])
+        let image = SessionMessage(id: "image", role: "tool", text: "已查看图像",
+                                   images: [.fileID("image-1")], imageViewTurn: "turn-1")
+        let secondImage = SessionMessage(id: "image-2", role: "tool", text: "已查看图像",
+                                         images: [.fileID("image-2")], imageViewTurn: "turn-1")
+        let agent = item("agent", "subAgentActivity", ["agentThreadId": "child", "kind": "completed"])
+        let activeAgent = item("active-agent", "subAgentActivity", ["agentThreadId": "child", "kind": "started"])
+        precondition(activeAgent.activity?.status == "inProgress")
+        let operations = [search, first, read, tool, image, secondImage, change, agent,
+                          item("tool", "dynamicToolCall"), item("compact", "contextCompaction")]
+        let mixed = TranscriptRow.project(operations)
+        precondition(mixed.count == 1 && mixed[0].id == search.id && mixed[0].messageCount == operations.count)
+        guard case .work(let details) = mixed[0] else { preconditionFailure("Expected a single operations group") }
+        precondition(details == operations)
+        precondition(WorkSummary(details).title == "执行了 10 项操作")
+        precondition(WorkSummary([first, second]).title == "运行了命令")
+        precondition(WorkSummary([search]).title == "已搜索网页")
+        precondition(WorkSummary([tool]).title == "执行了 1 项操作")
+        precondition(WorkSummary([image, secondImage]).title == "已查看 2 张图像")
+        print("PASS searches, commands, tools, images, edits and agent activity share one ordered disclosure")
+
+        var activeRead = read, activeSearch = search
+        activeRead.activity?.status = "inProgress"
+        activeSearch.activity?.status = "inProgress"
+        let busy = WorkSummary([activeRead, activeSearch, second])
+        precondition(busy.running && busy.title == "正在搜索网页“SwiftUI”")
+        let stillReading = WorkSummary([activeRead, search, second])
+        precondition(stillReading.running && stillReading.title == "正在读取 App.swift")
+        precondition(WorkSummary([activeAgent]).running && WorkSummary([activeAgent]).title == "正在调用子代理")
+        let failure = item("failure", "dynamicToolCall", ["status": "failed"])
+        precondition(WorkSummary([failure, activeSearch]).failed && !WorkSummary([failure, search]).running)
+        print("PASS collapsed status follows the latest active operation and retains failures")
+
+        var approval = change
+        approval.activity?.approvalBoundary = true
+        for boundary in [replyMessage, approval, item("declined", "commandExecution", ["status": "declined"]),
+                         item("manual", "commandExecution", ["source": "userShell"]),
+                         item("generated", "imageGeneration", ["fileId": "generated"]),
+                         item("question", "userMessage", ["content": [["type": "text", "text": "继续"]]])] {
+            let rows = TranscriptRow.project([first, search, boundary, tool, second])
+            precondition(rows.map(\.messageCount) == [2, 1, 2])
+            guard case .message(let visible) = rows[1], visible == boundary else {
+                preconditionFailure("The boundary must remain visible: \(boundary.id)")
+            }
+        }
+        print("PASS answers, approvals, manual commands and generated images stay visible")
     }
 }

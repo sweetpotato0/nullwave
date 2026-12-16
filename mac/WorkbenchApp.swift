@@ -35,10 +35,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
 enum Action: String, CaseIterable {
     case open, project, new, newClaude, newShell, codexCLI, files, matrix, dashboard, terminal
+    case quickFile, contentSearch
     case previousSession, nextSession, splitTerminal, launcher, sidebar, palette, settings, prompts
 
     var title: String {
         switch self {
+        case .quickFile: return "快速打开文件…"
+        case .contentSearch: return "搜索项目内容…"
         case .open: return "打开已有项目…"
         case .project: return "新建或打开项目…"
         case .new: return "新建 Codex 工作台会话"
@@ -62,6 +65,8 @@ enum Action: String, CaseIterable {
 
     var symbol: String {
         switch self {
+        case .quickFile: return "doc.text.magnifyingglass"
+        case .contentSearch: return "magnifyingglass"
         case .open: return "folder"
         case .project: return "folder.badge.plus"
         case .new: return "sparkles"
@@ -85,6 +90,8 @@ enum Action: String, CaseIterable {
 
     var key: KeyEquivalent {
         switch self {
+        case .quickFile: return "p"
+        case .contentSearch: return "f"
         case .new, .project: return "n"
         case .newShell, .codexCLI: return "t"
         case .newClaude: return "c"
@@ -105,7 +112,7 @@ enum Action: String, CaseIterable {
 
     var modifiers: EventModifiers {
         switch self {
-        case .project, .newClaude, .codexCLI, .open, .matrix, .dashboard, .splitTerminal, .launcher: return [.shift, .command]
+        case .contentSearch, .project, .newClaude, .codexCLI, .open, .matrix, .dashboard, .splitTerminal, .launcher: return [.shift, .command]
         case .previousSession, .nextSession: return [.option, .command]
         default: return .command
         }
@@ -158,6 +165,8 @@ struct WorkbenchApp: App {
                 item(.previousSession)
                 item(.nextSession)
                 Divider()
+                item(.quickFile)
+                item(.contentSearch)
                 item(.files)
                 item(.splitTerminal)
                 item(.matrix)
@@ -955,6 +964,11 @@ private struct Desktop: View {
         case .newClaude: launchTool(.claude)
         case .newShell: launchTool(.shell)
         case .codexCLI: launchTool(.codex)
+        case .quickFile, .contentSearch:
+            navigate(.files)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                NotificationCenter.default.post(name: Notification.Name("nullwave.searchProject"), object: action == .quickFile ? 0 : 1)
+            }
         case .files:
             navigate(filesOpen ? .terminal : .files)
         case .dashboard: toggleDetail(.dashboard, from: CGPoint(x: 0, y: 82))
@@ -993,6 +1007,8 @@ private extension Action {
         case .open: return "选择目录并查看该项目的会话历史"
         case .matrix: return "查看多个项目的会话与运行状态"
         case .dashboard: return "按项目、模型和时间查看用量"
+        case .quickFile: return "按名称快速定位项目文件"
+        case .contentSearch: return "搜索项目内容并跳转到匹配行"
         case .files: return "查看项目文件、编辑文本与检查 Git 差异"
         case .terminal: return "收起会话总览或用量，将焦点返回当前会话"
         case .launcher: return "从轮盘启动原生 Codex 对话或交互终端"
@@ -1119,11 +1135,12 @@ private struct Palette: View {
 
 // Handle arrows in the actual field editor as well as Return and Escape.
 // AppKit handles composition and text-editing shortcuts before issuing commands.
-private struct PaletteSearch: NSViewRepresentable {
+struct PaletteSearch: NSViewRepresentable {
     @Binding var query: String
     let move: (Int) -> Void
     let execute: () -> Void
     let close: () -> Void
+    var placeholder = "搜索命令、工具或快捷键…"
 
     final class Field: NSTextField {
         override func viewDidMoveToWindow() {
@@ -1165,7 +1182,7 @@ private struct PaletteSearch: NSViewRepresentable {
         field.focusRingType = .none
         field.font = .systemFont(ofSize: 14)
         field.textColor = NSColor(popText)
-        field.placeholderString = "搜索命令、工具或快捷键…"
+        field.placeholderString = placeholder
         field.delegate = context.coordinator
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return field

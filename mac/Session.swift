@@ -307,6 +307,12 @@ struct FileChangeReference: Identifiable, Equatable {
 }
 
 struct SessionActivity: Equatable {
+    enum Kind: String {
+        case commandExecution, fileChange, webSearch, mcpToolCall, dynamicToolCall
+        case subAgentActivity, collabAgentToolCall, contextCompaction
+    }
+
+    var kind: Kind?
     var context = ""
     var output = ""
     var status = ""
@@ -314,7 +320,7 @@ struct SessionActivity: Equatable {
     var fileChanges: [FileChangeReference] = []
     var exitCode: Int? = nil
     var command: CommandExecutionInfo? = nil
-    // Only consecutive tool calls from the same turn may share a disclosure.
+    // Only consecutive operations from the same turn may share a disclosure.
     var groupTurn: String?
     var toolTitle: String?
     var approvalBoundary = false
@@ -330,13 +336,16 @@ struct SessionActivity: Equatable {
     }
 
     static func message(_ item: [String: Any], key: String, previous: SessionActivity? = nil, turn: String? = nil) -> SessionMessage? {
+        guard let type = item["type"] as? String, let kind = Kind(rawValue: type) else { return nil }
         let status = item["status"] as? String ?? ""
         var data = previous ?? SessionActivity()
+        data.kind = kind
+        data.groupTurn = turn ?? data.groupTurn
         data.status = status
         let title: String
-        switch item["type"] as? String {
-        case "commandExecution":
-            let info = CommandExecutionInfo(item: item, turn: turn ?? key, previous: data.command)
+        switch kind {
+        case .commandExecution:
+            let info = CommandExecutionInfo(item: item, turn: data.groupTurn ?? key, previous: data.command)
             data.command = info
             data.groupTurn = info.turn
             data.exitCode = item["exitCode"] as? Int ?? data.exitCode
@@ -345,28 +354,33 @@ struct SessionActivity: Equatable {
             title = verb + " " + String(first.prefix(200)) + (first == info.display && first.count <= 200 ? "" : " …")
             data.context = info.raw
             if let output = item["aggregatedOutput"] as? String, !output.isEmpty { data.output = Self.tail(output) }
-        case "fileChange":
+        case .fileChange:
             let changes = item["changes"] as? [[String: Any]] ?? []
             let parsedChanges = changes.compactMap(FileChangeReference.init)
             if !parsedChanges.isEmpty || data.fileChanges.isEmpty { data.fileChanges = parsedChanges }
             let count = data.fileChanges.count
-            title = status == "inProgress"
-                ? "正在修改 \(count) 个文件"
-                : "已修改 \(count) 个文件"
+            let files = count == 0 ? "文件" : "\(count) 个文件"
+            switch status {
+            case "inProgress": title = "正在修改" + (count == 0 ? "" : " ") + files
+            case "failed": title = "文件修改失败"
+            case "declined": title = "已拒绝修改文件"
+            case "interrupted": title = "文件修改已中断"
+            default: title = "已修改" + (count == 0 ? "" : " ") + files
+            }
             // The transcript exposes file names and line ranges. The actual source is
             // loaded only after the user clicks a reference.
             data.context = ""
             data.output = ""
-        case "subAgentActivity":
+        case .subAgentActivity:
             let kind = item["kind"] as? String ?? "started"
             title = ["started": "Started", "interacted": "Interacted with", "interrupted": "Interrupted", "completed": "Completed"][kind] ?? kind.capitalized
+            data.status = kind == "started" || kind == "interacted" ? "inProgress" : kind
             let id = item["agentThreadId"] as? String ?? ""
             let path = item["agentPath"] as? String ?? ""
             if !id.isEmpty || !path.isEmpty {
                 data.agentTargets = [AgentThreadTarget(id: id, path: path.isEmpty ? id : path)]
             }
-            data.status = kind
-        case "collabAgentToolCall":
+        case .collabAgentToolCall:
             title = item["tool"] as? String ?? "Agent"
             let states = item["agentsStates"] as? [String: [String: Any]] ?? [:]
             var seen = Set<String>()
@@ -380,8 +394,7 @@ struct SessionActivity: Equatable {
                 [id, state["status"] as? String, state["message"] as? String].compactMap { $0 }.joined(separator: " · ")
             }
             data.context = Self.tail(([item["prompt"] as? String].compactMap { $0 } + rows).joined(separator: "\n"))
-        case "mcpToolCall", "dynamicToolCall":
-            data.groupTurn = turn ?? data.groupTurn
+        case .mcpToolCall, .dynamicToolCall:
             let name = [item["server"] as? String ?? item["namespace"] as? String, item["tool"] as? String]
                 .compactMap { $0 }.joined(separator: " / ")
             title = name.isEmpty ? "工具调用" : name
@@ -399,12 +412,12 @@ struct SessionActivity: Equatable {
             let error = (item["error"] as? [String: Any])?["message"] as? String
             let final = (parts.compactMap { $0["text"] as? String } + [error].compactMap { $0 }).joined(separator: "\n")
             if !final.isEmpty { data.output = Self.tail(final) }
-        case "webSearch":
-            data.groupTurn = turn
+        case .webSearch:
             data.context = item["query"] as? String ?? data.context
             title = "网页搜索"
-            data.toolTitle = data.context.isEmpty ? title : title + " “" + String(data.context.prefix(160)) + "”"
-        default: return nil
+            data.toolTitle = data.context.isEmpty ? "搜索网页" : "搜索网页“" + String(data.context.prefix(160)) + "”"
+        case .contextCompaction:
+            title = status == "inProgress" ? "正在压缩会话上下文" : "压缩会话上下文"
         }
         return SessionMessage(id: key, role: "tool", text: title, activity: data)
     }
@@ -556,6 +569,7 @@ final class Session: ObservableObject {
     @Published private(set) var lastUsage: SessionUsage?
     private var activeTurnOutputTokens: Int?
     @Published private(set) var queuedSubmissions: [SessionQueuedSubmission] = []
+    private var queueReadRevision = 0
     @Published private(set) var contextWindow: Int?
     @Published private(set) var runningSince: Date?
     var outputTPS: Double { outputTPSTracker.rate() }
@@ -1051,7 +1065,14 @@ final class Session: ObservableObject {
             let fullDetail = turns.allSatisfy { ($0["itemsView"] as? String ?? "full") == "full" }
             let cursor = result["turnsBackwardsCursor"] as? String
             guard let id, !fullDetail || (cursor != nil && !startsAtBeginning) else {
-                self.installWriter(summary, result: result, turns: turns)
+                // Let SwiftUI commit the selection and connecting state before
+                // projecting a potentially large transcript on the main actor.
+                Task { @MainActor [weak self] in
+                    await Task.yield()
+                    guard let self, self.threadRevision == revision,
+                          self.pendingResumeID == id else { return }
+                    self.installWriter(summary, result: result, turns: turns)
+                }
                 return
             }
             // The writer is already subscribed. Keep its live updates in order until
@@ -1063,12 +1084,22 @@ final class Session: ObservableObject {
             }) { [weak self] earlier, error in
                 guard let self else { return }
                 if !fullDetail, let earlier {
-                    self.installWriter(summary, result: result, turns: earlier)
+                    Task { @MainActor [weak self] in
+                        await Task.yield()
+                        guard let self, self.threadRevision == revision,
+                              self.pendingResumeID == id else { return }
+                        self.installWriter(summary, result: result, turns: earlier)
+                    }
                     return
                 }
                 let latestIDs = Set(turns.compactMap { $0["id"] as? String })
                 let prefix = (earlier ?? []).filter { !latestIDs.contains($0["id"] as? String ?? "") }
-                self.installWriter(summary, result: result, turns: prefix + turns, historyError: error)
+                Task { @MainActor [weak self] in
+                    await Task.yield()
+                    guard let self, self.threadRevision == revision,
+                          self.pendingResumeID == id else { return }
+                    self.installWriter(summary, result: result, turns: prefix + turns, historyError: error)
+                }
             }
         }
     }
@@ -1551,13 +1582,19 @@ final class Session: ObservableObject {
         start("thread/queue/start", params: params, thread: threadID)
     }
 
+    // The app-server queue extension starts one FIFO entry when the thread becomes
+    // idle, except after interruption. Do not also dispatch from turn/completed:
+    // that races the server and can start a second entry or report a false error.
     private func refreshQueuedSubmissions() {
+        queueReadRevision += 1
+        let revision = queueReadRevision
         guard connected, let threadID else {
             queuedSubmissions = []
             return
         }
-        request("thread/queue/list", ["threadId": threadID, "limit": 100]) { [weak self] result, _ in
-            guard let self, self.threadID == threadID else { return }
+        request("thread/queue/list", ["threadId": threadID, "limit": 100]) { [weak self] result, problem in
+            guard let self, self.threadID == threadID,
+                  self.queueReadRevision == revision, problem == nil else { return }
             let submissions = result?["data"] as? [Object] ?? []
             self.queuedSubmissions = submissions.compactMap { self.makeQueuedSubmission($0) }
         }
@@ -2166,6 +2203,7 @@ final class Session: ObservableObject {
             activeTurnOutputTokens = nil
             if runningSince == nil { runningSince = Self.startTime(turn) }
             beginTurn(turnID)
+            refreshQueuedSubmissions()
             if stopRequested { interrupt(turnID) }
         case "turn/completed":
             flushText()
@@ -2194,6 +2232,7 @@ final class Session: ObservableObject {
                 render(item, turn: turnID, backgroundExit: items.exits.contains(item["id"] as? String ?? ""))
             }
             loadBrowserPreviews()
+            refreshQueuedSubmissions()
             if turn?["status"] as? String == "failed" {
                 fail((turn?["error"] as? Object)?["message"] as? String ?? "本次运行失败。")
             } else {
@@ -2234,7 +2273,11 @@ final class Session: ObservableObject {
                 render(["id": id, "type": "fileChange", "changes": changes, "status": "inProgress"], turn: turnID)
             }
         case "item/started", "item/completed":
-            if let item = params["item"] as? Object {
+            if var item = params["item"] as? Object {
+                // Some operations (notably web searches) only report status via the event.
+                if item["status"] == nil, let type = item["type"] as? String, SessionActivity.Kind(rawValue: type) != nil {
+                    item["status"] = method == "item/started" ? "inProgress" : "completed"
+                }
                 reconnectStatus = nil
                 if let id = item["id"] as? String, pendingText?.id == turnID + ":" + id,
                    TranscriptWebPreview.isCompletion(item) { pendingText = nil }
@@ -2358,7 +2401,7 @@ final class Session: ObservableObject {
         if let item = params["itemId"] as? String { boundaries.append(turn + ":" + item) }
         // A standalone permission request can occur between commands without a visible row.
         if method == "item/permissions/requestApproval", let previous = messages.last,
-           previous.activity?.command?.turn == turn { boundaries.append(previous.id) }
+           previous.activity?.groupTurn == turn { boundaries.append(previous.id) }
         for key in boundaries where approvalItems.insert(key).inserted {
             if let index = messageIndex[key] {
                 messages[index].activity?.approvalBoundary = true
@@ -2678,7 +2721,6 @@ final class Session: ObservableObject {
         case "exitedReviewMode":
             role = "assistant"
             text = item["review"] as? String ?? "审查已完成。"
-        case "contextCompaction": text = "压缩会话上下文"
         default: return nil
         }
         guard !text.isEmpty || !images.isEmpty else { return nil }
@@ -2778,6 +2820,7 @@ final class Session: ObservableObject {
         workingDirectory = nil
         relatedWorktreeDirectories = []
         queuedSubmissions = []
+        queueReadRevision += 1
         worktreeScanRevision += 1
         draftSkillSelections = [:]
         draftAppSelections = [:]
