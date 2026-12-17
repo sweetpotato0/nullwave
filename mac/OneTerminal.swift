@@ -1162,163 +1162,111 @@ private struct HistoryLoadingRow: View {
 
 struct FileChangeRow: View {
     let message: SessionMessage
-    @Environment(\.conversationFileChangePreview) private var preview
-    @Environment(\.conversationFileChangeOpenDefault) private var openDefault
+    var compact = false
+    @Environment(\.conversationActivityPreview) private var activityPreview
+    @Environment(\.transcriptSession) private var source
     @Environment(\.nativeTerminalType) private var typography
-    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
-    @ObservedObject private var themeAppearance = ThemeAppearance.shared
-    private var theme: String { themeAppearance.previewTheme ?? savedTheme }
 
+    private var size: CGFloat { typography.pointSize * (compact ? 0.9 : 1) }
     private var changes: [FileChangeReference] { message.activity?.fileChanges ?? [] }
-    private var changeGroups: [FileChangeGroup] {
+    private var changeGroups: [FileChangeGroup] { FileChangeGroup.group(changes) }
+    private var operation: FileChangeOperation {
+        FileChangeOperation.combined(changes)
+    }
+    private var summaryText: String {
+        let count = changeGroups.count
+        guard count > 0 else { return message.text }
+        let summary = operation.summary(fileCount: count, status: message.activity?.status ?? "")
+        let names = changeGroups.prefix(2).map { ($0.path as NSString).lastPathComponent }
+        let remaining = count - names.count
+        let files = names.joined(separator: "、") + (remaining > 0 ? "、+\(remaining)" : "")
+        return "\(summary) · \(files)"
+    }
+    private var tint: Color {
+        switch message.activity?.status {
+        case "inProgress": TerminalInk.cyan
+        case "failed", "declined": TerminalInk.pink
+        case "interrupted": TerminalInk.amber
+        default: TerminalInk.subtle
+        }
+    }
+
+    var body: some View {
+        Button {
+            activityPreview?(message, source)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: operation.icon).frame(width: size)
+                Text(verbatim: summaryText).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 5)
+                FileChangeStats(additions: changeGroups.reduce(0) { $0 + $1.additions },
+                                deletions: changeGroups.reduce(0) { $0 + $1.deletions },
+                                typography: typography, size: size)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .font(typography.font(size: size))
+        .foregroundStyle(tint)
+        .disabled(activityPreview == nil)
+        .accessibilityHint("打开文件变更详情")
+    }
+}
+
+struct FileChangeGroup: Identifiable {
+    let path: String
+    var changes: [FileChangeReference]
+
+    var id: String { path }
+    var operation: FileChangeOperation { FileChangeOperation.combined(changes) }
+    var additions: Int { changes.reduce(0) { $0 + $1.additions } }
+    var deletions: Int { changes.reduce(0) { $0 + $1.deletions } }
+    static func group(_ changes: [FileChangeReference]) -> [FileChangeGroup] {
         var groups = [FileChangeGroup]()
+        var indices = [String: Int]()
         for change in changes {
-            if let index = groups.firstIndex(where: { $0.path == change.path }) {
+            if let index = indices[change.path] {
                 groups[index].changes.append(change)
             } else {
+                indices[change.path] = groups.count
                 groups.append(FileChangeGroup(path: change.path, changes: [change]))
             }
         }
         return groups
     }
-    private var summaryText: String {
-        let count = changeGroups.count
-        guard count > 0 else { return message.text }
-        let status = message.activity?.status ?? ""
-        let verb: String
-        switch status {
-        case "inProgress": verb = "正在修改"
-        case "failed": verb = "文件修改失败"
-        case "declined": verb = "已拒绝修改"
-        case "interrupted": verb = "文件修改已中断"
-        default: verb = "已修改"
-        }
-        let names = changeGroups.prefix(2).map { ($0.path as NSString).lastPathComponent }
-        let remaining = count - names.count
-        let files = names.joined(separator: "、") + (remaining > 0 ? "、+\(remaining)" : "")
-        return "\(verb) \(count) 个文件 · \(files)"
-    }
-    private var tint: Color {
-        message.activity?.status == "inProgress" ? TerminalInk.cyan : TerminalInk.green
-    }
-    @State private var showsFiles = false
-    @State private var expandedPaths = Set<String>()
+}
+
+struct FileChangeStats: View {
+    let additions: Int
+    let deletions: Int
+    let typography: TerminalTypography
+    var size: CGFloat? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Button {
-                withAnimation(.easeOut(duration: 0.16)) { showsFiles.toggle() }
-            } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Image(systemName: "pencil.line").foregroundStyle(tint)
-                    Text(verbatim: summaryText).fontWeight(.medium).foregroundStyle(tint)
-                        .lineLimit(2).truncationMode(.tail)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Image(systemName: showsFiles ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(TerminalInk.subtle)
-                }
-                .contentShape(Rectangle())
+        HStack(spacing: 0) {
+            if additions > 0 {
+                Text("+\(additions)").foregroundStyle(TerminalInk.green)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(summaryText)
-            .accessibilityValue(showsFiles ? "已展开文件列表" : "已收起文件列表")
-
-            if showsFiles {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(changeGroups) { group in
-                        VStack(alignment: .leading, spacing: 0) {
-                            Button {
-                                withAnimation(.easeOut(duration: 0.16)) {
-                                    if expandedPaths.contains(group.id) {
-                                        expandedPaths.remove(group.id)
-                                    } else {
-                                        expandedPaths.insert(group.id)
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 7) {
-                                    Image(systemName: "doc.text").foregroundStyle(TerminalInk.green)
-                                    Text(verbatim: group.path)
-                                        .fontWeight(.medium).foregroundStyle(TerminalInk.text)
-                                        .lineLimit(1).truncationMode(.middle)
-                                    Spacer(minLength: 2)
-                                    if let rangeLabel = group.rangeLabel {
-                                        Text(rangeLabel)
-                                            .font(NWInk.mono(10))
-                                            .foregroundStyle(TerminalInk.cyan)
-                                            .fixedSize()
-                                    }
-                                    Image(systemName: expandedPaths.contains(group.id) ? "chevron.down" : "chevron.right")
-                                        .font(.system(size: 9, weight: .semibold)).foregroundStyle(TerminalInk.subtle)
-                                }
-                                .padding(.horizontal, 8).padding(.vertical, 5)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(TerminalInk.green.opacity(0.045), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("文件：\(group.path)")
-                            .contextMenu {
-                                Button("在默认应用中打开") {
-                                    if let change = group.changes.first { openDefault?(change) }
-                                }
-                                    .disabled(openDefault == nil)
-                            }
-                            if expandedPaths.contains(group.id) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    ForEach(group.changes) { change in
-                                        ChangeSnippet(change: change)
-                                    }
-                                }
-                                .padding(.leading, 25).padding(.trailing, 6).padding(.bottom, 4)
-                            }
-                        }
-                    }
-                }
-                .padding(.leading, 18)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+            if additions > 0 && deletions > 0 {
+                Text(", ").foregroundStyle(TerminalInk.subtle)
+            }
+            if deletions > 0 {
+                Text("-\(deletions)").foregroundStyle(TerminalInk.pink)
             }
         }
-        .font(typography.font(size: typography.pointSize))
-        .padding(.horizontal, 3).padding(.vertical, 2)
+        .font(typography.font(size: (size ?? typography.pointSize) * 0.88))
+        .fixedSize()
+        .accessibilityElement(children: .combine)
     }
 }
 
-private struct FileChangeGroup: Identifiable {
-    let path: String
-    var changes: [FileChangeReference]
-
-    var id: String { path }
-    var rangeLabel: String? {
-        let ranges = changes.compactMap(\.range)
-        guard ranges.count == 1, let range = ranges.first else {
-            return changes.count > 1 ? "\(changes.count) 处" : nil
-        }
-        return range.lowerBound == range.upperBound
-            ? "L\(range.lowerBound)"
-            : "L\(range.lowerBound)-L\(range.upperBound)"
-    }
-}
-
-private struct ChangeSnippet: View {
+struct ChangeSnippet: View {
     let change: FileChangeReference
     @Environment(\.nativeTerminalType) private var typography
     private var rows: [(kind: Character, number: String, text: String)] {
-        let lines = change.diffText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        var result: [(Character, String, String)] = []
-        var old = 0, new = 0
-        for line in lines {
-            if line.hasPrefix("@@") {
-                let pattern = try? NSRegularExpression(pattern: #"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@"#)
-                if let m = pattern?.firstMatch(in: line, range: NSRange(location: 0, length: line.utf16.count)),
-                   let r = Range(m.range(at: 1), in: line), let n = Int(line[r]) { new = n }
-                continue
-            }
-            guard !line.hasPrefix("diff "), !line.hasPrefix("index "), !line.hasPrefix("---"), !line.hasPrefix("+++") else { continue }
-            if line.hasPrefix("+") { result.append(("+", "\(new)", String(line.dropFirst()))); new += 1 }
-            else if line.hasPrefix("-") { result.append(("-", "", String(line.dropFirst()))); old += 1 }
-            else if line.hasPrefix(" ") { result.append((" ", "\(new)", String(line.dropFirst()))); old += 1; new += 1 }
+        let result: [(Character, String, String)] = change.diffLines.map {
+            ($0.kind, $0.kind == "-" ? "" : String($0.lineNumber), $0.text)
         }
         let changed = result.indices.filter { result[$0].0 != " " }
         guard let first = changed.first else { return Array(result.prefix(8)) }

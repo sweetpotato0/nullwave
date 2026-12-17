@@ -6,10 +6,20 @@ import UniformTypeIdentifiers
 private enum StationDestination: Equatable { case terminal, matrix, dashboard, files, scheduledTasks }
 private enum Layer { case settings, palette, newProject, prompts, wheel, sessionMenu, rename, handoff, archive }
 
+private struct StationWorkAreaBounds: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>?
+
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
 @MainActor
-private final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private let networkStatus = MenuBarNetworkStatus()
     private var preferencesObserver: AnyCancellable?
+    var hasActiveWork: () -> Bool = { false }
+    private var confirmingTermination = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UserDefaults.standard.register(defaults: [MenuBarNetworkStatus.preference: true])
@@ -30,7 +40,40 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         networkStatus.setEnabled(false)
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !confirmingTermination else { return .terminateCancel }
+        guard hasActiveWork() else { return .terminateNow }
+        confirmingTermination = true
+        defer { confirmingTermination = false }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "仍有会话正在执行"
+        alert.informativeText = "退出 Nullwave 将中断正在执行或等待处理的会话与定时任务。"
+        alert.addButton(withTitle: "继续运行")
+        alert.addButton(withTitle: "退出")
+        alert.buttons[1].keyEquivalent = ""
+        let cancelKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.window === alert.window, event.keyCode == 53 else { return event }
+            alert.buttons[0].performClick(nil)
+            return nil
+        }
+        defer { if let cancelKeyMonitor { NSEvent.removeMonitor(cancelKeyMonitor) } }
+        sender.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard let window = sender.windows.first(where: { $0.identifier?.rawValue == WorkbenchApp.stationWindowID }) else {
+            return true
+        }
+        if sender.isHidden { sender.unhide(nil) }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        return false
+    }
 }
 
 enum Action: String, CaseIterable {
@@ -142,7 +185,9 @@ struct WorkbenchApp: App {
 
     var body: some Scene {
         Window("Nullwave", id: Self.stationWindowID) {
-            Desktop(shelf: shared.shelf, changes: shared.changes, inspector: shared.inspector, shared: shared).preferredColorScheme(OneStyle.isLight(themeAppearance.previewTheme ?? savedTheme) ? .light : .dark)
+            Desktop(shelf: shared.shelf, changes: shared.changes, inspector: shared.inspector, shared: shared)
+                .preferredColorScheme(OneStyle.isLight(themeAppearance.previewTheme ?? savedTheme) ? .light : .dark)
+                .onAppear { delegate.hasActiveWork = { [weak state = shared] in state?.hasActiveWork ?? false } }
         }
         .defaultSize(width: 1340, height: 824)
         .windowStyle(.hiddenTitleBar)
@@ -201,19 +246,49 @@ final class SharedWorkbenchState: ObservableObject {
     let inspector = StationInspectorState()
     @Published var worktreeFileContext: (project: URL, root: URL)?
     @Published var scheduledTasksPanelProject: String?
+    var hasActiveWork: Bool { shelf.projects.contains(where: \.hasExecutingSessions) || scheduledTasks.hasActiveExecutions }
     init() {
         shelf = Desktop.launchShelf()
         scheduledTasks = ScheduledTaskStore(shelf: shelf)
     }
 }
 
+/// Keep the station's view tree alive while its window is hidden, including drafts.
+@MainActor
+final class StationWindowDelegate: NSObject, NSWindowDelegate {
+    private let originalDelegate: NSWindowDelegate?
+
+    init(forwarding delegate: NSWindowDelegate?) {
+        originalDelegate = delegate
+        super.init()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.orderOut(nil)
+        return false
+    }
+
+    override func responds(to selector: Selector!) -> Bool {
+        super.responds(to: selector) || originalDelegate?.responds(to: selector) == true
+    }
+
+    override func forwardingTarget(for selector: Selector!) -> Any? {
+        if originalDelegate?.responds(to: selector) == true { return originalDelegate }
+        return super.forwardingTarget(for: selector)
+    }
+}
+
 private struct WindowChrome: NSViewRepresentable {
     final class Host: NSView {
         private var configured = false
+        private var stationDelegate: StationWindowDelegate?
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard let window, !configured else { return }
             configured = true
+            let delegate = StationWindowDelegate(forwarding: window.delegate)
+            stationDelegate = delegate
+            window.delegate = delegate
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
             window.isMovableByWindowBackground = false
@@ -335,28 +410,31 @@ private struct Desktop: View {
             let limits: ClosedRange<CGFloat> = 176...max(176, min(540, width - 540))
             let sideWidth = min(limits.upperBound, max(limits.lowerBound, projectIndexWidth))
             ZStack {
-                OneStyle.background(theme)
-                VStack(spacing: 0) {
-                    stationTopBar
-                    HStack(spacing: 0) {
-                        if sidebar {
-                            projectSidebar(width: sideWidth)
-                            StationColumnDivider(width: $projectIndexWidth, visibleWidth: sideWidth,
-                                                 limits: limits, defaultWidth: 244, label: "调整项目与会话列表宽度")
-                        }
-                        GeometryReader { space in
-                            VStack(spacing: 0) {
-                                workspaceColumn
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ZStack {
+                    OneStyle.background(theme)
+                    VStack(spacing: 0) {
+                        stationTopBar
+                        HStack(spacing: 0) {
+                            if sidebar {
+                                projectSidebar(width: sideWidth)
+                                StationColumnDivider(width: $projectIndexWidth, visibleWidth: sideWidth,
+                                                     limits: limits, defaultWidth: 244, label: "调整项目与会话列表宽度")
                             }
+                            workspaceColumn
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .anchorPreference(key: StationWorkAreaBounds.self, value: .bounds) { $0 }
+                        }
+                        .padding(.horizontal, 6).padding(.vertical, 5)
+                        StationToolStrip(shelf: shelf, splitOpen: splitVisible, run: run)
+                    }.disabled(layer != nil)
+                    OneBackdrop(scene: backdrop, still: still).allowsHitTesting(false).accessibilityHidden(true)
+                }
+                .overlayPreferenceValue(StationWorkAreaBounds.self) { anchor in
+                    GeometryReader { space in
+                        if let detail {
+                            detailOverlay(detail, in: space.size, workArea: anchor.map { space[$0] })
                         }
                     }
-                    .padding(.horizontal, 6).padding(.vertical, 5)
-                    StationToolStrip(shelf: shelf, splitOpen: splitVisible, run: run)
-                }.disabled(layer != nil)
-                OneBackdrop(scene: backdrop, still: still).allowsHitTesting(false).accessibilityHidden(true)
-                if let detail {
-                    detailOverlay(detail, in: geometry.size)
                 }
                 if let layer {
                     popup(layer, in: geometry.size)
@@ -483,22 +561,21 @@ private struct Desktop: View {
         }
     }
 
-    @ViewBuilder private func detailOverlay(_ destination: StationDestination, in size: CGSize) -> some View {
+    @ViewBuilder private func detailOverlay(_ destination: StationDestination, in size: CGSize, workArea: CGRect?) -> some View {
         let limits: ClosedRange<CGFloat> = 176...max(176, min(540, size.width - 540))
         let sidebarWidth = min(limits.upperBound, max(limits.lowerBound, CGFloat(projectIndexWidth)))
         let sidebarEdge = sidebar ? 6 + sidebarWidth + 8 : 8
-        // The detail surface owns the complete work area. Extending it to the
-        // window edge avoids a visible strip of the terminal behind usage and
-        // overview panels.
-        let panelWidth = max(320, size.width - sidebarEdge)
-        let panelX = sidebarEdge
-        // The title bar and the workbench's five point body inset end at 54pt.
-        // Starting there makes the sheet line up with the right work area.
-        let panelY = 54.0
-        let panelBottom = 0.0
-        let originX = min(1, max(0, (detailOrigin.x - panelX) / panelWidth))
-        let originY = min(1, max(0, (detailOrigin.y - panelY) / max(1, size.height - panelY - panelBottom)))
-        Color.black.opacity(0.22)
+        let scheduledTasks = destination == .scheduledTasks
+        let fallback = CGRect(x: sidebarEdge, y: 54, width: max(320, size.width - sidebarEdge),
+                              height: max(270, size.height - 54))
+        let scheduledFallback = CGRect(x: sidebar ? sidebarEdge : 6, y: 54,
+                                       width: max(1, size.width - (sidebar ? sidebarEdge : 6) - 6),
+                                       height: max(1, size.height - 54 - 39))
+        let panelFrame = scheduledTasks ? (workArea ?? scheduledFallback) : fallback
+        let shape = RoundedRectangle(cornerRadius: scheduledTasks ? 13 : 16, style: .continuous)
+        let originX = min(1, max(0, (detailOrigin.x - panelFrame.minX) / max(1, panelFrame.width)))
+        let originY = min(1, max(0, (detailOrigin.y - panelFrame.minY) / max(1, panelFrame.height)))
+        Color.black.opacity(scheduledTasks ? (OneStyle.isLight(theme) ? 0.08 : 0.12) : 0.22)
             .ignoresSafeArea()
             .contentShape(Rectangle())
             .onTapGesture { closeDetail() }
@@ -517,18 +594,17 @@ private struct Desktop: View {
                     OneDashboard(shelf: shelf, workspace: workspace)
                 }
             }
-            .frame(width: panelWidth,
-                   height: max(270, size.height - panelY - panelBottom), alignment: .topLeading)
-            // Use a rectangular fill so the overlay fully covers the work area
-            // at every corner. Keep the rounded border as a visual treatment.
-            .background(NWInk.panel)
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(NWInk.edge).allowsHitTesting(false))
-            .shadow(color: .black.opacity(0.38), radius: 24, y: 12)
+            .frame(width: panelFrame.width, height: panelFrame.height, alignment: .topLeading)
+            .background(scheduledTasks ? NWInk.base : NWInk.panel)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(NWInk.edge).allowsHitTesting(false))
+            .shadow(color: .black.opacity(scheduledTasks ? 0.12 : 0.38),
+                    radius: scheduledTasks ? 10 : 24, y: scheduledTasks ? 3 : 12)
         }
-        .padding(.top, panelY)
-        .padding(.leading, sidebarEdge)
-        .padding(.trailing, 0)
-        .padding(.bottom, 0)
+        .padding(.top, panelFrame.minY)
+        .padding(.leading, panelFrame.minX)
+        .padding(.trailing, max(0, size.width - panelFrame.maxX))
+        .padding(.bottom, max(0, size.height - panelFrame.maxY))
         .transition(.scale(scale: 0.08, anchor: UnitPoint(x: originX, y: originY)).combined(with: .opacity))
     }
 

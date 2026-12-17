@@ -335,6 +335,10 @@ final class Workspace: ObservableObject {
     }
     var canChangeProject: Bool { browser.canNavigate && slots.allSatisfy(\.canClose) }
     var canOpenThread: Bool { projectURL != nil && browser.phase == .ready }
+    var hasExecutingSessions: Bool {
+        slots.contains { $0.phase == .running || $0.phase == .waiting }
+            || retiringSlots.values.contains { $0.phase == .running || $0.phase == .waiting }
+    }
 
     var savedProject: SavedProject? {
         guard let projectURL else { return nil }
@@ -595,6 +599,28 @@ final class Workspace: ObservableObject {
         initialActions[id] = nil
         observers[id] = nil
         codexTUITerminalObservers[id] = nil
+        slot.session.close(force: true)
+        slot.claude?.close()
+        refreshHistory()
+        objectWillChange.send()
+    }
+
+    /// Unbinds a task-owned slot after its configuration changes or the task is
+    /// deleted. Selected or busy slots remain open as regular user conversations.
+    func retireScheduledTaskSlot(for taskID: UUID) {
+        guard let index = slots.firstIndex(where: { $0.scheduledTaskID == taskID }) else { return }
+        let current = slots[index]
+        let slotID = current.id
+        if selectedID == slotID || !current.canClose
+            || current.phase == .connecting || current.phase == .running || current.phase == .waiting {
+            slots[index].scheduledTaskID = nil
+            objectWillChange.send()
+            return
+        }
+        let slot = slots.remove(at: index)
+        initialActions[slotID] = nil
+        observers[slotID] = nil
+        codexTUITerminalObservers[slotID] = nil
         slot.session.close(force: true)
         slot.claude?.close()
         refreshHistory()

@@ -2,6 +2,7 @@
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 case "${1:-}" in
+    app-lifecycle) tests=("$repo/tests/AppLifecycleTests.swift") ;;
     conversation-inspector) tests=("$repo/tests/ConversationInspectorTests.swift") ;;
     child-polling) tests=("$repo/tests/ChildPollingTests.swift") ;;
     overview-scroll) tests=("$repo/tests/OverviewScrollTests.swift") ;;
@@ -17,7 +18,7 @@ case "${1:-}" in
     codex-tui-events) tests=("$repo/tests/CodexTUIEventPresentationTests.swift") ;;
     transcript-work) tests=("$repo/tests/TranscriptWorkTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
-    *) echo "Usage: $0 {conversation-inspector|child-polling|overview-scroll|session-badge|session-input|scheduled-tasks|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events|transcript-work} [arguments ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {app-lifecycle|conversation-inspector|child-polling|overview-scroll|session-badge|session-input|scheduled-tasks|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events|transcript-work} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift
@@ -33,6 +34,14 @@ for file in "$repo"/mac/*.swift; do
     fi
 done
 executable="$stage/test"
+if [[ "$suite" == app-lifecycle ]]; then
+    contents="$stage/AppLifecycleTests.app/Contents"
+    executable="$contents/MacOS/Nullwave"
+    mkdir -p "$contents/MacOS" "$stage/codex" "$stage/claude"
+    cp "$repo/mac/Info.plist" "$contents/Info.plist"
+    /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.app-lifecycle' "$contents/Info.plist"
+    export CODEX_HOME="$stage/codex" CLAUDE_CONFIG_DIR="$stage/claude"
+fi
 if [[ "$suite" == session-input ]]; then
     contents="$stage/SessionInputTests.app/Contents"
     executable="$contents/MacOS/Nullwave"

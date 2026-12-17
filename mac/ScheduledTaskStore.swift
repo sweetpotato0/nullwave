@@ -90,6 +90,7 @@ final class ScheduledTaskStore: ObservableObject {
         }
         guard !isRunning(task.id) else { problem = "请等待执行结束或停止后再编辑任务。"; return false }
         let previous = tasks
+        let previousTask = tasks.first(where: { $0.id == task.id })
         task.projectPath = directory.path
         task.updatedAt = Date()
         if let index = tasks.firstIndex(where: { $0.id == task.id }) {
@@ -106,6 +107,10 @@ final class ScheduledTaskStore: ObservableObject {
             tasks.append(task)
         }
         guard persist() else { tasks = previous; return false }
+        if let previousTask, task.requiresSessionRetirement(comparedTo: previousTask) {
+            shelf.projects.first(where: { $0.projectURL?.path == previousTask.projectPath })?
+                .retireScheduledTaskSlot(for: task.id)
+        }
         requestNotificationAccess(for: task)
         return true
     }
@@ -135,12 +140,18 @@ final class ScheduledTaskStore: ObservableObject {
 
     func delete(_ id: UUID) {
         guard !isRunning(id) else { problem = "请先停止正在执行的任务。"; return }
+        let task = tasks.first(where: { $0.id == id })
         let previous = tasks
         tasks.removeAll { $0.id == id }
-        if !persist() { tasks = previous }
+        guard persist() else { tasks = previous; return }
+        if let task {
+            shelf.projects.first(where: { $0.projectURL?.path == task.projectPath })?
+                .retireScheduledTaskSlot(for: id)
+        }
     }
 
     func isRunning(_ id: UUID) -> Bool { executions[id] != nil }
+    var hasActiveExecutions: Bool { !executions.isEmpty }
 
     func runNow(_ id: UUID) {
         guard storageAvailable, !shuttingDown, let task = tasks.first(where: { $0.id == id }), !isRunning(id) else { return }

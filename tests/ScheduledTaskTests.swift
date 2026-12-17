@@ -74,6 +74,26 @@ struct ScheduledTaskTests {
         task.completedAt = nil
         print("PASS one-time schedules terminate and paused or completed tasks have no next execution")
 
+        var previousTask = ScheduledTask(projectPath: "/tmp/project", name: "会话复用", prompt: "检查项目",
+                                          newConversation: false)
+        var editedTask = previousTask
+        precondition(!editedTask.requiresSessionRetirement(comparedTo: previousTask))
+        editedTask.agent = .claude
+        precondition(editedTask.requiresSessionRetirement(comparedTo: previousTask),
+                     "changing agents must retire the prior task-owned session")
+        editedTask = previousTask
+        editedTask.projectPath = "/tmp/other-project"
+        precondition(editedTask.requiresSessionRetirement(comparedTo: previousTask),
+                     "changing projects must retire the prior task-owned session")
+        editedTask = previousTask
+        editedTask.newConversation = true
+        precondition(editedTask.requiresSessionRetirement(comparedTo: previousTask),
+                     "switching to a fresh conversation must retire the reused slot")
+        previousTask.newConversation = true
+        precondition(!previousTask.requiresSessionRetirement(comparedTo: editedTask),
+                     "switching to reuse mode can continue the most recent scheduled conversation")
+        print("PASS session retirement follows task project, agent and conversation settings")
+
         let runThrough = date("2026-12-18T12:00:00Z")
         var dueTask = ScheduledTask(projectPath: "/tmp/project", name: "日报", prompt: "生成日报",
                                     schedule: ScheduledTaskSchedule(frequency: .daily, hour: 9, minute: 30,

@@ -23,6 +23,60 @@ enum TranscriptWorkTests {
         let first = command("command-1", turn: "turn-1")
         let change = fileChange("change-1", turn: "turn-1")
         let second = command("command-2", turn: "turn-1")
+        let diffChange = FileChangeReference(change: [
+            "path": "Sources/Changed.swift",
+            "kind": ["type": "update"],
+            "diff": "--- a/Sources/Changed.swift\n+++ b/Sources/Changed.swift\n@@ -1 +1,2 @@\n-old\n+new\n+extra"
+        ])!
+        precondition(diffChange.operation == .modified && diffChange.additions == 2 && diffChange.deletions == 1)
+        let addedChange = FileChangeReference(change: ["path": "Sources/New.swift", "kind": ["type": "add"],
+            "diff": "first\nsecond\n"])!
+        let deletedChange = FileChangeReference(change: ["path": "Sources/Old.swift", "kind": ["type": "delete"],
+            "diff": "first\nsecond\n"])!
+        precondition(addedChange.operation == .added && deletedChange.operation == .deleted)
+        precondition(addedChange.additions == 2 && addedChange.deletions == 0)
+        precondition(deletedChange.additions == 0 && deletedChange.deletions == 2)
+        precondition(addedChange.diffLines.map(\.text) == ["first", "second"])
+        let rawMarkdown = FileChangeReference(change: ["path": "Notes.md", "kind": ["type": "add"],
+            "diff": "--- header\n+++ body\n\nlast"])!
+        precondition(rawMarkdown.additions == 4 && rawMarkdown.deletions == 0)
+        precondition(rawMarkdown.diffLines.map(\.text) == ["--- header", "+++ body", "", "last"])
+        let addedPatch = FileChangeReference(change: ["path": "Sources/Git.swift",
+            "diff": "diff --git a/Sources/Git.swift b/Sources/Git.swift\nnew file mode 100644\n--- /dev/null\n+++ b/Sources/Git.swift\n@@ -0,0 +1,2 @@\n+first\n+second\n"])!
+        precondition(addedPatch.operation == .added && addedPatch.additions == 2 && addedPatch.deletions == 0)
+        let renamedChange = FileChangeReference(change: ["path": "Sources/Old.swift",
+            "kind": ["type": "update", "move_path": "Sources/Renamed.swift"]])!
+        let unmovedChange = FileChangeReference(change: ["path": "Sources/Old.swift",
+            "kind": ["type": "update", "move_path": NSNull()]])!
+        precondition(renamedChange.operation == .renamed && unmovedChange.operation == .modified)
+
+        let headerLikeContent = FileChangeReference(change: ["path": "Sources/Content.txt",
+            "diff": "--- a/Sources/Content.txt\n+++ b/Sources/Content.txt\n@@ -7,2 +7,2 @@\n--- old content\n+++ new content\n same\n\\ No newline at end of file\n"])!
+        precondition(headerLikeContent.additions == 1 && headerLikeContent.deletions == 1)
+        precondition(headerLikeContent.diffLines.map(\.text) == ["-- old content", "++ new content", "same"])
+        precondition(headerLikeContent.startLine == 7 && headerLikeContent.endLine == 7)
+        let multiFile = FileChangeReference(change: ["path": "Sources/Bundle.swift",
+            "diff": "--- a/One.swift\n+++ b/One.swift\n@@ -1 +1 @@\n-old\n+new\n--- a/Two.swift\n+++ b/Two.swift\n@@ -1 +1 @@\n-before\n+after\n"])!
+        precondition(multiFile.additions == 2 && multiFile.deletions == 2)
+        let simpleDiff = FileChangeReference(change: ["path": "Sources/Simple.swift", "diff": "-old\n+new\n"])!
+        precondition(simpleDiff.additions == 1 && simpleDiff.deletions == 1)
+
+        func changedMessage(_ id: String, _ changes: [FileChangeReference], status: String = "completed") -> SessionMessage {
+            SessionActivity.message(["type": "fileChange", "status": status], key: id,
+                previous: { var activity = SessionActivity(); activity.fileChanges = changes; return activity }(),
+                turn: "changes")!
+        }
+        let addedMessage = changedMessage("added", [addedChange])
+        let deletedMessage = changedMessage("deleted", [deletedChange])
+        let renamedMessage = changedMessage("renamed", [renamedChange])
+        precondition(addedMessage.text == "新增了 1 个文件" && WorkSummary([addedMessage]).title == addedMessage.text)
+        precondition(deletedMessage.text == "删除了 1 个文件" && WorkSummary([deletedMessage]).title == deletedMessage.text)
+        precondition(renamedMessage.text == "重命名了 1 个文件")
+        precondition(WorkSummary([addedMessage, addedMessage]).title == "新增了 1 个文件")
+        precondition(WorkSummary([addedMessage, deletedMessage]).title == "变更了 2 个文件")
+        precondition(changedMessage("adding", [addedChange], status: "inProgress").text == "正在新增 1 个文件")
+        print("PASS file changes classify operations, preserve patch content, and exclude headers from counts")
+
         let grouped = TranscriptRow.project([first, change, second])
         precondition(grouped.count == 1)
         guard case .work(let work) = grouped[0] else { preconditionFailure("Expected one combined work row") }

@@ -96,9 +96,10 @@ struct WorkSummary {
             icon = "terminal"
             title = "运行了命令"
         } else if messages.allSatisfy({ $0.activity?.kind == .fileChange || $0.activity?.fileChanges.isEmpty == false }) {
-            let count = messages.reduce(0) { $0 + ($1.activity?.fileChanges.count ?? 0) }
-            icon = "pencil.line"
-            title = count == 0 ? "文件修改" : "修改了 \(count) 个文件"
+            let changes = messages.flatMap { $0.activity?.fileChanges ?? [] }
+            let operation = FileChangeOperation.combined(changes)
+            icon = operation.icon
+            title = operation.summary(fileCount: Set(changes.map(\.path)).count)
         } else if messages.allSatisfy({ $0.imageViewTurn != nil }) {
             let count = messages.reduce(0) { $0 + $1.images.count }
             icon = "photo.on.rectangle.angled"
@@ -172,7 +173,9 @@ private struct WorkSummaryRow: View {
                 ForEach(details) { message in
                     if message.imageViewTurn != nil {
                         TranscriptImageGallery(images: message.images, compact: true)
-                    } else if message.activity?.fileChanges.isEmpty == false || message.activity?.agentTargets.isEmpty == false {
+                    } else if message.activity?.fileChanges.isEmpty == false {
+                        FileChangeRow(message: message, compact: true)
+                    } else if message.activity?.agentTargets.isEmpty == false {
                         TerminalItem(message: message)
                     } else {
                         ActivityDetailRow(message: message, compact: true)

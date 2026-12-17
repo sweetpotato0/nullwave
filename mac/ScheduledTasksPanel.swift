@@ -15,6 +15,8 @@ struct ScheduledTasksPanel: View {
     @State private var filter = "all"
     @State private var selectedTaskID: UUID?
     @State private var selectedRunID: UUID?
+    @State private var compactLayout = false
+    @State private var showingCompactDetail = false
     @State private var editor: ScheduledTask?
     @State private var creating = false
     @State private var deleting: ScheduledTask?
@@ -52,41 +54,53 @@ struct ScheduledTasksPanel: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            if let problem = store.problem {
-                Label(problem, systemImage: "exclamationmark.triangle")
-                    .font(.system(size: 11)).foregroundStyle(NWInk.amber)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                    .background(NWInk.amber.opacity(0.08))
+        GeometryReader { geometry in
+            let compact = geometry.size.width < 760
+            let narrow = geometry.size.width < 420
+            VStack(spacing: 0) {
+                header
+                if let problem = store.problem {
+                    Label(problem, systemImage: "exclamationmark.triangle")
+                        .font(.system(size: 11)).foregroundStyle(NWInk.amber)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 22).padding(.vertical, 9)
+                }
+                controls(compact: compact, narrow: narrow, width: geometry.size.width)
+                Rectangle().fill(NWInk.edge.opacity(0.72)).frame(height: 1)
+                if compact {
+                    if showingCompactDetail {
+                        detailPane(compact: true)
+                    } else {
+                        taskList(compact: true)
+                    }
+                } else {
+                    HStack(spacing: 0) {
+                        taskList(compact: false)
+                            .frame(width: min(350, max(260, geometry.size.width * 0.33)))
+                        Rectangle().fill(NWInk.edge.opacity(0.72)).frame(width: 1)
+                        detailPane(compact: false)
+                    }
+                }
+                localNotice
             }
-            HStack(spacing: 0) {
-                taskList.frame(minWidth: 230, idealWidth: 290, maxWidth: 340)
-                Rectangle().fill(NWInk.edge).frame(width: 1)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        if tab == 0, let task = selectedTask { taskDetail(task) }
-                        else if tab == 1, let run = selectedRun { runDetail(run) }
-                        else { emptyDetail }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .foregroundStyle(NWInk.text)
+            .background(NWInk.base)
+            .onAppear { compactLayout = compact }
+            .onChange(of: geometry.size.width) { width in
+                compactLayout = width < 760
+                if !compactLayout { showingCompactDetail = false }
             }
-            HStack(spacing: 6) {
-                Image(systemName: "desktopcomputer")
-                Text("在这台 Mac 上执行，需要保持 Nullwave 运行和 Mac 唤醒 · 保留最近 500 条记录")
-                Spacer(minLength: 0)
-            }.font(.system(size: 10)).foregroundStyle(NWInk.muted)
-                .padding(.horizontal, 20).padding(.vertical, 11)
-                .background(NWInk.base)
         }
-        .foregroundStyle(NWInk.text).background(NWInk.panel)
         .onAppear { scope = projectPath ?? "" }
         .onChange(of: projectPath) { scope = $0 ?? "" }
         .sheet(item: $editor) { task in
             ScheduledTaskEditor(task: task, projects: projectPaths, creating: creating, problem: store.problem) { edited in
                 if store.save(edited) {
                     selectedTaskID = edited.id
-                    tab = 0
+                    if tab != 0 {
+                        tab = 0
+                        showingCompactDetail = compactLayout
+                    }
                     editor = nil
                     return true
                 }
@@ -101,116 +115,290 @@ struct ScheduledTasksPanel: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 11) {
-                Image(systemName: "clock.badge.checkmark").font(.system(size: 23)).foregroundStyle(NWInk.green)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("定时任务").font(.system(size: 22, weight: .semibold))
-                    Text("把重复的项目工作交给计划。")
-                        .font(.system(size: 11)).foregroundStyle(NWInk.muted)
-                }
-                Spacer(minLength: 8)
-                Button(action: createTask) { Label("新建任务", systemImage: "plus") }
-                    .buttonStyle(.borderedProminent).tint(NWInk.green).foregroundStyle(NWInk.base)
-                    .disabled(projectPaths.isEmpty).help(projectPaths.isEmpty ? "请先打开一个项目" : "新建定时任务")
-                ChromeButton(symbol: "xmark", label: "关闭定时任务", action: onClose)
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("定时任务").font(.system(size: 19, weight: .semibold))
+                Text("安排重复的项目工作")
+                    .font(.system(size: 12)).foregroundStyle(NWInk.muted)
             }
-            HStack(spacing: 18) {
-                Picker("任务视图", selection: $tab) {
-                    Text("任务 \(store.tasks.filter { scope.isEmpty || $0.projectPath == scope }.count)").tag(0)
-                    Text("执行记录").tag(1)
-                }.pickerStyle(.segmented).frame(width: 210)
-                Spacer(minLength: 0)
-                Picker("项目", selection: $scope) {
-                    Text("全部项目").tag("")
-                    ForEach(projectPaths, id: \.self) { path in
-                        Text(URL(fileURLWithPath: path).lastPathComponent).tag(path)
-                    }
-                }.labelsHidden().frame(maxWidth: 210).help(scope.isEmpty ? "全部项目" : scope)
+            Spacer(minLength: 8)
+            Button(action: createTask) {
+                Label("新建任务", systemImage: "plus")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(NWInk.green)
+                    .padding(.horizontal, 11).frame(height: 30)
+                    .background(NWInk.green.opacity(0.11), in: RoundedRectangle(cornerRadius: 6))
             }
-        }.padding(22)
-        .overlay(alignment: .bottom) { Rectangle().fill(NWInk.edge).frame(height: 1) }
+            .buttonStyle(StationInteraction(tint: NWInk.green, radius: 6))
+            .disabled(projectPaths.isEmpty)
+            .help(projectPaths.isEmpty ? "请先打开一个项目" : "新建定时任务")
+            ChromeButton(symbol: "xmark", label: "关闭定时任务", action: onClose)
+        }
+        .padding(.leading, 24).padding(.trailing, 18).padding(.vertical, 16)
     }
 
-    private var taskList: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                TextField("搜索任务", text: $search).textFieldStyle(.plain).accessibilityLabel("搜索定时任务")
-                if !search.isEmpty {
-                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
+    private func controls(compact: Bool, narrow: Bool, width: CGFloat) -> some View {
+        VStack(spacing: 9) {
+            if narrow {
+                HStack {
+                    tabPicker(narrow: true)
+                    Spacer(minLength: 0)
                 }
-            }.font(.system(size: 12)).foregroundStyle(NWInk.muted).padding(10)
-                .background(NWInk.base, in: RoundedRectangle(cornerRadius: 7)).padding(12)
-            if tab == 0 {
-                Picker("任务状态", selection: $filter) {
-                    Text("全部").tag("all")
-                    Text("已启用").tag("enabled")
-                    Text("运行中").tag("running")
-                    Text("已暂停").tag("paused")
-                }.labelsHidden().padding(.horizontal, 12).padding(.bottom, 8)
+                projectPicker(compact: true, width: width - 48)
+                searchField(compact: true, narrow: true, width: width - 48)
+                if tab == 0 {
+                    HStack {
+                        filterMenu
+                        Spacer(minLength: 0)
+                    }
+                }
+            } else if compact {
+                HStack(spacing: 12) {
+                    tabPicker(narrow: false)
+                    Spacer(minLength: 4)
+                    projectPicker(compact: true, width: 150)
+                }
+                HStack(spacing: 12) {
+                    if tab == 0 { filterMenu }
+                    searchField(compact: true, narrow: false, width: 180)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    tabPicker(narrow: false)
+                    if tab == 0 { filterMenu }
+                    Spacer(minLength: 4)
+                    projectPicker(compact: false, width: 180)
+                    searchField(compact: false, narrow: false, width: 190)
+                }
             }
+        }
+        .padding(.horizontal, 24).padding(.bottom, 12)
+    }
+
+    private func tabPicker(narrow: Bool) -> some View {
+        Picker("任务视图", selection: Binding(get: { tab }, set: { value in
+            tab = value
+            showingCompactDetail = false
+        })) {
+                Text("任务 \(store.tasks.filter { scope.isEmpty || $0.projectPath == scope }.count)").tag(0)
+                Text("执行记录").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: narrow ? 160 : 186)
+    }
+
+    private var filterMenu: some View {
+        Menu {
+            filterButton("全部状态", value: "all")
+            filterButton("已启用", value: "enabled")
+            filterButton("运行中", value: "running")
+            filterButton("已暂停", value: "paused")
+        } label: {
+            HStack(spacing: 5) {
+                Text(filterTitle)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(filter == "all" ? NWInk.muted : NWInk.text)
+            .frame(height: 28)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+    }
+
+    private func projectPicker(compact: Bool, width: CGFloat) -> some View {
+        Picker("项目", selection: $scope) {
+            Text("全部项目").tag("")
+            ForEach(projectPaths, id: \.self) { path in
+                Text(URL(fileURLWithPath: path).lastPathComponent).tag(path)
+            }
+        }
+        .labelsHidden()
+        .frame(width: width, alignment: compact ? .leading : .trailing)
+        .help(scope.isEmpty ? "筛选项目" : scope)
+    }
+
+    private func searchField(compact: Bool, narrow: Bool, width: CGFloat) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass").font(.system(size: 11))
+            TextField(tab == 0 ? "搜索任务" : "搜索记录", text: $search)
+                .textFieldStyle(.plain).font(.system(size: 12))
+                .accessibilityLabel(tab == 0 ? "搜索定时任务" : "搜索执行记录")
+            if !search.isEmpty {
+                Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(NWInk.muted)
+            }
+        }
+        .foregroundStyle(NWInk.muted)
+        .padding(.horizontal, 9).frame(width: narrow ? width : compact ? 180 : width, height: 29)
+        .background(NWInk.panel.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var filterTitle: String {
+        switch filter {
+        case "enabled": return "已启用"
+        case "running": return "运行中"
+        case "paused": return "已暂停"
+        default: return "全部状态"
+        }
+    }
+
+    private func filterButton(_ title: String, value: String) -> some View {
+        Button {
+            filter = value
+        } label: {
+            if filter == value { Label(title, systemImage: "checkmark") }
+            else { Text(title) }
+        }
+    }
+
+    private var localNotice: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "desktopcomputer")
+            Text("本机运行 · 需要保持 Nullwave 打开和 Mac 唤醒")
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 11)).foregroundStyle(NWInk.muted)
+        .padding(.horizontal, 24).padding(.vertical, 10)
+        .overlay(alignment: .top) { Rectangle().fill(NWInk.edge.opacity(0.6)).frame(height: 1) }
+    }
+
+    private func taskList(compact: Bool) -> some View {
+        VStack(spacing: 0) {
             ScrollView {
-                LazyVStack(spacing: 5) {
+                LazyVStack(spacing: 0) {
                     if tab == 0 {
-                        ForEach(visibleTasks) { task in taskRow(task) }
-                        if visibleTasks.isEmpty { listEmpty(search.isEmpty ? "暂无定时任务" : "没有匹配的任务") }
+                        ForEach(visibleTasks) { task in taskRow(task, compact: compact) }
+                        if visibleTasks.isEmpty {
+                            listEmpty(search.isEmpty ? "还没有定时任务" : "没有匹配的任务")
+                        }
                     } else {
-                        ForEach(visibleRuns) { run in runRow(run) }
+                        ForEach(visibleRuns) { run in runRow(run, compact: compact) }
                         if visibleRuns.isEmpty { listEmpty("暂无执行记录") }
                     }
-                }.padding(8)
+                }
             }
-        }.background(NWInk.base.opacity(0.45))
+        }
+        .background(NWInk.panel.opacity(0.26))
     }
 
-    private func taskRow(_ task: ScheduledTask) -> some View {
-        Button { selectedTaskID = task.id } label: {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(alignment: .top, spacing: 8) {
-                    Text(task.name).font(.system(size: 13, weight: .semibold)).lineLimit(2)
-                    Spacer(minLength: 0)
-                    Circle().fill(taskColor(task)).frame(width: 6, height: 6).padding(.top, 5)
+    private func taskRow(_ task: ScheduledTask, compact: Bool) -> some View {
+        Button {
+            selectedTaskID = task.id
+            if compact { showingCompactDetail = true }
+        } label: {
+            HStack(spacing: 10) {
+                Circle().fill(taskColor(task)).frame(width: 6, height: 6)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(task.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                        if store.isRunning(task.id) {
+                            Text("运行中").font(.system(size: 10, weight: .medium)).foregroundStyle(NWInk.green)
+                        } else if task.isPaused {
+                            Text("已暂停").font(.system(size: 10)).foregroundStyle(NWInk.muted)
+                        }
+                    }
+                    HStack(spacing: 5) {
+                        Text(scheduleText(task.schedule))
+                        if scope.isEmpty {
+                            Text("·").foregroundStyle(NWInk.edge)
+                            Text(task.projectName).lineLimit(1)
+                        }
+                    }
+                    .font(.system(size: 11)).foregroundStyle(NWInk.muted)
                 }
-                Text(task.prompt).font(.system(size: 11)).foregroundStyle(NWInk.muted).lineLimit(2)
-                HStack(spacing: 5) {
-                    Text(scheduleText(task.schedule)).lineLimit(1)
-                    Spacer(minLength: 0)
-                    Text(taskStatus(task))
-                }.font(.system(size: 10)).foregroundStyle(taskColor(task))
-                if scope.isEmpty {
-                    Label(task.projectName, systemImage: "folder").font(.system(size: 10)).foregroundStyle(NWInk.muted)
+                Spacer(minLength: 4)
+                if task.isEnabled, let next = task.nextOccurrence(after: Date()) {
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text(next, format: .dateTime.month(.twoDigits).day(.twoDigits))
+                            .font(.system(size: 10, design: .monospaced)).foregroundStyle(NWInk.muted)
+                        Text(next, format: .dateTime.hour().minute())
+                            .font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(NWInk.green)
+                    }.fixedSize()
                 }
-            }.padding(13).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                .background(selectedTask?.id == task.id ? NWInk.raised : NWInk.panel, in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(selectedTask?.id == task.id ? NWInk.green.opacity(0.6) : NWInk.edge.opacity(0.6)))
-        }.buttonStyle(.plain).accessibilityAddTraits(selectedTask?.id == task.id ? .isSelected : [])
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 57, alignment: .leading)
+            .contentShape(Rectangle())
+            .background(selectedTask?.id == task.id ? NWInk.green.opacity(0.08) : .clear)
+            .overlay(alignment: .leading) {
+                if selectedTask?.id == task.id { Rectangle().fill(NWInk.green).frame(width: 2) }
+            }
+            .overlay(alignment: .bottom) { Rectangle().fill(NWInk.edge.opacity(0.42)).frame(height: 1) }
+        }
+        .buttonStyle(StationInteraction(tint: NWInk.green, radius: 0))
+        .accessibilityAddTraits(selectedTask?.id == task.id ? .isSelected : [])
+        .environment(\.timeZone, task.schedule.timeZone ?? .current)
     }
 
-    private func runRow(_ run: ScheduledTaskRun) -> some View {
-        Button { selectedRunID = run.id } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(run.taskName).font(.system(size: 13, weight: .semibold)).lineLimit(2)
-                HStack {
-                    Text(run.startedAt, style: .date)
-                    Text(run.startedAt, style: .time)
-                    Spacer(minLength: 0)
-                }.font(.system(size: 10)).foregroundStyle(NWInk.muted)
-                Label(run.status.title, systemImage: runIcon(run.status))
-                    .font(.system(size: 10)).foregroundStyle(runColor(run.status))
-            }.padding(13).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                .background(selectedRun?.id == run.id ? NWInk.raised : NWInk.panel, in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(selectedRun?.id == run.id ? NWInk.green.opacity(0.6) : NWInk.edge.opacity(0.6)))
-        }.buttonStyle(.plain).accessibilityAddTraits(selectedRun?.id == run.id ? .isSelected : [])
+    private func runRow(_ run: ScheduledTaskRun, compact: Bool) -> some View {
+        Button {
+            selectedRunID = run.id
+            if compact { showingCompactDetail = true }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: runIcon(run.status)).font(.system(size: 12)).foregroundStyle(runColor(run.status))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(run.taskName).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(run.startedAt, style: .date)
+                        Text(run.startedAt, style: .time)
+                        if scope.isEmpty { Text("·"); Text(URL(fileURLWithPath: run.projectPath).lastPathComponent).lineLimit(1) }
+                    }
+                    .font(.system(size: 10)).foregroundStyle(NWInk.muted)
+                }
+                Spacer(minLength: 5)
+                Text(run.status.title).font(.system(size: 10)).foregroundStyle(runColor(run.status))
+            }
+            .padding(.horizontal, 16).padding(.vertical, 11)
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .contentShape(Rectangle())
+            .background(selectedRun?.id == run.id ? NWInk.green.opacity(0.08) : .clear)
+            .overlay(alignment: .leading) {
+                if selectedRun?.id == run.id { Rectangle().fill(runColor(run.status)).frame(width: 2) }
+            }
+            .overlay(alignment: .bottom) { Rectangle().fill(NWInk.edge.opacity(0.42)).frame(height: 1) }
+        }
+        .buttonStyle(StationInteraction(tint: NWInk.green, radius: 0))
+        .accessibilityAddTraits(selectedRun?.id == run.id ? .isSelected : [])
+    }
+
+    private func detailPane(compact: Bool) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                if compact {
+                    Button {
+                        showingCompactDetail = false
+                    } label: {
+                        Label("返回列表", systemImage: "chevron.left")
+                            .font(.system(size: 12, weight: .medium)).foregroundStyle(NWInk.muted)
+                    }
+                    .buttonStyle(.plain).padding(.bottom, 20)
+                }
+                if tab == 0, let task = selectedTask { taskDetail(task) }
+                else if tab == 1, let run = selectedRun { runDetail(run) }
+                else { emptyDetail }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, compact ? 20 : 30)
+            .padding(.vertical, 25)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func taskDetail(_ task: ScheduledTask) -> some View {
-        VStack(alignment: .leading, spacing: 22) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(task.name).font(.system(size: 21, weight: .semibold)).textSelection(.enabled)
-                    Label(taskStatus(task), systemImage: store.isRunning(task.id) ? "arrow.triangle.2.circlepath" : "clock")
-                        .font(.system(size: 11)).foregroundStyle(taskColor(task))
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(task.name).font(.system(size: 20, weight: .semibold)).textSelection(.enabled)
+                    HStack(spacing: 6) {
+                        Circle().fill(taskColor(task)).frame(width: 6, height: 6)
+                        Text(taskStatus(task)).font(.system(size: 11)).foregroundStyle(taskColor(task))
+                        if scope.isEmpty {
+                            Text("·").foregroundStyle(NWInk.edge)
+                            Text(task.projectName).font(.system(size: 11)).foregroundStyle(NWInk.muted)
+                        }
+                    }
                 }
                 Spacer(minLength: 8)
                 Menu {
@@ -221,146 +409,204 @@ struct ScheduledTasksPanel: View {
                 } label: { Image(systemName: "ellipsis").frame(width: 26, height: 24) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("任务操作")
             }
-            HStack(spacing: 9) {
+            .padding(.bottom, 18)
+            HStack(spacing: 8) {
                 if store.isRunning(task.id) {
-                    Button { store.stop(task.id) } label: { Label("停止运行", systemImage: "stop.fill") }
-                        .tint(NWInk.amber)
+                    taskAction("停止运行", symbol: "stop.fill", tint: NWInk.amber) { store.stop(task.id) }
                 } else {
-                    Button { store.runNow(task.id) } label: { Label("立即运行", systemImage: "play.fill") }
-                        .buttonStyle(.borderedProminent).tint(NWInk.green).foregroundStyle(NWInk.base)
+                    taskAction("立即运行", symbol: "play.fill", tint: NWInk.green) { store.runNow(task.id) }
                 }
                 if task.completedAt == nil {
-                    Button { store.togglePause(task.id) } label: {
-                        Label(task.isPaused ? "恢复计划" : "暂停计划", systemImage: task.isPaused ? "play" : "pause")
+                    taskAction(task.isPaused ? "恢复计划" : "暂停计划",
+                               symbol: task.isPaused ? "play" : "pause", tint: NWInk.muted) {
+                        store.togglePause(task.id)
                     }
                 }
-                Button("编辑") { editTask(task) }.disabled(store.isRunning(task.id))
-            }.controlSize(.small)
-            section("执行指令") {
-                Text(task.prompt).font(.system(size: 13)).lineSpacing(5).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                taskAction("编辑", symbol: "slider.horizontal.3", tint: NWInk.muted) {
+                    editTask(task)
+                }.disabled(store.isRunning(task.id))
             }
-            section("执行计划") {
-                VStack(alignment: .leading, spacing: 12) {
-                    detailValue("重复", scheduleText(task.schedule))
-                    detailValue("时区", task.schedule.timeZoneIdentifier)
-                    if task.isEnabled {
-                        let dates = task.schedule.nextOccurrences(after: Date())
-                        if !dates.isEmpty {
-                            Divider().overlay(NWInk.edge)
-                            Text("接下来运行").font(.system(size: 10)).foregroundStyle(NWInk.muted)
-                            ForEach(dates, id: \.self) { date in
-                                Text(scheduleDate(date, zone: task.schedule.timeZone)).font(NWInk.mono(11)).foregroundStyle(NWInk.green)
-                            }
-                        }
-                    }
+            .padding(.bottom, 24)
+
+            sectionHeading("下次执行")
+            if task.isEnabled, let next = task.nextOccurrence(after: Date()) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(next, format: .dateTime.month(.abbreviated).day())
+                        .font(.system(size: 17, weight: .medium)).foregroundStyle(NWInk.text)
+                    Text(next, format: .dateTime.hour().minute())
+                        .font(.system(size: 25, weight: .medium, design: .monospaced)).foregroundStyle(NWInk.green)
                 }
+                .padding(.bottom, 7)
+                Text(scheduleText(task.schedule) + "  ·  " + task.schedule.timeZoneIdentifier)
+                    .font(.system(size: 11)).foregroundStyle(NWInk.muted)
+            } else {
+                Text(task.completedAt != nil ? "此任务已完成" : task.isPaused ? "计划已暂停" : "暂无后续运行时间")
+                    .font(.system(size: 13)).foregroundStyle(NWInk.muted)
             }
-            section("执行设置") {
-                VStack(spacing: 12) {
-                    detailValue("项目", task.projectName)
-                    detailValue("Agent", task.agent.title)
-                    detailValue("模型", task.model ?? "跟随项目设置")
-                    if task.agent == .codex { detailValue("推理强度", effortText(task.effort)) }
-                    detailValue("会话", task.newConversation ? "每次开启新会话" : "复用任务专属会话")
-                    detailValue("通知", task.notification.title)
-                    detailValue("错过计划", task.missedRunBehavior.title)
-                }
-            }
+            separator.padding(.vertical, 22)
+
+            sectionHeading("执行指令")
+            Text(task.prompt).font(.system(size: 13)).lineSpacing(5).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            separator.padding(.vertical, 22)
+
+            sectionHeading("运行设置")
+            taskSettings(task)
+
             let recent = Array(store.runs.filter { $0.taskID == task.id }.sorted { $0.startedAt > $1.startedAt }.prefix(5))
             if !recent.isEmpty {
-                section("最近执行") {
-                    VStack(spacing: 0) {
-                        ForEach(recent) { run in
-                            Button { tab = 1; selectedRunID = run.id } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: runIcon(run.status)).foregroundStyle(runColor(run.status))
-                                    Text(run.startedAt, style: .date)
-                                    Text(run.startedAt, style: .time)
-                                    Spacer()
-                                    Text(run.status.title).foregroundStyle(NWInk.muted)
-                                    Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(NWInk.muted)
-                                }.font(.system(size: 11)).padding(.vertical, 9).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+                separator.padding(.vertical, 22)
+                sectionHeading("最近执行")
+                VStack(spacing: 0) {
+                    ForEach(recent) { run in
+                        Button {
+                            tab = 1
+                            selectedRunID = run.id
+                            showingCompactDetail = compactLayout
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: runIcon(run.status)).foregroundStyle(runColor(run.status))
+                                Text(run.startedAt, style: .date)
+                                Text(run.startedAt, style: .time)
+                                Spacer()
+                                Text(run.status.title).foregroundStyle(NWInk.muted)
+                                Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(NWInk.muted)
+                            }
+                            .font(.system(size: 11)).padding(.vertical, 10).contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .overlay(alignment: .bottom) { Rectangle().fill(NWInk.edge.opacity(0.45)).frame(height: 1) }
                     }
                 }
             }
         }
+        .environment(\.timeZone, task.schedule.timeZone ?? .current)
     }
 
     private func runDetail(_ run: ScheduledTaskRun) -> some View {
-        VStack(alignment: .leading, spacing: 22) {
-            Text(run.taskName).font(.system(size: 21, weight: .semibold))
+        VStack(alignment: .leading, spacing: 0) {
+            Text(run.taskName).font(.system(size: 20, weight: .semibold))
+            Rectangle().fill(runColor(run.status)).frame(width: 28, height: 2).padding(.top, 15)
             HStack(spacing: 8) {
                 Label(run.status.title, systemImage: runIcon(run.status)).foregroundStyle(runColor(run.status))
                 Text(triggerText(run.trigger)).foregroundStyle(NWInk.muted)
-            }.font(.system(size: 11))
+            }
+            .font(.system(size: 11)).padding(.top, 10).padding(.bottom, 24)
             if run.status == .running {
-                Button { store.stop(run.taskID) } label: { Label("停止运行", systemImage: "stop.fill") }.tint(NWInk.amber)
+                taskAction("停止运行", symbol: "stop.fill", tint: NWInk.amber) { store.stop(run.taskID) }
+                    .padding(.bottom, 20)
             }
-            section(run.status == .running ? "当前进度" : "执行结果") {
-                Text(run.summary.isEmpty ? (run.status == .running ? "正在执行任务，结果将在这里更新。" : "本次执行暂无摘要。") : run.summary)
-                    .font(.system(size: 13)).lineSpacing(5).textSelection(.enabled)
-            }
+            sectionHeading(run.status == .running ? "当前进度" : "执行结果")
+            Text(run.summary.isEmpty ? (run.status == .running ? "正在执行任务，结果将在这里更新。" : "本次执行暂无摘要。") : run.summary)
+                .font(.system(size: 13)).lineSpacing(5).textSelection(.enabled)
             if let error = run.error, !error.isEmpty {
-                section("失败原因") {
-                    Text(error).font(.system(size: 12)).foregroundStyle(NWInk.amber).textSelection(.enabled)
-                }
+                separator.padding(.vertical, 20)
+                sectionHeading("失败原因")
+                Text(error).font(.system(size: 12)).foregroundStyle(NWInk.amber).textSelection(.enabled)
             }
-            section("运行信息") {
-                VStack(spacing: 12) {
-                    detailValue("项目", URL(fileURLWithPath: run.projectPath).lastPathComponent)
-                    detailValue("Agent", run.agent.title)
-                    detailValue("触发方式", triggerText(run.trigger))
-                    detailValue("开始", scheduleDate(run.startedAt, zone: .current))
-                    if let finished = run.finishedAt {
-                        detailValue("结束", scheduleDate(finished, zone: .current))
-                        detailValue("耗时", durationText(finished.timeIntervalSince(run.startedAt)))
-                    }
-                    detailValue("显示时区", TimeZone.current.identifier)
-                }
-            }
+            separator.padding(.vertical, 20)
+            sectionHeading("运行信息")
+            runMetadata(run)
             if run.conversationID != nil {
-                Button { onOpenConversation(run) } label: { Label("打开执行会话", systemImage: "bubble.left.and.bubble.right") }
-                    .buttonStyle(.bordered).tint(NWInk.green)
+                separator.padding(.vertical, 20)
+                taskAction("打开执行会话", symbol: "bubble.left.and.bubble.right", tint: NWInk.green) {
+                    onOpenConversation(run)
+                }
             }
         }
     }
 
     private var emptyDetail: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "clock.badge.checkmark").font(.system(size: 36)).foregroundStyle(NWInk.green)
-            Text(tab == 0 ? "安排下一项项目工作" : "任务执行后，在这里查看结果")
-                .font(.system(size: 16, weight: .semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            Text(tab == 0 ? "选择一项计划" : "选择一条执行记录")
+                .font(.system(size: 18, weight: .medium))
+            Text(tab == 0 ? "在列表中查看任务安排、下一次运行时间和执行设置。" : "查看运行状态、结果摘要和关联会话。")
+                .font(.system(size: 12)).foregroundStyle(NWInk.muted)
             if tab == 0 {
-                Text("定期检查代码、汇总项目进展或整理待办。")
-                    .font(.system(size: 12)).foregroundStyle(NWInk.muted)
-                Button("新建任务", action: createTask).disabled(projectPaths.isEmpty)
-                if projectPaths.isEmpty { Text("请先打开一个项目。" ).font(.caption).foregroundStyle(NWInk.muted) }
+                Button(action: createTask) {
+                    Label("新建任务", systemImage: "plus")
+                        .font(.system(size: 12, weight: .medium)).foregroundStyle(NWInk.green)
+                }
+                .buttonStyle(.plain).padding(.top, 5).disabled(projectPaths.isEmpty)
             }
-        }.frame(maxWidth: .infinity).padding(.vertical, 75)
+        }
+        .frame(maxWidth: .infinity, minHeight: 210, alignment: .topLeading)
     }
 
     private func listEmpty(_ text: String) -> some View {
-        Text(text).font(.system(size: 12)).foregroundStyle(NWInk.muted)
-            .frame(maxWidth: .infinity).padding(.vertical, 35)
+        VStack(alignment: .leading, spacing: 9) {
+            Text(text).font(.system(size: 13, weight: .medium)).foregroundStyle(NWInk.text)
+            if tab == 0, search.isEmpty {
+                Button(action: createTask) {
+                    Label("新建任务", systemImage: "plus")
+                        .font(.system(size: 11)).foregroundStyle(NWInk.green)
+                }.buttonStyle(.plain).disabled(projectPaths.isEmpty)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16).padding(.top, 24)
     }
 
-    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
-            Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(NWInk.muted)
-            content()
-        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .background(NWInk.base.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(NWInk.edge.opacity(0.7)))
+    private var separator: some View {
+        Rectangle().fill(NWInk.edge.opacity(0.72)).frame(height: 1)
+    }
+
+    private func sectionHeading(_ title: String) -> some View {
+        Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(NWInk.muted)
+            .padding(.bottom, 11)
+    }
+
+    private func taskAction(_ title: String, symbol: String, tint: Color,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 10).frame(height: 29)
+                .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(StationInteraction(tint: tint, radius: 6))
+    }
+
+    private func taskSettings(_ task: ScheduledTask) -> some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 24) {
+                detailValue("Agent", task.agent.title)
+                detailValue("模型", task.model ?? "跟随项目设置")
+            }
+            HStack(spacing: 24) {
+                if task.agent == .codex { detailValue("推理强度", effortText(task.effort)) }
+                detailValue("会话", task.newConversation ? "每次新建" : "复用专属会话")
+            }
+            HStack(spacing: 24) {
+                detailValue("通知", task.notification.title)
+                detailValue("错过计划", task.missedRunBehavior.title)
+            }
+        }
+    }
+
+    private func runMetadata(_ run: ScheduledTaskRun) -> some View {
+        VStack(spacing: 11) {
+            detailValue("项目", URL(fileURLWithPath: run.projectPath).lastPathComponent)
+            detailValue("Agent", run.agent.title)
+            detailValue("触发方式", triggerText(run.trigger))
+            detailValue("开始", scheduleDate(run.startedAt, zone: .current))
+            if let finished = run.finishedAt {
+                detailValue("结束", scheduleDate(finished, zone: .current))
+                detailValue("耗时", durationText(finished.timeIntervalSince(run.startedAt)))
+            }
+            detailValue("显示时区", TimeZone.current.identifier)
+        }
     }
 
     private func detailValue(_ label: String, _ value: String) -> some View {
         HStack(alignment: .top, spacing: 16) {
-            Text(label).foregroundStyle(NWInk.muted).frame(width: 64, alignment: .leading)
-            Text(value).frame(maxWidth: .infinity, alignment: .trailing).textSelection(.enabled)
-        }.font(.system(size: 11))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(label).font(.system(size: 10)).foregroundStyle(NWInk.muted)
+                Text(value).font(.system(size: 12)).textSelection(.enabled).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 
     private func createTask() {
@@ -508,14 +754,14 @@ private struct ScheduledTaskEditor: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(creating ? "新建定时任务" : "编辑定时任务").font(.system(size: 18, weight: .semibold))
+                Text(creating ? "新建定时任务" : "编辑定时任务").font(.system(size: 17, weight: .semibold))
                 Spacer()
                 ChromeButton(symbol: "xmark", label: "关闭任务编辑器", action: close)
-            }.padding(22)
-            Divider().overlay(NWInk.edge)
+            }.padding(.horizontal, 20).padding(.vertical, 15)
+            Rectangle().fill(NWInk.edge.opacity(0.72)).frame(height: 1)
             HStack(alignment: .top, spacing: 0) {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 17) {
                         field("项目") {
                             Picker("项目", selection: $task.projectPath) {
                                 ForEach(Array(Set(projects + [task.projectPath])).sorted(), id: \.self) { path in
@@ -529,12 +775,11 @@ private struct ScheduledTaskEditor: View {
                         }
                         field("执行指令") {
                             TextEditor(text: $task.prompt).font(.system(size: 13)).scrollContentBackground(.hidden)
-                                .padding(7).frame(minHeight: 110)
-                                .background(NWInk.base, in: RoundedRectangle(cornerRadius: 7))
-                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(NWInk.edge))
+                                .padding(7).frame(minHeight: 105)
+                                .background(NWInk.base.opacity(0.62), in: RoundedRectangle(cornerRadius: 6))
                                 .accessibilityLabel("执行指令")
                             Text("描述需要完成的工作、检查范围和期望输出。")
-                                .font(.system(size: 10)).foregroundStyle(NWInk.muted)
+                                .font(.system(size: 11)).foregroundStyle(NWInk.muted)
                         }
                         field("重复频率") {
                             Picker("重复频率", selection: $task.schedule.frequency) {
@@ -559,24 +804,23 @@ private struct ScheduledTaskEditor: View {
                                 ForEach(TimeZone.knownTimeZoneIdentifiers, id: \.self) { value in Text(value).tag(value) }
                             }.labelsHidden()
                         }
-                        Divider().overlay(NWInk.edge)
+                        Rectangle().fill(NWInk.edge.opacity(0.72)).frame(height: 1)
                         DisclosureGroup("执行设置", isExpanded: $settingsOpen) {
-                            executionSettings.padding(.top, 15)
+                            executionSettings.padding(.top, 12)
                         }.font(.system(size: 12, weight: .medium))
                         if attemptedSave, let error = draft.validationError() ?? saveProblem ?? problem {
                             Label(error, systemImage: "exclamationmark.triangle").font(.system(size: 11)).foregroundStyle(NWInk.amber)
                         }
-                    }.padding(22)
+                    }.padding(20)
                 }.frame(maxWidth: .infinity)
-                preview.frame(width: 205).frame(maxHeight: .infinity, alignment: .top)
-                    .background(NWInk.base.opacity(0.55))
-                    .overlay(alignment: .leading) { Rectangle().fill(NWInk.edge).frame(width: 1) }
-            }.frame(minHeight: 360, maxHeight: 520)
-            Divider().overlay(NWInk.edge)
+                preview.frame(width: 184).frame(maxHeight: .infinity, alignment: .top)
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(NWInk.edge.opacity(0.72)).frame(width: 1)
+                    }
+            }.frame(minHeight: 350, maxHeight: 500)
+            Rectangle().fill(NWInk.edge.opacity(0.72)).frame(height: 1)
             HStack {
-                Text("同一任务运行期间，跳过新的计划执行。")
-                    .font(.system(size: 10)).foregroundStyle(NWInk.muted)
-                Spacer()
+                Spacer(minLength: 0)
                 Button("取消", action: close).keyboardShortcut(.cancelAction)
                 Button(creating ? "创建任务" : "保存修改") {
                     attemptedSave = true
@@ -584,8 +828,8 @@ private struct ScheduledTaskEditor: View {
                     if !save(draft) { saveProblem = "保存失败，请检查任务存储状态后重试。" }
                 }.buttonStyle(.borderedProminent).tint(NWInk.green).foregroundStyle(NWInk.base)
                     .keyboardShortcut(.defaultAction)
-            }.padding(18)
-        }.frame(width: 735).foregroundStyle(NWInk.text).background(NWInk.panel)
+            }.padding(.horizontal, 20).padding(.vertical, 13)
+        }.frame(width: 700).foregroundStyle(NWInk.text).background(NWInk.base)
     }
 
     private var weekdays: some View {
@@ -600,7 +844,7 @@ private struct ScheduledTaskEditor: View {
                         Text([1: "日", 2: "一", 3: "二", 4: "三", 5: "四", 6: "五", 7: "六"][day] ?? "")
                             .font(.system(size: 12, weight: .medium)).frame(maxWidth: .infinity).frame(height: 29)
                             .foregroundStyle(selected ? NWInk.base : NWInk.text)
-                            .background(selected ? NWInk.green : NWInk.raised, in: RoundedRectangle(cornerRadius: 6))
+                            .background(selected ? NWInk.green : NWInk.base.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
                     }.buttonStyle(.plain).accessibilityLabel("星期" + ([1: "日", 2: "一", 3: "二", 4: "三", 5: "四", 6: "五", 7: "六"][day] ?? ""))
                         .accessibilityAddTraits(selected ? .isSelected : [])
                 }
@@ -644,33 +888,48 @@ private struct ScheduledTaskEditor: View {
     }
 
     private var preview: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Label("接下来运行", systemImage: "calendar").font(.system(size: 12, weight: .medium)).foregroundStyle(NWInk.muted)
+        VStack(alignment: .leading, spacing: 16) {
             let dates = draft.schedule.nextOccurrences(after: Date())
             if let error = draft.schedule.validationError {
-                Text(error).font(.system(size: 11)).foregroundStyle(NWInk.amber)
+                Text("下次运行").font(.system(size: 11, weight: .medium)).foregroundStyle(NWInk.muted)
+                Text(error).font(.system(size: 12)).foregroundStyle(NWInk.amber)
             } else if dates.isEmpty {
-                Text("请选择未来的执行时间").font(.system(size: 11)).foregroundStyle(NWInk.amber)
+                Text("下次运行").font(.system(size: 11, weight: .medium)).foregroundStyle(NWInk.muted)
+                Text("请选择未来的执行时间").font(.system(size: 12)).foregroundStyle(NWInk.amber)
             } else {
-                ForEach(dates, id: \.self) { date in
-                    Text(scheduleDate(date, zone: draft.schedule.timeZone)).font(NWInk.mono(12)).foregroundStyle(NWInk.green)
+                Text("下次运行").font(.system(size: 11, weight: .medium)).foregroundStyle(NWInk.muted)
+                Text(dates[0], format: .dateTime.month(.abbreviated).day())
+                    .font(.system(size: 15, weight: .medium))
+                Text(dates[0], format: .dateTime.hour().minute())
+                    .font(.system(size: 22, weight: .medium, design: .monospaced)).foregroundStyle(NWInk.green)
+                Text(scheduleText(draft.schedule)).font(.system(size: 11)).foregroundStyle(NWInk.muted)
+                if dates.count > 1 {
+                    Text("之后  \(scheduleDate(dates[1], zone: draft.schedule.timeZone))")
+                        .font(.system(size: 10, design: .monospaced)).foregroundStyle(NWInk.muted)
                 }
             }
-            Text(task.schedule.timeZoneIdentifier).font(.system(size: 10)).foregroundStyle(NWInk.muted)
-                .fixedSize(horizontal: false, vertical: true)
-            Divider().overlay(NWInk.edge)
-            Label("在这台 Mac 上执行", systemImage: "desktopcomputer").font(.system(size: 11, weight: .medium))
-            Text("需要保持 Nullwave 运行和 Mac 唤醒，计划按所选时区执行。")
-                .font(.system(size: 11)).foregroundStyle(NWInk.muted).lineSpacing(4)
-            Text(task.missedRunBehavior == .skip ? "错过时间后跳过本次，等待下次计划。" : "恢复运行后，补执行最近一次错过的计划。")
-                .font(.system(size: 11)).foregroundStyle(NWInk.muted).lineSpacing(4)
+            Rectangle().fill(NWInk.edge.opacity(0.72)).frame(height: 1)
+            VStack(alignment: .leading, spacing: 7) {
+                Label("本机运行", systemImage: "desktopcomputer")
+                    .font(.system(size: 11, weight: .medium)).foregroundStyle(NWInk.text)
+                Text("保持 Nullwave 打开且 Mac 唤醒时，任务会按所选时区执行。")
+                    .font(.system(size: 11)).foregroundStyle(NWInk.muted).lineSpacing(3)
+            }
+            Rectangle().fill(NWInk.edge.opacity(0.72)).frame(height: 1)
+            VStack(alignment: .leading, spacing: 7) {
+                Text("错过计划").font(.system(size: 11, weight: .medium)).foregroundStyle(NWInk.muted)
+                Text(task.missedRunBehavior == .skip ? "跳过本次，等待下一次计划。" : "恢复运行后补执行最近一次计划。")
+                    .font(.system(size: 11)).foregroundStyle(NWInk.muted).lineSpacing(3)
+            }
             Spacer(minLength: 0)
-        }.padding(20)
+        }
+        .padding(18)
+        .environment(\.timeZone, draft.schedule.timeZone ?? .current)
     }
 
     private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(NWInk.muted)
+            Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(NWInk.muted)
             content().frame(maxWidth: .infinity, alignment: .leading)
         }
     }

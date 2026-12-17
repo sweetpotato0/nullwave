@@ -251,21 +251,25 @@ private struct ActivityPreviewPanel: View {
     @ObservedObject var source: Session
     let onClose: () -> Void
     @Environment(\.nativeTerminalType) private var typography
+    @Environment(\.conversationFileChangeOpenDefault) private var openDefault
 
     var body: some View {
         // The activity may still be streaming when the panel opens.
         let message = source.transcriptMessage(id: initial.id) ?? initial
         let activity = message.activity
         let isCommand = activity?.command != nil
+        let fileChanges = activity?.fileChanges ?? []
+        let isFileChange = !fileChanges.isEmpty
         let input = activity?.context ?? ""
         let output = activity?.output ?? ""
         let size = typography.pointSize * 0.86
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: isCommand ? "terminal" : "wrench.and.screwdriver").foregroundStyle(TerminalInk.cyan)
+                Image(systemName: isCommand ? "terminal" : (isFileChange ? "doc.text.magnifyingglass" : "wrench.and.screwdriver"))
+                    .foregroundStyle(isFileChange ? TerminalInk.green : TerminalInk.cyan)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: message.text).font(NWInk.mono(11, .semibold)).lineLimit(1).truncationMode(.middle)
-                    Text(verbatim: activity?.toolTitle ?? (isCommand ? "命令与输出" : "参数与输出"))
+                    Text(verbatim: activity?.toolTitle ?? (isCommand ? "命令与输出" : (isFileChange ? "文件变更详情" : "参数与输出")))
                         .font(NWInk.mono(10)).foregroundStyle(TerminalInk.subtle).lineLimit(1)
                 }
                 Spacer(minLength: 0)
@@ -276,15 +280,21 @@ private struct ActivityPreviewPanel: View {
             Divider().overlay(TerminalInk.line)
             ScrollView {
                 VStack(alignment: .leading, spacing: 11) {
-                    if !input.isEmpty {
-                        Text(verbatim: input).foregroundStyle(TerminalInk.cyan).textSelection(.enabled)
-                    }
-                    if !output.isEmpty {
-                        Text(verbatim: output).foregroundStyle(TerminalInk.text).textSelection(.enabled)
-                    }
-                    if !message.images.isEmpty { TranscriptImageGallery(images: message.images) }
-                    if input.isEmpty && output.isEmpty && message.images.isEmpty {
-                        Text(activity?.status == "inProgress" ? "等待输出…" : "无输出").foregroundStyle(TerminalInk.subtle)
+                    if isFileChange {
+                        ForEach(FileChangeGroup.group(fileChanges)) { group in
+                            FileChangePreviewGroup(group: group, openDefault: openDefault)
+                        }
+                    } else {
+                        if !input.isEmpty {
+                            Text(verbatim: input).foregroundStyle(TerminalInk.cyan).textSelection(.enabled)
+                        }
+                        if !output.isEmpty {
+                            Text(verbatim: output).foregroundStyle(TerminalInk.text).textSelection(.enabled)
+                        }
+                        if !message.images.isEmpty { TranscriptImageGallery(images: message.images) }
+                        if input.isEmpty && output.isEmpty && message.images.isEmpty {
+                            Text(activity?.status == "inProgress" ? "等待输出…" : "无输出").foregroundStyle(TerminalInk.subtle)
+                        }
                     }
                 }
                 .font(typography.font(size: size))
@@ -317,6 +327,55 @@ private struct ActivityPreviewPanel: View {
         .background(TerminalInk.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(TerminalInk.line))
         .shadow(color: .black.opacity(0.36), radius: 18, y: 8)
+    }
+}
+
+private struct FileChangePreviewGroup: View {
+    let group: FileChangeGroup
+    let openDefault: ((FileChangeReference) -> Void)?
+    @Environment(\.nativeTerminalType) private var typography
+
+    private var tint: Color {
+        switch group.operation {
+        case .added: TerminalInk.green
+        case .modified, .mixed: TerminalInk.cyan
+        case .deleted: TerminalInk.pink
+        case .renamed: TerminalInk.amber
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Image(systemName: group.operation.icon).frame(width: typography.pointSize * 0.9)
+                Text(group.operation.label)
+                Text(verbatim: group.path).lineLimit(1).truncationMode(.middle)
+                    .foregroundStyle(TerminalInk.text)
+                Spacer(minLength: 4)
+                FileChangeStats(additions: group.additions, deletions: group.deletions, typography: typography)
+            }
+            .font(typography.font(size: typography.pointSize))
+            .foregroundStyle(tint)
+            .contextMenu {
+                Button("在默认应用中打开") {
+                    if let change = group.changes.first { openDefault?(change) }
+                }
+                .disabled(openDefault == nil)
+            }
+
+            ForEach(Array(group.changes.enumerated()), id: \.offset) { _, change in
+                if change.diffText.isEmpty {
+                    Text("没有可显示的差异内容")
+                        .font(typography.font(size: typography.pointSize * 0.82))
+                        .foregroundStyle(TerminalInk.subtle)
+                        .padding(.leading, typography.pointSize * 1.2)
+                } else {
+                    ChangeSnippet(change: change)
+                        .padding(.leading, typography.pointSize * 1.2)
+                }
+            }
+        }
+        .padding(.bottom, 7)
     }
 }
 

@@ -144,6 +144,12 @@ struct ScheduledTask: Codable, Equatable, Identifiable {
     var projectName: String { URL(fileURLWithPath: projectPath).lastPathComponent }
     var isEnabled: Bool { !isPaused && completedAt == nil }
 
+    func requiresSessionRetirement(comparedTo previous: ScheduledTask) -> Bool {
+        previous.projectPath != projectPath
+            || previous.agent != agent
+            || (!previous.newConversation && newConversation)
+    }
+
     func nextOccurrence(after date: Date) -> Date? {
         guard isEnabled else { return nil }
         return schedule.nextOccurrence(after: date)

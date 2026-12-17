@@ -230,11 +230,137 @@ struct AgentThreadTarget: Identifiable, Equatable {
     let path: String
 }
 
+enum FileChangeOperation: String, Equatable, Hashable {
+    case added
+    case modified
+    case deleted
+    case renamed
+    case mixed
+
+    var label: String {
+        switch self {
+        case .added: "新增文件"
+        case .modified: "修改文件"
+        case .deleted: "删除文件"
+        case .renamed: "重命名文件"
+        case .mixed: "文件变更"
+        }
+    }
+
+    var summaryVerb: String {
+        switch self {
+        case .added: "新增了"
+        case .modified: "修改了"
+        case .deleted: "删除了"
+        case .renamed: "重命名了"
+        case .mixed: "变更了"
+        }
+    }
+
+    static func combined(_ changes: [FileChangeReference]) -> Self {
+        let operations = Set(changes.map(\.operation))
+        return operations.count > 1 ? .mixed : (operations.first ?? .modified)
+    }
+
+    func summary(fileCount: Int, status: String = "") -> String {
+        let verb: String
+        switch status {
+        case "inProgress":
+            switch self {
+            case .added: verb = "正在新增"
+            case .modified: verb = "正在修改"
+            case .deleted: verb = "正在删除"
+            case .renamed: verb = "正在重命名"
+            case .mixed: verb = "正在变更"
+            }
+        case "failed": return label + "失败"
+        case "declined": return "已拒绝文件变更"
+        case "interrupted": return "文件变更已中断"
+        default: verb = summaryVerb
+        }
+        return verb + (fileCount > 0 ? " \(fileCount) 个文件" : "文件")
+    }
+
+    var icon: String {
+        switch self {
+        case .added: "doc.badge.plus"
+        case .modified, .mixed: "pencil.line"
+        case .deleted: "trash"
+        case .renamed: "arrow.left.arrow.right"
+        }
+    }
+}
+
+struct FileChangeDiffLine: Equatable {
+    let kind: Character
+    let lineNumber: Int
+    let text: String
+
+    private static let hunk = try! NSRegularExpression(pattern: #"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"#)
+
+    static func content(_ text: String, operation: FileChangeOperation) -> [Self] {
+        guard !text.isEmpty else { return [] }
+        var lines = text.components(separatedBy: "\n")
+        if lines.last == "" { lines.removeLast() }
+        return lines.enumerated().map { index, line in
+            Self(kind: operation == .added ? "+" : "-", lineNumber: index + 1,
+                 text: line.hasSuffix("\r") ? String(line.dropLast()) : line)
+        }
+    }
+
+    static func parse(_ diff: String) -> [Self] {
+        let lines = diff.split(separator: "\n", omittingEmptySubsequences: false)
+        let requiresHunk = lines.contains {
+            $0.hasPrefix("@@ ") || $0.hasPrefix("diff ") || $0.hasPrefix("--- ") || $0.hasPrefix("+++ ")
+        }
+        var inHunk = !requiresHunk
+        var number = 1, oldRemaining = 0, newRemaining = 0
+        var result = [Self]()
+        for raw in lines {
+            let line = String(raw)
+            if let match = hunk.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) {
+                func value(_ index: Int, default fallback: Int) -> Int {
+                    Range(match.range(at: index), in: line).flatMap { Int(line[$0]) } ?? fallback
+                }
+                number = value(2, default: 1)
+                oldRemaining = value(1, default: 1)
+                newRemaining = value(3, default: 1)
+                inHunk = oldRemaining > 0 || newRemaining > 0
+                continue
+            }
+            guard inHunk, let kind = line.first else { continue }
+            if line.hasPrefix("\\ No newline") { continue }
+            switch kind {
+            case "+":
+                result.append(Self(kind: kind, lineNumber: number, text: String(line.dropFirst())))
+                number += 1
+                newRemaining -= 1
+            case "-":
+                result.append(Self(kind: kind, lineNumber: number, text: String(line.dropFirst())))
+                oldRemaining -= 1
+            case " ":
+                result.append(Self(kind: kind, lineNumber: number, text: String(line.dropFirst())))
+                number += 1
+                oldRemaining -= 1
+                newRemaining -= 1
+            default:
+                if requiresHunk { inHunk = false }
+            }
+            if requiresHunk && oldRemaining <= 0 && newRemaining <= 0 { inHunk = false }
+        }
+        return result
+    }
+}
+
 struct FileChangeReference: Identifiable, Equatable {
     let path: String
     let startLine: Int?
     let endLine: Int?
     let diffText: String
+    let diffLines: [FileChangeDiffLine]
+    let operation: FileChangeOperation
+    let additions: Int
+    let deletions: Int
 
     var id: String { path + ":" + String(startLine ?? 0) + ":" + String(endLine ?? 0) }
     var range: ClosedRange<Int>? {
@@ -244,6 +370,7 @@ struct FileChangeReference: Identifiable, Equatable {
 
     init?(change: [String: Any]) {
         let kind = change["kind"] as? [String: Any]
+        let kindName = (kind?["type"] as? String) ?? (change["kind"] as? String)
         let path = (change["path"] as? String)
             ?? (kind?["path"] as? String)
             ?? (kind?["move_path"] as? String)
@@ -251,6 +378,14 @@ struct FileChangeReference: Identifiable, Equatable {
         self.path = path
         let diff = (change["diff"] as? String) ?? (kind?["diff"] as? String) ?? ""
         self.diffText = diff
+        let operation = Self.operation(change: change, kind: kind, kindName: kindName, diff: diff)
+        self.operation = operation
+        // Codex add/delete payloads contain file contents; only updates contain a patch.
+        let hasFileContents = kindName != nil && (operation == .added || operation == .deleted)
+        let lines = hasFileContents ? FileChangeDiffLine.content(diff, operation: operation) : FileChangeDiffLine.parse(diff)
+        self.diffLines = lines
+        self.additions = lines.reduce(0) { $0 + ($1.kind == "+" ? 1 : 0) }
+        self.deletions = lines.reduce(0) { $0 + ($1.kind == "-" ? 1 : 0) }
 
         let startValue = change["startLine"] ?? change["newStartLine"] ?? change["line"]
             ?? (change["lineRange"] as? [String: Any])?["startLine"]
@@ -265,9 +400,10 @@ struct FileChangeReference: Identifiable, Equatable {
             return
         }
 
-        let ranges = Self.newLineRanges(in: diff)
-        startLine = ranges.map { $0.lowerBound }.min()
-        endLine = ranges.map { $0.upperBound }.max()
+        let addedLines = lines.filter { $0.kind == "+" }.map(\.lineNumber)
+        let changedLines = addedLines.isEmpty ? lines.filter { $0.kind == "-" }.map(\.lineNumber) : addedLines
+        startLine = changedLines.min()
+        endLine = changedLines.max()
     }
 
     private static func integer(_ value: Any?) -> Int? {
@@ -277,38 +413,22 @@ struct FileChangeReference: Identifiable, Equatable {
         return nil
     }
 
-    private static func newLineRanges(in diff: String) -> [ClosedRange<Int>] {
-        let header = try! NSRegularExpression(pattern: #"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@"#)
-        var cursor: Int?
-        var changedLines = [Int]()
-        var deletionAnchors = [Int]()
-        for rawLine in diff.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = String(rawLine).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
-            let nsLine = line as NSString
-            if let match = header.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) {
-                guard let startRange = Range(match.range(at: 1), in: line), let start = Int(line[startRange]) else {
-                    cursor = nil
-                    continue
-                }
-                cursor = start
-                continue
-            }
-            guard let lineNumber = cursor, !line.hasPrefix("\\ No newline") else { continue }
-            if line.hasPrefix("+++") || line.hasPrefix("---") { continue }
-            if line.hasPrefix("+") {
-                changedLines.append(lineNumber)
-                cursor = lineNumber + 1
-            } else if line.hasPrefix("-") {
-                deletionAnchors.append(lineNumber)
-            } else if line.hasPrefix(" ") {
-                cursor = lineNumber + 1
-            } else {
-                cursor = nil
-            }
+    private static func operation(change: [String: Any], kind: [String: Any]?, kindName: String?, diff: String) -> FileChangeOperation {
+        let name = (kindName ?? change["changeType"] as? String ?? change["type"] as? String)?.lowercased()
+        if let name {
+            if ["add", "added", "create", "created", "new"].contains(name) { return .added }
+            if ["delete", "deleted", "remove", "removed"].contains(name) { return .deleted }
+            if ["rename", "renamed", "move", "moved"].contains(name) { return .renamed }
+            if let destination = kind?["move_path"] as? String, !destination.isEmpty { return .renamed }
+            if ["update", "updated", "modify", "modified", "change", "changed"].contains(name) { return .modified }
         }
-        let lines = changedLines.isEmpty ? deletionAnchors : changedLines
-        guard let first = lines.min(), let last = lines.max() else { return [] }
-        return [first...last]
+        if kind?["add"] != nil || kind?["create"] != nil { return .added }
+        if kind?["delete"] != nil || kind?["remove"] != nil { return .deleted }
+        if kind?["rename"] != nil { return .renamed }
+        if let destination = kind?["move_path"] as? String, !destination.isEmpty { return .renamed }
+        if diff.contains("new file mode ") { return .added }
+        if diff.contains("deleted file mode ") { return .deleted }
+        return .modified
     }
 }
 
@@ -369,17 +489,9 @@ struct SessionActivity: Equatable {
             let changes = item["changes"] as? [[String: Any]] ?? []
             let parsedChanges = changes.compactMap(FileChangeReference.init)
             if !parsedChanges.isEmpty || data.fileChanges.isEmpty { data.fileChanges = parsedChanges }
-            let count = data.fileChanges.count
-            let files = count == 0 ? "文件" : "\(count) 个文件"
-            switch status {
-            case "inProgress": title = "正在修改" + (count == 0 ? "" : " ") + files
-            case "failed": title = "文件修改失败"
-            case "declined": title = "已拒绝修改文件"
-            case "interrupted": title = "文件修改已中断"
-            default: title = "已修改" + (count == 0 ? "" : " ") + files
-            }
-            // The transcript exposes file names and line ranges. The actual source is
-            // loaded only after the user clicks a reference.
+            title = FileChangeOperation.combined(data.fileChanges).summary(
+                fileCount: Set(data.fileChanges.map(\.path)).count, status: status)
+            // The activity detail presents the supplied patch without reading the source file.
             data.context = ""
             data.output = ""
         case .subAgentActivity:

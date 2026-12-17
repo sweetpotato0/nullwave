@@ -128,6 +128,52 @@ import Foundation
         }
     }
 
+    private static func verifyScheduledTaskRetirement(project: URL) async throws {
+        let workspace = Workspace()
+        defer {
+            workspace.browser.close(force: true)
+            for slot in workspace.slots { slot.session.close(force: true) }
+        }
+        workspace.openProject(project)
+        try await wait("Scheduled workspace did not open") { workspace.browser.phase == .ready }
+        let task = ScheduledTask(projectPath: project.path, name: "保留运行会话", prompt: "检查",
+                                 newConversation: false)
+        guard let slot = workspace.scheduledTaskSlot(for: task) else {
+            throw Failure(description: "Could not create the scheduled conversation")
+        }
+        try await wait("Scheduled conversation did not open") { slot.session.canSend }
+        slot.session.send("manual continuation")
+        try await wait("Manual continuation did not start") { slot.session.canSteer }
+        workspace.retireScheduledTaskSlot(for: task.id)
+        guard workspace.selectedID != slot.id,
+              let retained = workspace.slots.first(where: { $0.id == slot.id }),
+              retained.scheduledTaskID == nil, retained.session === slot.session,
+              retained.session.canSteer else {
+            throw Failure(description: "Retiring a task interrupted its unselected running conversation")
+        }
+
+        let pendingTask = ScheduledTask(projectPath: project.path, name: "保留连接中会话", prompt: "检查")
+        guard let pending = workspace.scheduledTaskSlot(for: pendingTask) else {
+            throw Failure(description: "Could not create the connecting conversation")
+        }
+        workspace.retireScheduledTaskSlot(for: pendingTask.id)
+        guard workspace.slots.contains(where: { $0.id == pending.id && $0.scheduledTaskID == nil }) else {
+            throw Failure(description: "Retiring a task discarded its connecting conversation")
+        }
+        try await wait("Retired connecting conversation did not finish opening") { pending.session.canSend }
+
+        let idleTask = ScheduledTask(projectPath: project.path, name: "清理空闲会话", prompt: "检查")
+        guard let idle = workspace.scheduledTaskSlot(for: idleTask) else {
+            throw Failure(description: "Could not create the idle conversation")
+        }
+        try await wait("Idle scheduled conversation did not open") { idle.session.canSend }
+        workspace.retireScheduledTaskSlot(for: idleTask.id)
+        guard !workspace.slots.contains(where: { $0.id == idle.id }) else {
+            throw Failure(description: "Retiring an unselected idle task left its owned slot open")
+        }
+        print("PASS task retirement preserves background running and connecting conversations while releasing idle slots")
+    }
+
     static func main() async throws {
         if CommandLine.arguments.dropFirst().first == "codex" {
             try serveCodex()
@@ -185,5 +231,6 @@ import Foundation
         }
         guard session.queuedSubmissions.count == 1 else { throw Failure(description: "Interrupt retry changed the separate Tab queue") }
         print("PASS direct steering, client-ID receipts, same-text inputs, image/file references, early receipts, non-steerable fallback, and merged interrupt retry")
+        try await verifyScheduledTaskRetirement(project: project)
     }
 }
