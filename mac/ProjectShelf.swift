@@ -30,12 +30,23 @@ struct SavedTerminal: Codable, Equatable {
     var sessionID: String? = nil
     var presentation: Presentation? = nil
     var codexSessionID: String? = nil
+    var antigravitySessionID: String? = nil
 }
 
 struct SavedShelf: Codable, Equatable {
     var projects: [SavedProject]
     var selectedProject: String?
     var archivedProjects: [SavedProject]? = nil
+}
+
+struct SessionStatusCounts: Equatable {
+    var total = 0
+    var needsAttention = 0
+    var completed = 0
+
+    var accessibilityText: String {
+        "\(total) 个会话，\(needsAttention) 个待处理，\(completed) 个已完成"
+    }
 }
 
 /// Owns the workspaces for one window. Activating a project only changes the
@@ -51,6 +62,13 @@ final class ProjectShelf: ObservableObject {
     private var pendingBranches: [ObjectIdentifier: Task<Void, Never>] = [:]
 
     var current: Workspace { selected ?? empty }
+
+    var sessionStatusCounts: SessionStatusCounts {
+        let slots = projects.flatMap(\.slots)
+        return SessionStatusCounts(total: slots.count,
+                                   needsAttention: slots.filter { $0.attention != nil }.count,
+                                   completed: slots.filter(\.isCompleted).count)
+    }
 
     private static let saveKey = "oneWorkspace.v1"
     private static let archiveSaveKey = "oneArchivedProjects.v1"

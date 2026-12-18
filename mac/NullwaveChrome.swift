@@ -88,17 +88,26 @@ struct StationStatus: View {
     @Environment(\.isEnabled) private var enabled
 
     var body: some View {
-        Button { showingDetails.toggle() } label: {
-            statusLabel
-        }
-        .buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 13))
-        .accessibilityLabel("本机资源与进程")
-        .accessibilityIdentifier("system-resource-badge")
-        .accessibilityValue("CPU \(cpuText)，内存 \(memoryText)，上传 \(spokenRate(upload))，下载 \(spokenRate(download))")
-        .accessibilityAddTraits(showingDetails ? .isSelected : [])
-        .help("↑ 整机上传速度，↓ 整机下载速度。点击查看资源曲线和进程排行。")
-        .usagePopover(isPresented: showingDetails && enabled, dismiss: { showingDetails = false }) {
-            SystemResourceMonitor(telemetry: telemetry, windowVisible: windowVisible)
+        HStack(spacing: 4) {
+            Button { showingDetails.toggle() } label: { statusLabel }
+                .buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 13))
+                .accessibilityLabel("本机资源与进程")
+                .accessibilityIdentifier("system-resource-badge")
+                .accessibilityValue(shelf.sessionStatusCounts.accessibilityText + "，CPU \(cpuText)，内存 \(memoryText)，上传 \(spokenRate(upload))，下载 \(spokenRate(download))")
+                .accessibilityAddTraits(showingDetails ? .isSelected : [])
+                .help("↑ 整机上传速度，↓ 整机下载速度。点击查看资源曲线和进程排行。")
+                .usagePopover(isPresented: showingDetails && enabled, dismiss: { showingDetails = false }) {
+                    SystemResourceMonitor(telemetry: telemetry, windowVisible: windowVisible)
+                }
+
+            if shelf.sessionStatusCounts.needsAttention > 0 {
+                sessionCountButton(shelf.sessionStatusCounts.needsAttention, symbol: "hand.raised.fill",
+                                   label: "待处理", tint: NWInk.amber, attention: true)
+            }
+            if shelf.sessionStatusCounts.completed > 0 {
+                sessionCountButton(shelf.sessionStatusCounts.completed, symbol: "checkmark.circle.fill",
+                                   label: "已完成", tint: NWInk.green, attention: false)
+            }
         }
         .background {
             BackdropWindowObserver { visible in
@@ -114,6 +123,29 @@ struct StationStatus: View {
         }
     }
 
+    private func sessionCountButton(_ count: Int, symbol: String, label: String, tint: Color,
+                                    attention: Bool) -> some View {
+        Button {
+            for owner in shelf.projects {
+                guard let slot = owner.slots.first(where: { attention ? $0.attention != nil : $0.isCompleted }) else { continue }
+                shelf.activate(owner)
+                owner.selectSlot(slot.id)
+                return
+            }
+        } label: {
+            Label(String(count), systemImage: symbol)
+                .font(NWInk.mono(10, .semibold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 7).frame(height: 27)
+                .background(tint.opacity(0.1), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(StationInteraction(tint: tint, radius: 13))
+        .accessibilityIdentifier(attention ? "session-attention-count" : "session-completed-count")
+        .accessibilityLabel("\(count) 个\(label)会话")
+        .help("选择一个\(label)会话")
+    }
+
     private var cpuText: String { telemetry.cpu.map { "\($0)%" } ?? "—" }
     private var memoryText: String { telemetry.memoryGiB.map { String(format: "%.1fG", $0) } ?? "—" }
     private var upload: Double? { telemetry.history.last?.uploadBytesPerSecond }
@@ -125,7 +157,7 @@ struct StationStatus: View {
 
     private var statusLabel: some View {
         HStack(spacing: showsChart ? 7 : 5) {
-            Text(verbatim: "\(shelf.projects.reduce(0) { $0 + $1.slots.count }) 会话")
+            Text(verbatim: "\(shelf.sessionStatusCounts.total) 会话")
             separator
             if showsChart {
                 cpuLabel

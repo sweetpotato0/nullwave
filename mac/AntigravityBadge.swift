@@ -1,6 +1,7 @@
 import Foundation
 
 struct AntigravityBadge {
+    let sessionID: String?
     let metrics: SessionBadgeMetrics
     let phase: SessionPhase
     let status: String?
@@ -12,6 +13,7 @@ struct AntigravityBadge {
               let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let id = row["id"] as? String, id.isEmpty || UUID(uuidString: id) != nil else { return nil }
 
+        sessionID = id.isEmpty ? nil : id
         var value = SessionBadgeMetrics()
         if !id.isEmpty {
             let model = row["model"] as? [String: Any]

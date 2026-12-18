@@ -37,6 +37,24 @@ struct WorkspaceSlot: Identifiable {
         return .response
     }
 
+    var isCompleted: Bool {
+        guard attention == nil, phase != .running, phase != .waiting, phase != .failed else { return false }
+        if terminal == nil && claude == nil && session.isRestoredTab { return false }
+        let status = activityStatusText.localizedLowercase
+        return status.contains("已完成") || status.contains("completed") || status == "已退出（0）"
+    }
+
+    var sidebarStatusText: String? {
+        if let attention { return attention == .approval ? "待确认" : "待回答" }
+        if isCompleted { return "已完成" }
+        switch phase {
+        case .running: return "运行中"
+        case .failed: return "出错"
+        case .connecting: return "连接中"
+        default: return nil
+        }
+    }
+
     var title: String {
         if let customTitle { return customTitle }
         if let claude { return claude.prompts.first.map { String($0.prefix(60)) } ?? "Claude Code" }
@@ -71,7 +89,9 @@ struct WorkspaceSlot: Identifiable {
     // A newly created slot keeps its UUID when its first native ID arrives.
     var sidebarID: String { target?.id ?? id.uuidString }
     fileprivate var orderID: String { nativeID ?? sidebarID }
-    var conversationID: String? { claude?.sessionID ?? nativeID }
+    var conversationID: String? {
+        claude?.sessionID ?? (terminal?.tool == .antigravity ? terminal?.antigravitySessionID : nil) ?? nativeID
+    }
 
     var canClose: Bool { claude.map { !$0.isRunning } ?? (terminal != nil || session.canNavigate) }
 
@@ -357,7 +377,8 @@ final class Workspace: ObservableObject {
             guard !slot.isNativeCodex else { return nil }
             return SavedTerminal(id: slot.id, tool: slot.tool, name: slot.customTitle, sessionID: slot.claude?.sessionID,
                                  presentation: slot.claude != nil ? .transcript : .console,
-                                 codexSessionID: slot.terminal?.codexSessionID)
+                                 codexSessionID: slot.terminal?.codexSessionID,
+                                 antigravitySessionID: slot.terminal?.antigravitySessionID)
         }
         let order = slots.compactMap { $0.isNativeCodex ? $0.nativeID : $0.id.uuidString }
         return SavedProject(path: projectURL.path, threads: ids,
@@ -404,6 +425,7 @@ final class Workspace: ObservableObject {
                 let recoverLegacyCodex = spec.tool == .codex && spec.codexSessionID == nil
                     && codexTerminals.count == 1 && saved.selectedTerminal == spec.id
                 openTerminal(spec.tool, id: spec.id, name: spec.name, codexSessionID: spec.codexSessionID,
+                             antigravitySessionID: spec.antigravitySessionID,
                              select: false, restoring: recoverLegacyCodex)
                 if recoverLegacyCodex, let terminal = slots.first(where: { $0.id == spec.id })?.terminal,
                    let projectURL {
@@ -889,11 +911,13 @@ final class Workspace: ObservableObject {
 
     @discardableResult
     func openTerminal(_ tool: WorkbenchTool, id: UUID = UUID(), name: String? = nil, codexSessionID: String? = nil,
+                      antigravitySessionID: String? = nil,
                       select: Bool = true, initialPrompt: String? = nil, restoring: Bool = false,
                       reviewsUncommittedChanges: Bool = false) -> UUID? {
         guard let projectURL else { return nil }
         sequence += 1
         let terminal = ToolTerminal(tool: tool, projectURL: projectURL, id: id, codexSessionID: codexSessionID,
+                                    antigravitySessionID: antigravitySessionID,
                                     reviewsUncommittedChanges: reviewsUncommittedChanges)
         let slot = WorkspaceSlot(id: id, session: Session(), target: nil, sequence: sequence,
                                  terminal: terminal, customTitle: name)
@@ -1249,6 +1273,7 @@ final class Workspace: ObservableObject {
         archivedTerminals.removeAll { $0 == terminal }
         guard projectURL != nil else { return }
         openTerminal(terminal.tool, id: terminal.id, name: terminal.name, codexSessionID: terminal.codexSessionID,
+                     antigravitySessionID: terminal.antigravitySessionID,
                      select: true, restoring: terminal.tool == .codex)
         objectWillChange.send()
     }
@@ -1257,7 +1282,8 @@ final class Workspace: ObservableObject {
         guard !slot.isNativeCodex else { return nil }
         return SavedTerminal(id: slot.id, tool: slot.tool, name: slot.customTitle, sessionID: slot.claude?.sessionID,
                              presentation: slot.claude != nil ? .transcript : .console,
-                             codexSessionID: slot.terminal?.codexSessionID)
+                             codexSessionID: slot.terminal?.codexSessionID,
+                             antigravitySessionID: slot.terminal?.antigravitySessionID)
     }
 
     func requestClose(_ entry: SidebarEntry) {

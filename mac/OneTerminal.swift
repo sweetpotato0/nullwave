@@ -1173,14 +1173,26 @@ struct FileChangeRow: View {
     private var operation: FileChangeOperation {
         FileChangeOperation.combined(changes)
     }
-    private var summaryText: String {
+    private var summaryTitle: String {
         let count = changeGroups.count
         guard count > 0 else { return message.text }
-        let summary = operation.summary(fileCount: count, status: message.activity?.status ?? "")
-        let names = changeGroups.prefix(2).map { ($0.path as NSString).lastPathComponent }
-        let remaining = count - names.count
-        let files = names.joined(separator: "、") + (remaining > 0 ? "、+\(remaining)" : "")
-        return "\(summary) · \(files)"
+        return operation.summary(fileCount: count, status: message.activity?.status ?? "")
+    }
+    private var inlineSummary: Text {
+        guard !changeGroups.isEmpty else { return Text(verbatim: summaryTitle) }
+        return changeGroups.reduce(Text(verbatim: summaryTitle)) { result, group in
+            let name = (group.path as NSString).lastPathComponent
+            var file = Text(verbatim: " · " + name)
+            if group.additions > 0 {
+                file = file + Text(verbatim: " +\(group.additions)").foregroundColor(TerminalInk.green)
+            }
+            if group.deletions > 0 {
+                if group.additions > 0 { file = file + Text(verbatim: ", ").foregroundColor(TerminalInk.subtle) }
+                else { file = file + Text(verbatim: " ") }
+                file = file + Text(verbatim: "-\(group.deletions)").foregroundColor(TerminalInk.pink)
+            }
+            return result + file
+        }
     }
     private var tint: Color {
         switch message.activity?.status {
@@ -1197,11 +1209,8 @@ struct FileChangeRow: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: operation.icon).frame(width: size)
-                Text(verbatim: summaryText).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 5)
-                FileChangeStats(additions: changeGroups.reduce(0) { $0 + $1.additions },
-                                deletions: changeGroups.reduce(0) { $0 + $1.deletions },
-                                typography: typography, size: size)
+                inlineSummary.lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())

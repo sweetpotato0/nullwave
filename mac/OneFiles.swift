@@ -632,6 +632,7 @@ struct OneFiles: View {
     @State private var viewID = UUID()
     private let referenceTarget: String
     private let showsTree: Bool
+    private let allowsIndependentWindow: Bool
     private let readOnly: Bool
     private let isTabActive: Bool
     private let onOpenFile: ((TranscriptFileLink) -> Void)?
@@ -692,7 +693,6 @@ struct OneFiles: View {
     @State private var fileActionError: String?
     @State private var gitLensSheet: GitLensSheetRoute?
     @FocusState private var focusedFilePath: String?
-    @FocusState private var fileTreeHasFocus: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var fileSize: CGFloat { typography.pointSize * CGFloat(zoom) / 100 }
@@ -704,7 +704,8 @@ struct OneFiles: View {
     private var fileMuted: Color { palette.muted }
 
     @MainActor init(project: URL, changes: GitChanges, browser: FileBrowserState? = nil, referenceTarget: String = "Codex", showsTree: Bool = true,
-                    readOnly: Bool = false, isTabActive: Bool = true, onOpenFile: ((TranscriptFileLink) -> Void)? = nil,
+                    readOnly: Bool = false, isTabActive: Bool = true, allowsIndependentWindow: Bool = true,
+                    onOpenFile: ((TranscriptFileLink) -> Void)? = nil,
                     onClose: (() -> Void)?, onReference: @escaping (String) -> Void,
                     onReferenceRange: ((String, Int, Int) -> Void)? = nil) {
         let projectBrowser = browser ?? FileBrowserState(gitLensEnabled: UserDefaults.standard.bool(forKey: "nullwave.plugin.gitLens.enabled"))
@@ -713,6 +714,7 @@ struct OneFiles: View {
         self.changes = changes
         self.referenceTarget = referenceTarget
         self.showsTree = showsTree
+        self.allowsIndependentWindow = allowsIndependentWindow
         self.readOnly = readOnly
         self.isTabActive = isTabActive
         self.onOpenFile = onOpenFile
@@ -739,8 +741,6 @@ struct OneFiles: View {
                         filesHeader
                         index(height: box.size.height - 44)
                     }.frame(width: treeWidth)
-                        .focusable()
-                        .focused($fileTreeHasFocus)
                         .background(OneStyle.sidebar(theme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     StationColumnDivider(width: $desiredTreeWidth, visibleWidth: treeWidth, limits: minimum...maximum,
@@ -924,6 +924,12 @@ struct OneFiles: View {
             Button(action: showGitChanges) {
                 sectionTab(icon: "arrow.triangle.branch", count: nil, active: showChanges)
             }.buttonStyle(.plain).accessibilityLabel("Git 改动").help("Git 改动")
+            if allowsIndependentWindow {
+                tool("macwindow", "在独立窗口打开文件浏览") {
+                    IndependentProjectFilesWindow.open(project: project)
+                }
+                .accessibilityIdentifier("file-browser-independent-window")
+            }
             Spacer(minLength: 0)
             tool("magnifyingglass", "搜索文件或内容") {
                 searchMode = 0; searchFieldFocused = true
@@ -1257,7 +1263,7 @@ struct OneFiles: View {
                 if showsTree {
                     tool("scope", "定位当前文件") {
                         if let path = browser.selection { focusedFilePath = path }
-                        else { fileTreeHasFocus = true }
+                        else { focusedFilePath = visibleRows.first?.path }
                     }
                 }
                 if let onClose { tool("xmark", "关闭文件窗口", onClose) }
@@ -1482,7 +1488,6 @@ struct OneFiles: View {
         }
         let row = rows[next]
         focusedFilePath = row.path
-        fileTreeHasFocus = false
         guard !row.directory else { return }
         navigate {
             browser.showingDiff = false
@@ -1541,10 +1546,13 @@ struct OneFiles: View {
             }
         }
         .padding(.trailing, 8)
-        .background(selected ? palette.blue.opacity(0.12) : focused ? palette.blue.opacity(0.10) : hovered ? palette.blue.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        .background(selected ? palette.blue.opacity(0.12) : focused ? palette.blue.opacity(0.10) : hovered ? palette.blue.opacity(0.09) : .clear,
+                    in: RoundedRectangle(cornerRadius: 7))
         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(selected ? palette.blue.opacity(0.42) : focused ? palette.blue.opacity(0.32) : hovered ? palette.blue.opacity(0.24) : .clear))
         .overlay(alignment: .leading) {
-            if selected || focused || hovered { Capsule().fill(palette.blue.opacity(selected ? 1 : 0.7)).frame(width: 2, height: 16).padding(.leading, 3) }
+            if selected || focused || hovered {
+                Capsule().fill(palette.blue.opacity(selected ? 1 : 0.7)).frame(width: 2, height: 16).padding(.leading, 3)
+            }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: hovered || focused)
         .oneSecondaryAction("文件操作", in: "fileBrowser", hover: { inside in

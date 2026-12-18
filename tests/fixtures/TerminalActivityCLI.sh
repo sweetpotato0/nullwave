@@ -7,6 +7,7 @@ plugin=$4
 if [ -n "${TERMINAL_CAPTURE_ARGS:-}" ]; then
     printf '%s\n' "$@" > "$TERMINAL_CAPTURE_ARGS"
 fi
+if [ "$tool" = "antigravity" ]; then exit 0; fi
 printf 'fixture ready\n'
 while IFS= read -r action; do
     case "$tool" in

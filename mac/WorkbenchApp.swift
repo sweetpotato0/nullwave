@@ -17,13 +17,16 @@ private struct StationWorkAreaBounds: PreferenceKey {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let networkStatus = MenuBarNetworkStatus()
+    private let sessionStatus = MenuBarSessionStatus()
     private var preferencesObserver: AnyCancellable?
     var hasActiveWork: () -> Bool = { false }
+    var sessionStatusProvider: () -> SessionStatusCounts = { .init() }
     private var confirmingTermination = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UserDefaults.standard.register(defaults: [MenuBarNetworkStatus.preference: true])
         updateMenuBar()
+        sessionStatus.setCounts(sessionStatusProvider())
         preferencesObserver = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.standard)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.updateMenuBar() }
@@ -33,6 +36,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateMenuBar() {
         networkStatus.setEnabled(UserDefaults.standard.bool(forKey: MenuBarNetworkStatus.preference))
+        sessionStatus.setCounts(sessionStatusProvider())
+    }
+
+    func refreshSessionStatus() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.sessionStatus.setCounts(self.sessionStatusProvider())
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -187,7 +198,12 @@ struct WorkbenchApp: App {
         Window("Nullwave", id: Self.stationWindowID) {
             Desktop(shelf: shared.shelf, changes: shared.changes, inspector: shared.inspector, shared: shared)
                 .preferredColorScheme(OneStyle.isLight(themeAppearance.previewTheme ?? savedTheme) ? .light : .dark)
-                .onAppear { delegate.hasActiveWork = { [weak state = shared] in state?.hasActiveWork ?? false } }
+                .onAppear {
+                    delegate.hasActiveWork = { [weak state = shared] in state?.hasActiveWork ?? false }
+                    delegate.sessionStatusProvider = { [weak state = shared] in state?.shelf.sessionStatusCounts ?? .init() }
+                    delegate.refreshSessionStatus()
+                }
+                .onReceive(shared.shelf.objectWillChange) { _ in delegate.refreshSessionStatus() }
         }
         .defaultSize(width: 1340, height: 824)
         .windowStyle(.hiddenTitleBar)
@@ -838,6 +854,10 @@ private struct Desktop: View {
         case .file(let link):
             navigate(.terminal)
             inspectorState.tabs(for: workspace).openFile(link)
+        case .childThread(let id, let path):
+            navigate(.terminal)
+            let resolved = slot.session.childThreadID(id, path: path) ?? id
+            inspectorState.tabs(for: workspace).openThread(resolved, path: path)
         case .add:
             navigate(.terminal)
             let panel = NSOpenPanel()

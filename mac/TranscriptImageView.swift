@@ -158,7 +158,8 @@ struct TranscriptImageTile: View {
     @Environment(\.isOverviewPreview) private var overview
     @Environment(\.addConversationImage) private var addToConversation
     @State private var loaded: LoadedTranscriptImage?
-    @State private var preview: URL?
+    @State private var previewImage: LoadedTranscriptImage?
+    @State private var showingPreview = false
     @State private var failed = false
     @State private var attempt = 0
 
@@ -189,7 +190,11 @@ struct TranscriptImageTile: View {
                 } else { Label(caption, systemImage: "photo").font(.caption) }
             } else if let loaded {
                 Button {
-                    if let onPreview { onPreview(loaded) } else { preview = loaded.url }
+                    if let onPreview { onPreview(loaded) }
+                    else {
+                        previewImage = loaded
+                        showingPreview = true
+                    }
                 } label: {
                     thumbnail(loaded.thumbnail)
                 }
@@ -198,7 +203,11 @@ struct TranscriptImageTile: View {
                 .help("预览" + caption)
                 .contextMenu {
                     Button("预览图片") {
-                        if let onPreview { onPreview(loaded) } else { preview = loaded.url }
+                        if let onPreview { onPreview(loaded) }
+                        else {
+                            previewImage = loaded
+                            showingPreview = true
+                        }
                     }
                     if let addToConversation {
                         Button("添加到会话") { addToConversation(loaded.url) }
@@ -229,7 +238,11 @@ struct TranscriptImageTile: View {
                 ProgressView().controlSize(.small).frame(width: min(maxDimension, 76), height: 46)
             }
         }
-        .quickLookPreview($preview)
+        .popover(isPresented: $showingPreview, arrowEdge: .bottom) {
+            if let previewImage {
+                TranscriptImagePopover(images: [previewImage], selection: .constant(0))
+            }
+        }
         .task(id: attempt) {
             guard !overview else { return }
             if case .fileID = image { return }
@@ -239,13 +252,14 @@ struct TranscriptImageTile: View {
     }
 }
 
-/// Quick Look receives the originals, so its gallery, magnification and share actions use full-resolution files.
+/// The image stays in a compact native popover; SwiftUI dismisses it when the user clicks outside.
 struct TranscriptImageGallery: View {
     let images: [TranscriptImage]
     var compact = false
     @Environment(\.isOverviewPreview) private var overview
-    @State private var preview: URL?
+    @State private var showingPreview = false
     @State private var originals: [LoadedTranscriptImage] = []
+    @State private var selection = 0
     @State private var galleryTask: Task<Void, Never>?
 
     var body: some View {
@@ -263,7 +277,11 @@ struct TranscriptImageGallery: View {
                 }.frame(height: height)
             }
         }
-        .quickLookPreview($preview, in: originals.map(\.url))
+        .popover(isPresented: $showingPreview, arrowEdge: .bottom) {
+            if !originals.isEmpty {
+                TranscriptImagePopover(images: originals, selection: $selection)
+            }
+        }
         .onDisappear { galleryTask?.cancel() }
     }
 
@@ -272,20 +290,103 @@ struct TranscriptImageGallery: View {
             TranscriptImageTile(image: images[index], stripHeight: height, caption: "图片 \(index + 1)") { selected in
                 galleryTask?.cancel()
                 originals = [selected]
-                preview = selected.url
+                selection = 0
+                showingPreview = true
                 galleryTask = Task {
-                    var items: [LoadedTranscriptImage] = []
+                    var items: [(Int, LoadedTranscriptImage)] = [(index, selected)]
                     for (position, image) in images.enumerated() {
-                        if position == index { items.append(selected) }
-                        else if let loaded = try? await TranscriptImageLoader.shared.load(image) {
-                            items.append(loaded)
+                        if position != index,
+                           let loaded = try? await TranscriptImageLoader.shared.load(image) {
+                            items.append((position, loaded))
                         }
                         if Task.isCancelled { return }
                     }
-                    originals = items
+                    let sorted = items.sorted { $0.0 < $1.0 }
+                    originals = sorted.map(\.1)
+                    selection = sorted.firstIndex { $0.0 == index } ?? 0
                 }
             }
             .id(images[index])
+        }
+    }
+}
+
+struct TranscriptImagePopover: View {
+    let images: [LoadedTranscriptImage]
+    @Binding var selection: Int
+    @State private var artwork: CGImage?
+    @State private var failed = false
+
+    private var selected: LoadedTranscriptImage? {
+        guard images.indices.contains(selection) else { return nil }
+        return images[selection]
+    }
+
+    private var loadKey: String {
+        guard let selected else { return "empty" }
+        return selected.url.absoluteString
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Group {
+                if let artwork {
+                    Image(decorative: artwork, scale: 1)
+                        .resizable().interpolation(.high).scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if failed {
+                    Label("图片无法显示", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(TerminalInk.subtle)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ProgressView().controlSize(.small)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .padding(12)
+
+            Divider().overlay(TerminalInk.line)
+            HStack(spacing: 10) {
+                if let selected {
+                    Text(verbatim: selected.url.lastPathComponent)
+                        .font(NWInk.mono(10)).foregroundStyle(TerminalInk.subtle)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 4)
+                if images.count > 1 {
+                    Button { selection = max(0, selection - 1) } label: {
+                        Image(systemName: "chevron.left").frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.plain).disabled(selection == 0)
+                    Text("\(selection + 1) / \(images.count)")
+                        .font(NWInk.mono(10)).foregroundStyle(TerminalInk.subtle).monospacedDigit()
+                    Button { selection = min(images.count - 1, selection + 1) } label: {
+                        Image(systemName: "chevron.right").frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.plain).disabled(selection >= images.count - 1)
+                }
+            }
+            .foregroundStyle(TerminalInk.text)
+            .padding(.horizontal, 11).frame(height: 34)
+        }
+        .frame(width: 640, height: 460)
+        .background(TerminalInk.panel)
+        .task(id: loadKey) { await loadSelectedImage() }
+    }
+
+    @MainActor private func loadSelectedImage() async {
+        artwork = nil
+        failed = false
+        guard let selected else { return }
+        let url = selected.url
+        let result = await Task.detached(priority: .userInitiated) {
+            Result { try FileImagePreview.decode(Data(contentsOf: url, options: .mappedIfSafe),
+                                                  path: url.lastPathComponent, maxDimension: 3072) }
+        }.value
+        guard !Task.isCancelled else { return }
+        switch result {
+        case .success(let image): artwork = image
+        case .failure: failed = true
         }
     }
 }

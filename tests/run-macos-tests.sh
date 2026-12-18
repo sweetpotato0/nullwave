@@ -2,6 +2,7 @@
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 case "${1:-}" in
+    antigravity-launch) exec /bin/bash "$repo/tests/run-antigravity-launch.sh" ;;
     app-lifecycle) tests=("$repo/tests/AppLifecycleTests.swift") ;;
     conversation-inspector) tests=("$repo/tests/ConversationInspectorTests.swift") ;;
     child-polling) tests=("$repo/tests/ChildPollingTests.swift") ;;
@@ -18,7 +19,7 @@ case "${1:-}" in
     codex-tui-events) tests=("$repo/tests/CodexTUIEventPresentationTests.swift") ;;
     transcript-work) tests=("$repo/tests/TranscriptWorkTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
-    *) echo "Usage: $0 {app-lifecycle|conversation-inspector|child-polling|overview-scroll|session-badge|session-input|scheduled-tasks|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events|transcript-work} [arguments ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {antigravity-launch|app-lifecycle|conversation-inspector|child-polling|overview-scroll|session-badge|session-input|scheduled-tasks|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events|transcript-work} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift

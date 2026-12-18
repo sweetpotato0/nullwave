@@ -37,7 +37,7 @@ private struct ConversationTabSplit<Content: View>: View {
     @State private var preview: ConversationPreviewOverlay.ConversationPreview?
 
     var body: some View {
-        ConversationSplit(isOpen: !tabs.items.isEmpty) {
+        ConversationSplit(isOpen: tabs.selectedID != nil) {
             ZStack {
                 content()
                     .environment(\.openChildThread, { id, path in openChild(id, path) })
@@ -50,7 +50,7 @@ private struct ConversationTabSplit<Content: View>: View {
                 }
             }
         } trailing: {
-            if !tabs.items.isEmpty {
+            if tabs.selectedID != nil {
                 inspector(tabs.project)
                     .id(ObjectIdentifier(tabs))
             }
@@ -159,7 +159,7 @@ private struct ConversationTabSplit<Content: View>: View {
         if !resolved.isEmpty, session.threadID == resolved {
             if let source { tabs.close(source) }
         } else {
-            tabs.openThread(resolved, path: path)
+            tabs.openThread(resolved, path: path, parentTabID: source)
         }
     }
 }
@@ -192,6 +192,11 @@ private struct ConversationTabBar: View {
                 }
             }
             if let tab = tabs.selected, case .thread = tab.content {
+                Button { tabs.returnToParent(from: tab.id) } label: {
+                    Image(systemName: "arrow.left").frame(width: 23, height: 26)
+                }
+                .buttonStyle(.plain).foregroundStyle(NWInk.muted)
+                .help("返回父会话").accessibilityLabel("返回父会话")
                 Text("只读").font(.caption2).foregroundStyle(NWInk.muted).fixedSize()
                 Button { tabs.toggleFollow(tab.id) } label: {
                     Image(systemName: tab.followsOutput ? "arrow.down.to.line" : "pause")

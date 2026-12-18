@@ -17,6 +17,7 @@ final class ToolTerminal: ObservableObject {
     @Published private(set) var prompts: [String] = []
     @Published private(set) var launchDraft: String?
     @Published private(set) var codexSessionID: String?
+    @Published private(set) var antigravitySessionID: String?
     @Published private(set) var codexTUICommandHint: CodexTUICommandHint?
     var onCodexTUIExit: (() -> Void)?
     var onReturnToWorkbench: (() -> Void)?
@@ -190,6 +191,9 @@ final class ToolTerminal: ObservableObject {
         if tool == .antigravity, isRunning, let value = AntigravityBadge(title: title, token: sessionToken) {
             objectWillChange.send()
             antigravity = value
+            if let sessionID = value.sessionID {
+                antigravitySessionID = sessionID
+            }
             if value.status != nil || !antigravityProgramStatus {
                 badgePhase = value.phase
                 turnStatus = value.status
@@ -324,12 +328,14 @@ final class ToolTerminal: ObservableObject {
     private var didNotifyCodexTUIExit = false
 
     init(tool: WorkbenchTool, projectURL: URL, id: UUID = UUID(), codexSessionID: String? = nil,
+         antigravitySessionID: String? = nil,
          reviewsUncommittedChanges: Bool = false, codexTUICommandHint: CodexTUICommandHint? = nil) {
         self.id = id
         self.tool = tool
         self.projectURL = projectURL.standardizedFileURL.resolvingSymlinksInPath()
         self.reviewsUncommittedChanges = reviewsUncommittedChanges
         self.codexSessionID = codexSessionID.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() }
+        self.antigravitySessionID = antigravitySessionID.flatMap { UUID(uuidString: $0) == nil ? nil : $0 }
         self.codexTUICommandHint = codexTUICommandHint
     }
 
@@ -396,6 +402,7 @@ final class ToolTerminal: ObservableObject {
             if tool == .antigravity {
                 env["NULLWAVE_AGY_TOKEN"] = sessionToken
                 env["NULLWAVE_AGY_PROJECT"] = projectURL.path
+                env["NULLWAVE_AGY_RESUME_ID"] = antigravitySessionID
             }
             if tool == .kimi {
                 env["NULLWAVE_KIMI_ID"] = id.uuidString.lowercased()

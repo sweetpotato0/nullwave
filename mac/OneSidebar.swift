@@ -228,14 +228,14 @@ struct OneSidebar: View {
                     model: model,
                     date: [slot.terminal?.lastActivityAt, slot.claude?.lastUpdatedAt, nativeDate, cliThread?.updatedAt]
                         .compactMap { $0 }.max(),
-                    state: slot.activityStatusText, attention: slot.attention,
+                    state: slot.activityStatusText, statusLabel: slot.sidebarStatusText, attention: slot.attention,
                     phase: phase, statusColor: statusColor, selected: selectedID == entry.id
                 )
             case .saved(let thread):
                 return SidebarSessionItem(
                     entry: .saved(thread), id: thread.id,
                     title: thread.title, tool: .codex, presentation: .workbench,
-                    model: thread.model ?? "Codex", date: thread.updatedAt, state: "历史", attention: nil,
+                    model: thread.model ?? "Codex", date: thread.updatedAt, state: "历史", statusLabel: nil, attention: nil,
                     phase: .idle, statusColor: NWInk.muted, selected: selectedID == thread.id
                 )
             }
@@ -565,6 +565,7 @@ private struct SidebarSessionItem: Identifiable {
     let model: String
     let date: Date?
     let state: String
+    let statusLabel: String?
     let attention: WorkspaceAttention?
     let phase: SessionPhase
     let statusColor: Color
@@ -586,6 +587,7 @@ private struct SidebarSessionLabel: View, Equatable {
             && lhs.item.phase == rhs.item.phase
             && lhs.item.attention == rhs.item.attention
             && lhs.item.state == rhs.item.state
+            && lhs.item.statusLabel == rhs.item.statusLabel
             && lhs.item.statusColor == rhs.item.statusColor
             && lhs.item.selected == rhs.item.selected
             && lhs.scale == rhs.scale
@@ -603,6 +605,15 @@ private struct SidebarSessionLabel: View, Equatable {
                         .font(.system(size: 12 * scale, weight: item.selected ? .semibold : .regular))
                         .lineLimit(1)
                     Spacer(minLength: 2)
+                    if let status = item.statusLabel {
+                        Text(status)
+                            .font(.system(size: 8 * scale, weight: .medium))
+                            .foregroundStyle(item.attention != nil || item.phase == .failed ? NWInk.amber : item.statusColor)
+                            .padding(.horizontal, 4 * scale).padding(.vertical, 2 * scale)
+                            .background((item.attention != nil || item.phase == .failed ? NWInk.amber : item.statusColor).opacity(0.12),
+                                        in: RoundedRectangle(cornerRadius: 4 * scale))
+                            .lineLimit(1).fixedSize()
+                    }
                     if showsDate, let date = item.date {
                         RelativeMinuteText(date: date)
                             .font(NWInk.mono(8 * scale))
@@ -883,7 +894,8 @@ private struct IndependentProjectFilesContent: View {
     @State private var changes = GitChanges()
 
     var body: some View {
-        OneFiles(project: project, changes: changes, onClose: { NSApp.keyWindow?.close() }, onReference: { _ in })
+        OneFiles(project: project, changes: changes, allowsIndependentWindow: false,
+                 onClose: { NSApp.keyWindow?.close() }, onReference: { _ in })
             .frame(minWidth: 680, minHeight: 420)
     }
 }

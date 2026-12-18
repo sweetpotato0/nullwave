@@ -17,6 +17,7 @@ final class ConversationTabs: ObservableObject {
         var root: URL? = nil
         var followsOutput = true
         var readOnly = false
+        var parentTabID: String? = nil
 
         var title: String { path.split(separator: "/").last.map(String.init) ?? path }
     }
@@ -37,20 +38,35 @@ final class ConversationTabs: ObservableObject {
         select("sources")
     }
 
-    func openThread(_ id: String, path: String) {
+    func openThread(_ id: String, path: String, parentTabID: String? = nil) {
         let pathKey = "thread-path:" + path
         let key = id.isEmpty ? pathKey : "thread:" + id
-        if !items.contains(where: { $0.id == key }) {
-            let tab = Tab(id: key, path: path.isEmpty ? id : path, content: .thread(id))
+        if let index = items.firstIndex(where: { $0.id == key }) {
+            if let parentTabID { items[index].parentTabID = parentTabID }
+        } else {
+            let tab = Tab(id: key, path: path.isEmpty ? id : path, content: .thread(id), parentTabID: parentTabID)
             if !id.isEmpty, let index = items.firstIndex(where: { $0.id == pathKey }) {
                 // A later activity can supply the native ID missing from the first link.
-                items[index] = tab
+                var resolved = tab
+                resolved.parentTabID = parentTabID ?? items[index].parentTabID
+                items[index] = resolved
                 recentlyViewed.removeAll { $0 == pathKey }
             } else {
                 items.append(tab)
             }
         }
         select(key)
+    }
+
+    func returnToParent(from id: String) {
+        guard selectedID == id, let tab = items.first(where: { $0.id == id }) else { return }
+        if let parentTabID = tab.parentTabID, items.contains(where: { $0.id == parentTabID }) {
+            recentlyViewed.removeAll { $0 == id }
+            select(parentTabID)
+        } else {
+            recentlyViewed.removeAll { $0 == id }
+            selectedID = nil
+        }
     }
 
     func openFile(_ link: TranscriptFileLink) {

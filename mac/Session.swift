@@ -436,6 +436,28 @@ struct SessionActivity: Equatable {
     enum Kind: String {
         case commandExecution, fileChange, webSearch, mcpToolCall, dynamicToolCall
         case subAgentActivity, collabAgentToolCall, contextCompaction
+
+        static func parse(_ value: String) -> Kind? {
+            if let kind = Kind(rawValue: value) { return kind }
+            switch value {
+            case "CommandExecution", "command_execution": return .commandExecution
+            case "FileChange", "file_change": return .fileChange
+            case "WebSearch", "web_search": return .webSearch
+            case "McpToolCall", "MCPToolCall", "mcp_tool_call": return .mcpToolCall
+            case "DynamicToolCall", "dynamic_tool_call": return .dynamicToolCall
+            case "SubAgentActivity", "sub_agent_activity": return .subAgentActivity
+            case "CollabAgentToolCall", "collab_agent_tool_call": return .collabAgentToolCall
+            case "ContextCompaction", "context_compaction": return .contextCompaction
+            default: return nil
+            }
+        }
+
+        static func value(_ item: [String: Any], _ keys: String...) -> Any? {
+            for key in keys {
+                if let value = item[key] { return value }
+            }
+            return nil
+        }
     }
 
     var kind: Kind?
@@ -465,7 +487,7 @@ struct SessionActivity: Equatable {
     }
 
     static func message(_ item: [String: Any], key: String, previous: SessionActivity? = nil, turn: String? = nil) -> SessionMessage? {
-        guard let type = item["type"] as? String, let kind = Kind(rawValue: type) else { return nil }
+        guard let type = item["type"] as? String, let kind = Kind.parse(type) else { return nil }
         let status = item["status"] as? String ?? ""
         var data = previous ?? SessionActivity()
         data.kind = kind
@@ -499,21 +521,23 @@ struct SessionActivity: Equatable {
             title = ["started": "正在调用子代理", "interacted": "子代理有新进展",
                      "interrupted": "子代理已中断", "completed": "子代理已完成"][lifecycle] ?? lifecycle.capitalized
             data.status = lifecycle == "started" || lifecycle == "interacted" ? "inProgress" : lifecycle
-            let id = item["agentThreadId"] as? String ?? ""
-            let path = item["agentPath"] as? String ?? ""
+            let id = Kind.value(item, "agentThreadId", "agent_thread_id") as? String ?? ""
+            let path = Kind.value(item, "agentPath", "agent_path") as? String ?? ""
             if !id.isEmpty || !path.isEmpty {
                 data.agentTargets = [AgentThreadTarget(id: id, path: path.isEmpty ? id : path)]
                 data.agentStates[id.isEmpty ? path : id] = lifecycle
             }
         case .collabAgentToolCall:
             title = item["tool"] as? String ?? "Agent"
-            let states = item["agentsStates"] as? [String: [String: Any]] ?? [:]
+            let states = Kind.value(item, "agentsStates", "agents_states") as? [String: [String: Any]] ?? [:]
             data.agentStates = states.compactMapValues { $0["status"] as? String }
             var seen = Set<String>()
-            let receivers = (item["receiverThreadIds"] as? [String] ?? []) + states.keys.sorted()
+            let receiverIDs = Kind.value(item, "receiverThreadIds", "receiver_thread_ids") as? [String] ?? []
+            let receivers = receiverIDs + states.keys.sorted()
             if !receivers.isEmpty {
                 data.agentTargets = receivers.filter { !$0.isEmpty && seen.insert($0).inserted }.map { id in
-                    AgentThreadTarget(id: id, path: states[id]?["agentPath"] as? String ?? id)
+                    let path = Kind.value(states[id] ?? [:], "agentPath", "agent_path") as? String
+                    return AgentThreadTarget(id: id, path: path ?? id)
                 }
             }
             let rows = states.sorted { $0.key < $1.key }.map { id, state in

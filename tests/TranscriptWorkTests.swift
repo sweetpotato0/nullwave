@@ -124,6 +124,15 @@ enum TranscriptWorkTests {
         let interactedAgent = item("interacted-agent", "subAgentActivity", ["agentThreadId": "child", "kind": "interacted"])
         let doneAgent = item("done-agent", "subAgentActivity", ["agentThreadId": "child", "kind": "completed"])
         let otherActiveAgent = item("other-active-agent", "subAgentActivity", ["agentThreadId": "other", "kind": "started"])
+        let rolloutAgent = item("rollout-agent", "SubAgentActivity", [
+            "agent_thread_id": "rollout-child", "agent_path": "reviewer", "kind": "started"
+        ])
+        let rolloutAgentDone = item("rollout-agent-done", "SubAgentActivity", [
+            "agent_thread_id": "rollout-child", "agent_path": "reviewer", "kind": "completed"
+        ])
+        precondition(rolloutAgent.activity?.agentTargets == [AgentThreadTarget(id: "rollout-child", path: "reviewer")])
+        let collectedRolloutAgent = ConversationSubagent.collect(from: [rolloutAgent, rolloutAgentDone])
+        precondition(collectedRolloutAgent == [ConversationSubagent(threadID: "rollout-child", path: "reviewer", status: .completed)])
         precondition(!WorkSummary([activeAgent, interactedAgent, doneAgent]).running)
         precondition(WorkSummary([activeAgent, interactedAgent, doneAgent]).title == "子代理已完成")
         precondition(WorkSummary([doneAgent, otherActiveAgent]).running)
@@ -131,6 +140,18 @@ enum TranscriptWorkTests {
             "status": "inProgress", "agentsStates": ["child": ["status": "completed"]]
         ])
         precondition(!WorkSummary([finishedCollab]).running)
+        let rolloutCollab = item("rollout-collab", "CollabAgentToolCall", [
+            "receiver_thread_ids": ["rollout-child", "rollout-other"],
+            "agents_states": [
+                "rollout-child": ["status": "completed", "agent_path": "reviewer"],
+                "rollout-other": ["status": "running", "agent_path": "implementer"]
+            ]
+        ])
+        precondition(rolloutCollab.activity?.agentTargets == [
+            AgentThreadTarget(id: "rollout-child", path: "reviewer"),
+            AgentThreadTarget(id: "rollout-other", path: "implementer")
+        ])
+        precondition(ConversationSubagent.collect(from: [rolloutCollab]).map(\.status) == [.completed, .running])
         let operations = [search, first, read, tool, image, secondImage, change, agent,
                           item("tool", "dynamicToolCall"), item("compact", "contextCompaction")]
         let mixed = TranscriptRow.project(operations)

@@ -121,6 +121,61 @@ enum TerminalBadgeTests {
         print("PASS Codex terminal restores its saved CLI session ID")
     }
 
+    @MainActor private static func checkAntigravityRestore(in project: URL) async throws {
+        let sessionID = "01234567-89ab-7cde-8fab-abcdef123456"
+        let terminalID = UUID()
+        let capture = project.appendingPathComponent("antigravity-resume-arguments")
+        setenv("TERMINAL_CAPTURE_ARGS", capture.path, 1)
+        defer { unsetenv("TERMINAL_CAPTURE_ARGS") }
+
+        let savedTerminal = SavedTerminal(id: terminalID, tool: .antigravity, name: nil,
+                                          antigravitySessionID: sessionID)
+        let savedProject = SavedProject(path: project.path, threads: [], selectedThread: nil,
+                                        terminals: [savedTerminal], selectedTerminal: terminalID)
+        let persisted = try JSONEncoder().encode(savedProject)
+        let restored = try JSONDecoder().decode(SavedProject.self, from: persisted)
+        let workspace = Workspace()
+        workspace.openProject(project)
+        workspace.prepareRestoration(restored, stamp: nil)
+        defer { workspace.browser.close(force: true) }
+
+        guard let slot = workspace.slots.first(where: { $0.id == terminalID }),
+              let terminal = slot.terminal else {
+            throw Failure(message: "Saved Antigravity terminal did not restore into the workspace")
+        }
+        defer { terminal.close() }
+        precondition(slot.conversationID == sessionID,
+                     "The live Antigravity session row must expose its ID to the context menu")
+        precondition(workspace.savedProject?.terminals?.first?.antigravitySessionID == sessionID,
+                     "Workspace snapshots must retain the Antigravity conversation ID")
+
+        let deadline = ProcessInfo.processInfo.systemUptime + 8
+        while !FileManager.default.fileExists(atPath: capture.path) || terminal.isRunning {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                throw Failure(message: "Restored Antigravity terminal did not finish its launch")
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let arguments = try String(contentsOf: capture, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
+        precondition(arguments.contains("--conversation") && arguments.contains(sessionID),
+                     "A restored Antigravity terminal must resume its saved conversation")
+
+        try FileManager.default.removeItem(at: capture)
+        terminal.restart()
+        let restartDeadline = ProcessInfo.processInfo.systemUptime + 8
+        while !FileManager.default.fileExists(atPath: capture.path) || terminal.isRunning {
+            guard ProcessInfo.processInfo.systemUptime < restartDeadline else {
+                throw Failure(message: "Restarted Antigravity terminal did not finish its launch")
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let restartedArguments = try String(contentsOf: capture, encoding: .utf8)
+            .split(whereSeparator: \.isNewline).map(String.init)
+        precondition(restartedArguments.contains("--conversation") && restartedArguments.contains(sessionID),
+                     "Restart must preserve and resume the same Antigravity conversation")
+        print("PASS Antigravity ID persistence, context-menu identity, app restoration and terminal restart")
+    }
+
     static func run() async throws {
         let first = "01234567-89ab-7cde-8fab-abcdef123456"
         let second = "21234567-89ab-7cde-8fab-abcdef123456"
@@ -142,6 +197,7 @@ enum TerminalBadgeTests {
         try fm.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: home) }
         let root = home.standardizedFileURL.resolvingSymlinksInPath()
+        try await checkAntigravityRestore(in: root)
         try await checkLiveActivity(in: root)
         try await checkCodexResumeLaunch(in: root)
         let codex = home.appendingPathComponent(".codex")

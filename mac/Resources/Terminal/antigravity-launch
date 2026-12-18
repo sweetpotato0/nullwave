@@ -7,6 +7,10 @@ if [ "${NULLWAVE_ALLOW_ALL_PERMISSIONS:-}" = "1" ]; then
     set -- --dangerously-skip-permissions
 fi
 unset NULLWAVE_ALLOW_ALL_PERMISSIONS
+if [ -n "${NULLWAVE_AGY_RESUME_ID:-}" ]; then
+    set -- "$@" --conversation "$NULLWAVE_AGY_RESUME_ID"
+fi
+unset NULLWAVE_AGY_RESUME_ID
 export AGY_CLI_OSC94=on
 if [ -x /usr/bin/ruby ] && [ -f "$root/antigravity-title.rb" ] &&
     [ -n "${NULLWAVE_AGY_TOKEN:-}" ] && [ -n "${NULLWAVE_AGY_PROJECT:-}" ] &&
