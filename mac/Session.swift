@@ -2506,11 +2506,16 @@ final class Session: ObservableObject {
         if pendingText == nil { pendingText = PendingText(id: key, text: "", perFrame: 12, waiting: 0) }
         pendingText?.text.append(delta)
         pendingText?.waiting += delta.count
-        // Wait for the complete item before displaying a potential browser directive.
-        if messageIndex[key] == nil, let prefix = pendingText?.text, prefix.first == ":",
-           "::browser-complete{".hasPrefix(prefix) || prefix.hasPrefix("::browser-complete{") { return }
-        guard let waiting = pendingText?.waiting, let current = pendingText?.perFrame else { return }
-        pendingText?.perFrame = max(current, (waiting + 3) / 4)
+        guard let waiting = pendingText?.waiting, var perFrame = pendingText?.perFrame else { return }
+        if messageIndex[key] == nil, let prefix = pendingText?.text {
+            // Keep indentation buffered until the first visible character can share its frame.
+            if delta.allSatisfy(\.isWhitespace) { return }
+            perFrame = max(perFrame, prefix.prefix(while: \.isWhitespace).count + 1)
+            // Wait for the complete item before displaying a potential browser directive.
+            if prefix.first == ":",
+               "::browser-complete{".hasPrefix(prefix) || prefix.hasPrefix("::browser-complete{") { return }
+        }
+        pendingText?.perFrame = max(perFrame, (waiting + 3) / 4)
         if textFrame == nil { showTextFrame() }
     }
 
@@ -2536,8 +2541,9 @@ final class Session: ObservableObject {
         if let i = messageIndex[key] {
             messages[i].text += text
             markTranscriptChanged(from: i)
+        } else if !text.allSatisfy(\.isWhitespace) {
+            upsert(SessionMessage(id: key, role: "assistant", text: text))
         }
-        else { upsert(SessionMessage(id: key, role: "assistant", text: text)) }
     }
 
     private func flushText() {
@@ -3250,7 +3256,8 @@ final class Session: ObservableObject {
             text = item["review"] as? String ?? "审查已完成。"
         default: return nil
         }
-        guard !text.isEmpty || !images.isEmpty else { return nil }
+        let hasText = role == "assistant" ? !text.allSatisfy(\.isWhitespace) : !text.isEmpty
+        guard hasText || !images.isEmpty else { return nil }
         if role == "tool", type != "imageGeneration", let state = item["status"] as? String { text = "[" + state + "] " + text }
         return SessionMessage(id: key, role: role, text: text, images: images,
                               sourceFiles: sourceFiles, imagePaths: imagePaths)

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 
 @main @MainActor enum SessionInputTests {
@@ -73,6 +74,12 @@ import Foundation
                 try event("turn/started", ["turn": ["id": turnID, "status": "inProgress"]])
                 if turnCount == 1 {
                     try receipt(input, clientID: clientID, turnID: turnID, itemID: "initial-user")
+                    try event("item/agentMessage/delta", ["turnId": turnID, "itemId": "blank", "delta": " "])
+                    try event("item/completed", ["turnId": turnID, "item": ["id": "blank", "type": "agentMessage", "text": " "]])
+                    // The indent alone exceeds the initial frame size.
+                    for delta in [String(repeating: " ", count: 16), "let", " ", "x = 1\n"] {
+                        try event("item/agentMessage/delta", ["turnId": turnID, "itemId": "code", "delta": delta])
+                    }
                 } else {
                     try receipt(input, clientID: clientID, turnID: turnID, itemID: "retry-user")
                     try event("turn/completed", ["turn": ["id": turnID, "status": "completed", "items": []]])
@@ -187,8 +194,20 @@ import Foundation
         defer { session.close(force: true) }
         session.openProject(project, destination: .newThread)
         try await wait("Session fixture did not open") { session.canSend }
+        var sawBlankReply = false
+        let observation = session.$messages.sink { messages in
+            if let last = messages.last, last.role == "assistant", last.text.allSatisfy(\.isWhitespace) {
+                sawBlankReply = true
+            }
+        }
         session.send("begin")
         try await wait("Initial turn did not start") { session.canSteer }
+        try await wait("Stream lost indentation, spaces or newlines") {
+            session.messages.last?.text == String(repeating: " ", count: 16) + "let x = 1\n"
+        }
+        observation.cancel()
+        guard !sawBlankReply else { throw Failure(description: "Stream published a blank assistant row") }
+        print("PASS blank streamed replies stay hidden and whitespace in code is preserved")
 
         let mention = InlineSkill(name: "a.swift", path: "/tmp/a.swift", detail: "")
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1, bitsPerSample: 8,

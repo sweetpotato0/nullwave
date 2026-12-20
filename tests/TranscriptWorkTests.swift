@@ -104,6 +104,21 @@ enum TranscriptWorkTests {
         precondition(afterReply.map(\.id) == ["command-2"])
         print("PASS adjacent commands and file changes group in order and retain boundaries")
 
+        let indented = "    保留缩进和换行\n"
+        let history: [[String: Any]] = [
+            ["id": "one", "type": "commandExecution", "command": "pwd"],
+            ["id": "blank", "type": "agentMessage", "text": " "],
+            ["id": "comment", "type": "agentMessage", "phase": "commentary", "text": "\t\n　"],
+            ["id": "plan", "type": "plan", "text": "\r\n"],
+            ["id": "two", "type": "commandExecution", "command": "swift build"],
+            ["id": "reply", "type": "agentMessage", "text": indented]
+        ]
+        let visible = history.compactMap { Session.project($0, turn: "turn-1", directory: nil) }
+        precondition(visible.map(\.id) == ["turn-1:one", "turn-1:two", "turn-1:reply"])
+        precondition(visible.last?.text == indented)
+        precondition(TranscriptRow.project(visible).map(\.messageCount) == [2, 1])
+        print("PASS blank assistant messages do not split commands or alter formatted replies")
+
         func item(_ id: String, _ type: String, _ fields: [String: Any] = [:]) -> SessionMessage {
             var data = fields
             data["id"] = id
