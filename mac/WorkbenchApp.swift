@@ -918,11 +918,12 @@ private struct Desktop: View {
             let resolved = slot.session.childThreadID(id, path: path) ?? id
             inspectorState.tabs(for: workspace).openThread(resolved, path: path)
         case .add:
-            navigate(.terminal)
             let panel = NSOpenPanel()
             panel.allowsMultipleSelection = true
+            panel.canChooseDirectories = false
             panel.begin { response in
                 guard response == .OK, isCurrent(slot) else { return }
+                navigate(.terminal)
                 let images = panel.urls.filter { UTType(filenameExtension: $0.pathExtension)?.conforms(to: .image) == true }
                 if !images.isEmpty { slot.session.imageDraft.addFiles(images) }
                 let files = panel.urls.filter { !images.contains($0) }.map { ComposerFileReference.text($0.path) }
