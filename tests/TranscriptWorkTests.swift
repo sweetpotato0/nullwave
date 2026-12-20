@@ -73,7 +73,8 @@ enum TranscriptWorkTests {
         precondition(deletedMessage.text == "删除了 1 个文件" && WorkSummary([deletedMessage]).title == deletedMessage.text)
         precondition(renamedMessage.text == "重命名了 1 个文件")
         precondition(WorkSummary([addedMessage, addedMessage]).title == "新增了 1 个文件")
-        precondition(WorkSummary([addedMessage, deletedMessage]).title == "变更了 2 个文件")
+        precondition(WorkSummary([addedMessage, deletedMessage]).title == "新增了 1 个文件 · 删除了 1 个文件",
+                     "Mixed file operations should retain their categories: \(WorkSummary([addedMessage, deletedMessage]).title)")
         precondition(changedMessage("adding", [addedChange], status: "inProgress").text == "正在新增 1 个文件")
         print("PASS file changes classify operations, preserve patch content, and exclude headers from counts")
 
@@ -134,7 +135,8 @@ enum TranscriptWorkTests {
         let collectedRolloutAgent = ConversationSubagent.collect(from: [rolloutAgent, rolloutAgentDone])
         precondition(collectedRolloutAgent == [ConversationSubagent(threadID: "rollout-child", path: "reviewer", status: .completed)])
         precondition(!WorkSummary([activeAgent, interactedAgent, doneAgent]).running)
-        precondition(WorkSummary([activeAgent, interactedAgent, doneAgent]).title == "子代理已完成")
+        precondition(WorkSummary([activeAgent, interactedAgent, doneAgent]).title == "调用了 1 个子代理",
+                     "Completed agent summaries should include a count: \(WorkSummary([activeAgent, interactedAgent, doneAgent]).title)")
         precondition(WorkSummary([doneAgent, otherActiveAgent]).running)
         let finishedCollab = item("finished-collab", "collabAgentToolCall", [
             "status": "inProgress", "agentsStates": ["child": ["status": "completed"]]
@@ -158,11 +160,25 @@ enum TranscriptWorkTests {
         precondition(mixed.count == 1 && mixed[0].id == search.id && mixed[0].messageCount == operations.count)
         guard case .work(let details) = mixed[0] else { preconditionFailure("Expected a single operations group") }
         precondition(details == operations)
-        precondition(WorkSummary(details).title == "执行了 10 项操作")
-        precondition(WorkSummary([first, second]).title == "运行了命令")
-        precondition(WorkSummary([search]).title == "已搜索网页")
-        precondition(WorkSummary([tool]).title == "执行了 1 项操作")
-        precondition(WorkSummary([image, secondImage]).title == "已查看 2 张图像")
+        let mixedTitle = WorkSummary(details).title
+        precondition(mixedTitle == "已加载 2 个工具 · 已读取 1 个文件 · 执行了 1 条命令 · 修改了 1 个文件 · 已查看 2 张图像 · 已搜索网页 1 次 · 调用了 1 个子代理 · 压缩上下文 1 次",
+                     "Unexpected mixed work summary: \(mixedTitle)")
+        precondition(WorkSummary([first, second]).title == "执行了 2 条命令",
+                     "Unexpected command summary: \(WorkSummary([first, second]).title)")
+        precondition(WorkSummary([search]).title == "已搜索网页 1 次",
+                     "Unexpected web search summary: \(WorkSummary([search]).title)")
+        precondition(WorkSummary([tool]).title == "已加载 1 个工具",
+                     "Unexpected tool summary: \(WorkSummary([tool]).title)")
+        precondition(WorkSummary([image, secondImage]).title == "已查看 2 张图像",
+                     "Unexpected image summary: \(WorkSummary([image, secondImage]).title)")
+        let fileSearch = item("file-search", "commandExecution", [
+            "command": "rg SwiftUI Sources", "commandActions": [["type": "search", "path": "Sources", "query": "SwiftUI"]]
+        ])
+        let fileList = item("file-list", "commandExecution", [
+            "command": "ls Sources", "commandActions": [["type": "listFiles", "path": "Sources"]]
+        ])
+        precondition(WorkSummary([read, fileSearch, fileList]).title == "已读取 1 个文件 · 已搜索文件 1 次 · 已列出文件",
+                     "Unexpected file activity summary: \(WorkSummary([read, fileSearch, fileList]).title)")
         print("PASS searches, commands, tools, images, edits and agent activity share one ordered disclosure")
 
         var activeRead = read, activeSearch = search

@@ -624,9 +624,8 @@ struct OneFiles: View {
     let onClose: (() -> Void)?
     let onReference: (String) -> Void
     let onReferenceRange: ((String, Int, Int) -> Void)?
-    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
     @ObservedObject private var themeAppearance = ThemeAppearance.shared
-    private var theme: String { themeAppearance.previewTheme ?? savedTheme }
+    private var theme: String { themeAppearance.effectiveTheme }
     @OneTypographyPreference private var typography
     @StateObject private var browser: FileBrowserState
     @State private var viewID = UUID()
@@ -1216,12 +1215,24 @@ struct OneFiles: View {
                 Text(verbatim: file.path).lineLimit(1).truncationMode(.middle)
                     .font(typography.font(size: treeSize))
                 Spacer(minLength: 0)
+                if let additions = file.additions, let deletions = file.deletions {
+                    HStack(spacing: 4) {
+                        Text("+\(additions)").foregroundStyle(palette.green)
+                        Text("-\(deletions)").foregroundStyle(palette.pink)
+                    }
+                    .font(NWInk.mono(8, .medium)).monospacedDigit().fixedSize()
+                    .accessibilityHidden(true)
+                }
             }.padding(.horizontal, 8).frame(height: 25 * treeScale).contentShape(Rectangle())
                 .background(browser.showingDiff && file.id == changes.selected?.id ? NWInk.raised : .clear, in: RoundedRectangle(cornerRadius: 6))
         }.buttonStyle(FilePressStyle(tint: palette.yellow)).padding(.horizontal, 6)
         .simultaneousGesture(TapGesture(count: 2).onEnded { enterNestedRepository(file) })
         .contextMenu { Button("进入嵌套 Git 仓库") { enterNestedRepository(file) } }
-        .help(file.path + " · 双击进入嵌套 Git 仓库").accessibilityLabel("查看改动 " + file.path)
+        .help(file.path + (file.additions.map { " · +\($0)" } ?? "")
+              + (file.deletions.map { " -\($0)" } ?? "") + " · 双击进入嵌套 Git 仓库")
+        .accessibilityLabel("查看改动 " + file.path
+                            + (file.additions.map { "，新增 \($0) 行" } ?? "")
+                            + (file.deletions.map { "，删除 \($0) 行" } ?? ""))
     }
 
     private func enterNestedRepository(_ file: ChangedFile) {

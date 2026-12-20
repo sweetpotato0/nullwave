@@ -44,17 +44,6 @@ struct WorkspaceSlot: Identifiable {
         return status.contains("已完成") || status.contains("completed") || status == "已退出（0）"
     }
 
-    var sidebarStatusText: String? {
-        if let attention { return attention == .approval ? "待确认" : "待回答" }
-        if isCompleted { return "已完成" }
-        switch phase {
-        case .running: return "运行中"
-        case .failed: return "出错"
-        case .connecting: return "连接中"
-        default: return nil
-        }
-    }
-
     var title: String {
         if let customTitle { return customTitle }
         if let claude { return claude.prompts.first.map { String($0.prefix(60)) } ?? "Claude Code" }
@@ -90,8 +79,9 @@ struct WorkspaceSlot: Identifiable {
     var sidebarID: String { target?.id ?? id.uuidString }
     fileprivate var orderID: String { nativeID ?? sidebarID }
     var conversationID: String? {
-        claude?.sessionID ?? (terminal?.tool == .antigravity ? terminal?.antigravitySessionID : nil) ?? nativeID
+        claude?.sessionID ?? terminal?.conversationID ?? nativeID
     }
+    var contextMenuSessionID: String { conversationID ?? id.uuidString.lowercased() }
 
     var canClose: Bool { claude.map { !$0.isRunning } ?? (terminal != nil || session.canNavigate) }
 
@@ -111,8 +101,8 @@ final class Workspace: ObservableObject {
     @Published private(set) var splitTerminalID: UUID?
     @Published private(set) var codexTUISwitchState: CodexTUISwitchState = .idle
 
-    // The directory browser never attaches to a thread. Each live tab owns its
-    // own app-server connection, so its callbacks and approvals stay isolated.
+    // The directory browser supplies history for restored read-only tabs until a
+    // selected tab takes over a connection as its live writer.
     @Published private(set) var browser = Session()
     private var browserObserver: AnyCancellable?
     private var observers: [UUID: AnyCancellable] = [:]
@@ -165,7 +155,7 @@ final class Workspace: ObservableObject {
             self.requestedStamp = CodexHistoryStamp.current()
         }
         session.historyDidLoad = { [weak self, weak session] rows in
-            guard let self, self.browser === session else { return }
+            guard let self, let session, self.browser === session else { return }
             self.historyStamp = self.requestedStamp
             self.restoreTabs(from: rows)
             self.replaceHistory(rows)
@@ -196,6 +186,7 @@ final class Workspace: ObservableObject {
               transport.projectURL == projectURL,
               let index = slots.firstIndex(where: { $0.id == slotID }) else { return false }
         if slots[index].session !== transport {
+            transport.preserveRestoredTranscript(from: slots[index].session, threadID: target.id)
             slots[index].session.close(force: true)
             slots[index].session = transport
             observers[slotID] = observe(transport, for: slotID)
@@ -268,6 +259,7 @@ final class Workspace: ObservableObject {
         guard let reordered = Self.reorderedSidebarOrder(sidebarOrder, moving: movingID,
                                                           relativeTo: targetOrderID, before: before) else { return }
         sidebarOrder = reordered
+        sortSlots(by: sidebarOrder)
         objectWillChange.send()
     }
 
@@ -277,7 +269,20 @@ final class Workspace: ObservableObject {
         guard let index = sidebarOrder.firstIndex(of: movingID), index < sidebarOrder.count - 1 else { return }
         sidebarOrder.remove(at: index)
         sidebarOrder.append(movingID)
+        sortSlots(by: sidebarOrder)
         objectWillChange.send()
+    }
+
+    private func sortSlots(by order: [String]) {
+        let ranks = Self.tabRanks(order)
+        let previousRanks = Dictionary(slots.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: min)
+        slots.sort {
+            let left = ranks[$0.orderID, default: .max]
+            let right = ranks[$1.orderID, default: .max]
+            return left == right
+                ? previousRanks[$0.id, default: .max] < previousRanks[$1.id, default: .max]
+                : left < right
+        }
     }
 
     func removeSavedThreadForMove(_ id: String) -> SessionThread? {
@@ -378,7 +383,8 @@ final class Workspace: ObservableObject {
             return SavedTerminal(id: slot.id, tool: slot.tool, name: slot.customTitle, sessionID: slot.claude?.sessionID,
                                  presentation: slot.claude != nil ? .transcript : .console,
                                  codexSessionID: slot.terminal?.codexSessionID,
-                                 antigravitySessionID: slot.terminal?.antigravitySessionID)
+                                 antigravitySessionID: slot.terminal?.antigravitySessionID,
+                                 kimiSessionID: slot.terminal?.kimiSessionID)
         }
         let order = slots.compactMap { $0.isNativeCodex ? $0.nativeID : $0.id.uuidString }
         return SavedProject(path: projectURL.path, threads: ids,
@@ -426,6 +432,7 @@ final class Workspace: ObservableObject {
                     && codexTerminals.count == 1 && saved.selectedTerminal == spec.id
                 openTerminal(spec.tool, id: spec.id, name: spec.name, codexSessionID: spec.codexSessionID,
                              antigravitySessionID: spec.antigravitySessionID,
+                             kimiSessionID: spec.kimiSessionID,
                              select: false, restoring: recoverLegacyCodex)
                 if recoverLegacyCodex, let terminal = slots.first(where: { $0.id == spec.id })?.terminal,
                    let projectURL {
@@ -449,6 +456,9 @@ final class Workspace: ObservableObject {
         if !saved.threads.isEmpty {
             objectWillChange.send()
             pendingRestore = saved
+            if let cachedHistory = historyIndex {
+                restoreTabs(from: cachedHistory)
+            }
         }
     }
 
@@ -462,11 +472,20 @@ final class Workspace: ObservableObject {
         for id in saved.threads where !dismissedThreads.contains(id) && !archivedThreads.contains(id) {
             // Only reopen IDs returned by this project's cwd-filtered history.
             // This also verifies IDs migrated from the old global preference.
-            if let row = byID[id], opened.insert(id).inserted { openSlot(target: row, select: false) }
+            if let row = byID[id], opened.insert(id).inserted {
+                _ = openSlot(target: row, select: false)
+            }
         }
-        if let order = saved.tabOrder {
+        if let order = sidebarOrder.isEmpty ? (saved.sidebarOrder ?? saved.tabOrder) : sidebarOrder {
             let ranks = Self.tabRanks(order)
-            slots.sort { ranks[$0.sidebarID, default: .max] < ranks[$1.sidebarID, default: .max] }
+            let previousRanks = Dictionary(slots.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: min)
+            slots.sort {
+                let left = ranks[$0.orderID, default: .max]
+                let right = ranks[$1.orderID, default: .max]
+                return left == right
+                    ? previousRanks[$0.id, default: .max] < previousRanks[$1.id, default: .max]
+                    : left < right
+            }
         }
         if !keepUserSelection, let chosen = saved.selectedThread {
             selectedID = slots.first { $0.nativeID == chosen }?.id
@@ -527,6 +546,36 @@ final class Workspace: ObservableObject {
         // Each tab owns its own app-server connection and can open immediately.
         guard projectURL != nil else { return }
         openSlot(target: nil)
+    }
+
+    /// Open an independent conversation without changing the desktop's selection.
+    func openBackgroundAgent(_ tool: WorkbenchTool, cli: Bool) -> WorkspaceSlot? {
+        guard let projectURL, tool != .shell else { return nil }
+        if cli {
+            guard let id = openTerminal(tool, select: false) else { return nil }
+            return slots.first { $0.id == id }
+        }
+        switch tool {
+        case .codex:
+            return openSlot(target: nil, select: false)
+        case .claude:
+            let session = ClaudeSession(projectURL: projectURL)
+            sequence += 1
+            let slot = WorkspaceSlot(id: UUID(), session: Session(), target: nil, sequence: sequence, claude: session)
+            addSlot(slot)
+            observers[slot.id] = session.objectWillChange.sink { [weak self] _ in self?.scheduleUIUpdate() }
+            return slot
+        default: return nil
+        }
+    }
+
+    func prepareBackgroundAgent(_ slot: WorkspaceSlot) {
+        guard let projectURL, slots.contains(where: { $0.id == slot.id && $0.session === slot.session }) else { return }
+        if let terminal = slot.terminal {
+            if terminal.statusText == "等待启动" { terminal.start() }
+        } else if slot.session.isRestoredTab, slot.session.canNavigate, let target = slot.target {
+            slot.session.openProject(projectURL, destination: .resume(target))
+        }
     }
 
     /// Creates or returns the background conversation slot owned by a scheduled
@@ -911,13 +960,13 @@ final class Workspace: ObservableObject {
 
     @discardableResult
     func openTerminal(_ tool: WorkbenchTool, id: UUID = UUID(), name: String? = nil, codexSessionID: String? = nil,
-                      antigravitySessionID: String? = nil,
+                      antigravitySessionID: String? = nil, kimiSessionID: String? = nil,
                       select: Bool = true, initialPrompt: String? = nil, restoring: Bool = false,
                       reviewsUncommittedChanges: Bool = false) -> UUID? {
         guard let projectURL else { return nil }
         sequence += 1
         let terminal = ToolTerminal(tool: tool, projectURL: projectURL, id: id, codexSessionID: codexSessionID,
-                                    antigravitySessionID: antigravitySessionID,
+                                    antigravitySessionID: antigravitySessionID, kimiSessionID: kimiSessionID,
                                     reviewsUncommittedChanges: reviewsUncommittedChanges)
         let slot = WorkspaceSlot(id: id, session: Session(), target: nil, sequence: sequence,
                                  terminal: terminal, customTitle: name)
@@ -1034,12 +1083,14 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func openSlot(target: SessionThread?, select: Bool = true) {
+    @discardableResult
+    private func openSlot(target: SessionThread?, select: Bool = true) -> WorkspaceSlot? {
         openSlot(target: target, using: Session(), select: select)
     }
 
-    private func openSlot(target: SessionThread?, using client: Session, select: Bool = true) {
-        guard let projectURL else { return }
+    @discardableResult
+    private func openSlot(target: SessionThread?, using client: Session, select: Bool = true) -> WorkspaceSlot? {
+        guard let projectURL else { return nil }
         sequence += 1
         let slot = WorkspaceSlot(id: UUID(), session: client, target: target, sequence: sequence)
         addSlot(slot)
@@ -1072,6 +1123,7 @@ final class Workspace: ObservableObject {
             if select { selectSlot(slot.id) }
             client.openProject(projectURL, destination: target.map(SessionDestination.resume) ?? .newThread)
         }
+        return slot
     }
 
     func setCurrentProject(_ current: Bool) {
@@ -1097,6 +1149,10 @@ final class Workspace: ObservableObject {
         // pre-launch marker. Selecting it should attach immediately.
         if let terminal = slot.terminal, terminal.statusText == "等待启动" {
             terminal.start()
+        }
+        if slot.session.phase == .failed, slot.session.threadID == nil,
+           let target = slot.target, let projectURL {
+            slot.session.openProject(projectURL, destination: .resume(target))
         }
     }
 
@@ -1273,7 +1329,7 @@ final class Workspace: ObservableObject {
         archivedTerminals.removeAll { $0 == terminal }
         guard projectURL != nil else { return }
         openTerminal(terminal.tool, id: terminal.id, name: terminal.name, codexSessionID: terminal.codexSessionID,
-                     antigravitySessionID: terminal.antigravitySessionID,
+                     antigravitySessionID: terminal.antigravitySessionID, kimiSessionID: terminal.kimiSessionID,
                      select: true, restoring: terminal.tool == .codex)
         objectWillChange.send()
     }
@@ -1283,7 +1339,8 @@ final class Workspace: ObservableObject {
         return SavedTerminal(id: slot.id, tool: slot.tool, name: slot.customTitle, sessionID: slot.claude?.sessionID,
                              presentation: slot.claude != nil ? .transcript : .console,
                              codexSessionID: slot.terminal?.codexSessionID,
-                             antigravitySessionID: slot.terminal?.antigravitySessionID)
+                             antigravitySessionID: slot.terminal?.antigravitySessionID,
+                             kimiSessionID: slot.terminal?.kimiSessionID)
     }
 
     func requestClose(_ entry: SidebarEntry) {

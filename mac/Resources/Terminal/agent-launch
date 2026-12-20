@@ -21,14 +21,30 @@ if [ -n "${NULLWAVE_CLAUDE_ID:-}" ]; then
     set -- "$NULLWAVE_CLAUDE_MODE" "$NULLWAVE_CLAUDE_ID"
     if [ -n "${NULLWAVE_CLAUDE_PLUGIN:-}" ]; then set -- "$@" --plugin-dir "$NULLWAVE_CLAUDE_PLUGIN"; fi
 fi
-if [ "${NULLWAVE_ALLOW_ALL_PERMISSIONS:-}" = "1" ]; then
-    case "$NULLWAVE_COMMAND" in
-        codex) set -- -c 'approval_policy="never"' -c 'sandbox_mode="danger-full-access"' "$@" ;;
-        claude|codebuddy) set -- --dangerously-skip-permissions "$@" ;;
-        cursor-agent) set -- --force --trust --sandbox disabled "$@" ;;
-        grok) set -- --permission-mode bypassPermissions --sandbox disabled "$@" ;;
-    esac
+permission_mode=${NULLWAVE_AGENT_PERMISSION_MODE:-}
+if [ -z "$permission_mode" ] && [ "${NULLWAVE_ALLOW_ALL_PERMISSIONS:-}" = "1" ]; then
+    permission_mode=unrestricted
 fi
+case "$NULLWAVE_COMMAND" in
+    codex)
+        case "$permission_mode" in
+            workspace) set -- -c 'approval_policy="on-request"' -c 'sandbox_mode="workspace-write"' "$@" ;;
+            unrestricted) set -- -c 'approval_policy="never"' -c 'sandbox_mode="danger-full-access"' "$@" ;;
+        esac
+        ;;
+    claude|codebuddy)
+        case "$permission_mode" in
+            workspace) [ "$NULLWAVE_COMMAND" = "claude" ] && set -- --permission-mode acceptEdits "$@" ;;
+            unrestricted) set -- --dangerously-skip-permissions "$@" ;;
+        esac
+        ;;
+    cursor-agent)
+        if [ "$permission_mode" = "unrestricted" ]; then set -- --force --trust --sandbox disabled "$@"; fi
+        ;;
+    grok)
+        if [ "$permission_mode" = "unrestricted" ]; then set -- --permission-mode bypassPermissions --sandbox disabled "$@"; fi
+        ;;
+esac
 if [ -n "${NULLWAVE_INITIAL_PROMPT:-}" ]; then
     case "${NULLWAVE_CODEX_REVIEW:-}" in
         uncommitted) set -- "$@" "$NULLWAVE_INITIAL_PROMPT" ;;
@@ -47,18 +63,43 @@ if [ ! -x "$exe" ]; then
     exit 127
 fi
 case "$NULLWAVE_COMMAND" in
-    kimi) if [ -n "${NULLWAVE_KIMI_ID:-}" ]; then
-        # Python kimi-cli creates a missing ID. Kimi Code 2 accepts only existing
-        # IDs here and announces its own generated ID via OSC 7577.
-        case "$("$exe" --version 2>/dev/null)" in
-            *"version 1."*|1.*) set -- --session "$NULLWAVE_KIMI_ID" ;;
+    kimi)
+        version=$("$exe" --version 2>/dev/null)
+        kimi_session_id=
+        kimi_session_option=
+        case "$version" in
+            *"version 1."*|1.*)
+                kimi_session_id=${NULLWAVE_KIMI_RESUME_ID:-${NULLWAVE_KIMI_ID:-}}
+                if [ -n "$kimi_session_id" ]; then
+                    kimi_session_option=--session
+                    set -- --session "$kimi_session_id"
+                fi
+                ;;
+            *)
+                if [ -n "${NULLWAVE_KIMI_RESUME_ID:-}" ]; then
+                    kimi_session_id=$NULLWAVE_KIMI_RESUME_ID
+                    kimi_session_option=-r
+                    set -- -r "$kimi_session_id"
+                fi
+                ;;
         esac
-    fi
-    if [ "${NULLWAVE_ALLOW_ALL_PERMISSIONS:-}" = "1" ]; then set -- --yolo "$@"; fi ;;
+        # Legacy kimi-cli accepts a caller-created UUID. Report that native ID
+        # through the same authenticated OSC channel used by Kimi Code 2.
+        if [ -n "$kimi_session_id" ] && [ -n "${OSC7577_TOKEN:-}" ] &&
+            [ "$kimi_session_option" = --session ]; then
+            argv=$(printf '%s' "kimi,$kimi_session_option,$kimi_session_id" | /usr/bin/base64 | /usr/bin/tr -d '\r\n')
+            cwd=$(printf '%s' "$PWD" | /usr/bin/base64 | /usr/bin/tr -d '\r\n')
+            body="pid=$$:time=$(/bin/date +%s):argv=$argv:cwd=$cwd"
+            mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}')
+            if [ -n "$argv" ] && [ -n "$cwd" ] && [ -n "$mac" ]; then
+                printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac"
+            fi
+        fi
+    if [ "$permission_mode" = "unrestricted" ]; then set -- --yolo "$@"; fi ;;
     agy) exec /bin/sh "${0%/*}/antigravity-launch" "$exe" "${0%/*}" ;;
     cursor-agent) set -- "$@" --workspace "$NULLWAVE_PROJECT" ;;
 esac
 unset NULLWAVE_PROJECT NULLWAVE_EXECUTABLE NULLWAVE_COMMAND NULLWAVE_ALT_COMMAND NULLWAVE_AGENT_RUNNER
-unset NULLWAVE_ALLOW_ALL_PERMISSIONS
-unset NULLWAVE_CLAUDE_PLUGIN NULLWAVE_KIMI_ID NULLWAVE_INITIAL_PROMPT NULLWAVE_CLAUDE_ID NULLWAVE_CLAUDE_MODE NULLWAVE_EXPLICIT_BIN NULLWAVE_CODEX_RESUME_ID NULLWAVE_CODEX_REVIEW
+unset NULLWAVE_ALLOW_ALL_PERMISSIONS NULLWAVE_AGENT_PERMISSION_MODE permission_mode
+unset NULLWAVE_CLAUDE_PLUGIN NULLWAVE_KIMI_ID NULLWAVE_KIMI_RESUME_ID NULLWAVE_INITIAL_PROMPT NULLWAVE_CLAUDE_ID NULLWAVE_CLAUDE_MODE NULLWAVE_EXPLICIT_BIN NULLWAVE_CODEX_RESUME_ID NULLWAVE_CODEX_REVIEW
 exec "$exe" "$@"

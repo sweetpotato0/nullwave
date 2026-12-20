@@ -1,12 +1,32 @@
 #!/bin/sh
 # A local TUI stand-in. No interaction with accounts, services or user sessions.
-case "$1" in --version|--help) exit 0 ;; esac
 tool=${0##*/}
-session=$2
-plugin=$4
-if [ -n "${TERMINAL_CAPTURE_ARGS:-}" ]; then
-    printf '%s\n' "$@" > "$TERMINAL_CAPTURE_ARGS"
+if [ "$tool" = "kimi" ] && [ "$1" = "--version" ]; then
+    printf 'Kimi Code version 2.0.0\n'
+    exit 0
 fi
+case "$1" in --version|--help) exit 0 ;; esac
+session=
+plugin=
+if [ -n "${TERMINAL_CAPTURE_ARGS:-}" ]; then
+    # Tests wait for the capture to appear. Publish only the complete argument list.
+    capture_tmp="${TERMINAL_CAPTURE_ARGS}.$$"
+    printf '%s\n' "$@" > "$capture_tmp" || exit 1
+    /bin/mv -f "$capture_tmp" "$TERMINAL_CAPTURE_ARGS" || exit 1
+fi
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --session-id|--resume)
+            session=$2
+            shift 2
+            ;;
+        --plugin-dir)
+            plugin=$2
+            shift 2
+            ;;
+        *) shift ;;
+    esac
+done
 if [ "$tool" = "antigravity" ]; then exit 0; fi
 printf 'fixture ready\n'
 while IFS= read -r action; do

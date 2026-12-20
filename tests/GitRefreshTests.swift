@@ -20,7 +20,15 @@ struct GitRefreshTests {
             }
             exit(1)
         }
-        FileHandle.standardOutput.write(Data("?? \(project.lastPathComponent)-first\0 M last\0".utf8))
+        guard command == "git-status" else { exit(2) }
+        var output = Data()
+        for field in ["??", "\(project.lastPathComponent)-first", "1", "0", " M", "last", "0", "1"] {
+            let bytes = Data(field.utf8)
+            output.append(contentsOf: String(bytes.count).utf8)
+            output.append(58)
+            output.append(bytes)
+        }
+        FileHandle.standardOutput.write(output)
     }
 
     @MainActor static func wait(_ condition: () -> Bool) async throws {
@@ -43,7 +51,7 @@ struct GitRefreshTests {
         for p in [a, b] { try fm.createDirectory(at: p, withIntermediateDirectories: true) }
         defer { try? fm.removeItem(at: root) }
         func count(_ p: URL) -> Int {
-            (try! fm.contentsOfDirectory(atPath: p.path)).filter { $0.hasPrefix("status-") }.count
+            (try! fm.contentsOfDirectory(atPath: p.path)).filter { $0.hasPrefix("git-status-") }.count
         }
         let block = a.appendingPathComponent("blocked")
         try Data().write(to: block)

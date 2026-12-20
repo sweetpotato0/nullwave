@@ -29,6 +29,15 @@ enum SidebarLaunchTests {
     }
 
     static func main() async throws {
+        check(OneStyle.themeForSystemAppearance(preferred: "Dracula", isDark: true) == "Dracula",
+              "system dark appearance keeps the selected dark theme")
+        check(OneStyle.themeForSystemAppearance(preferred: "Dracula", isDark: false) == "Alabaster",
+              "system light appearance switches a dark selection to the default light theme")
+        check(OneStyle.themeForSystemAppearance(preferred: "纸白", isDark: false) == "纸白",
+              "system light appearance keeps the selected light theme")
+        check(OneStyle.themeForSystemAppearance(preferred: "纸白", isDark: true) == "Obsidian",
+              "system dark appearance switches a light selection to the default dark theme")
+
         check(Workspace.reorderedSidebarOrder(["one", "two", "three"], moving: "three",
                                               relativeTo: "one", before: true) == ["three", "one", "two"],
               "dragging a session above another preserves the relative order of the remaining rows")
@@ -151,6 +160,10 @@ enum SidebarLaunchTests {
             defer { observation.cancel() }
             try write("release-resume")
             try await wait("writer ready for \(thread)") { session.threadID == thread && session.canSend }
+            try await wait("history settles after writer is ready for \(thread)") {
+                session.messages.map(\.id) == historyIDs
+                    && (thread == "sidebar-2" || session.messages.last?.text == "Updated during resume")
+            }
             check(session.messages.map(\.id) == historyIDs && session.messages.first?.text == thread,
                   "\(thread) keeps both turns in order without duplicates after resume")
             check(publishedIDs == (thread == "sidebar-2" ? [] : [historyIDs]),
@@ -174,30 +187,61 @@ enum SidebarLaunchTests {
         try await wait("112 native sessions") { first.history.count == 112 && first.selectedSlot?.nativeID == "sidebar-4" }
         check(ids(first) == expected, "first complete list has all 114 ordered, unique rows and the saved selection")
         cold.save(enabled: true, defaults: defaults)
-        try await wait("selected writer") { first.selectedSlot?.session.threadID == "sidebar-4" }
+        try await wait("saved session slots restored") {
+            guard let dormant = first.slots.first(where: { $0.nativeID == "sidebar-2" }) else { return false }
+            return first.slots.filter(\.isNativeCodex).count == 2
+                && dormant.session.messages.isEmpty
+                && dormant.session.isRestoredTab
+                && first.selectedSlot?.session.canSend == true
+        }
         guard let dormant = first.slots.first(where: { $0.nativeID == "sidebar-2" }) else {
             throw Failure(description: "Missing restored tab")
         }
-        check(dormant.session.isRestoredTab && dormant.session.threadID == nil, "offscreen restored tab has no writer")
-        dormant.session.loadRestoredPreview()
-        try await wait("read-only overview preview") { !dormant.session.messages.isEmpty }
-        check(dormant.session.threadID == nil && dormant.session.messages.map(\.id) == Array(historyIDs.suffix(5)),
-              "overview keeps only the five most recent items on the shared project connection")
+        check(dormant.session.isRestoredTab && dormant.session.threadID == nil && dormant.session.messages.isEmpty,
+              "startup leaves inactive saved sessions untouched until the user selects one")
+        check(!dormant.session.canSend
+              && first.selectedSlot?.session.threadID == "sidebar-4" && first.selectedSlot?.session.canSend == true,
+              "startup restores only the saved selection and keeps inactive sessions unavailable for reply")
+        let startupInitializations = try rpcEvents().filter {
+            $0["kind"] as? String == "request" && $0["method"] as? String == "initialize"
+        }
+        check((1...2).contains(startupInitializations.count),
+              "startup initializes the project history connection and the selected writer only")
+        let inactivePreviewReads = try rpcEvents().filter {
+            $0["kind"] as? String == "request" && $0["method"] as? String == "thread/items/list"
+                && ($0["params"] as? [String: Any])?["threadId"] as? String == "sidebar-2"
+        }
+        check(inactivePreviewReads.isEmpty, "startup sends no background transcript preview requests")
         let completeSnapshot = cold.snapshot
-        try write("hold-resume")
-        first.selectSlot(dormant.id)
-        first.selectSlot(dormant.id)
-        guard let opened = first.selectedSlot else { throw Failure(description: "Missing selected overview session") }
-        try await checkPendingHistory(opened.session, "sidebar-2")
-        try await releaseHistory(opened.session, "sidebar-2")
-        check(!opened.session.isRestoredTab && first.selectedID == dormant.id, "click opens the restored tab at its original identity")
+        let dormantID = dormant.id
+        first.selectSlot(dormantID)
+        first.selectSlot(dormantID)
+        try await wait("selected restored session becomes writable") {
+            first.selectedSlot?.id == dormantID && first.selectedSlot?.session.canSend == true
+        }
+        let resumesAfterSelecting = try rpcEvents().filter {
+            $0["kind"] as? String == "request" && $0["method"] as? String == "thread/resume"
+                && ($0["params"] as? [String: Any])?["threadId"] as? String == "sidebar-2"
+        }
+        check(first.selectedSlot?.session.threadID == "sidebar-2" && first.selectedSlot?.session.canSend == true
+              && resumesAfterSelecting.count == 1,
+              "selecting a dormant saved session starts one writable restore")
         try await stop(first)
 
         try resetPages()
         try write("writer-busy")
         let occupiedShelf = launch(), occupied = occupiedShelf.current
-        guard case .connecting(let original) = occupied.fileReferenceTarget() else {
-            throw Failure(description: "An early reference should wait for the selected cached session")
+        func selectedReferenceSlot() -> WorkspaceSlot? {
+            switch occupied.fileReferenceTarget() {
+            case .connecting(let slot), .occupied(let slot), .ready(let slot): slot
+            case .restoring: nil
+            }
+        }
+        try await wait("selected cached session begins automatic restore") {
+            selectedReferenceSlot()?.nativeID == "sidebar-4"
+        }
+        guard let original = selectedReferenceSlot() else {
+            throw Failure(description: "A file reference should target the saved selected session during automatic restore")
         }
         try await secondPage()
         try write("release-2")
@@ -220,7 +264,7 @@ enum SidebarLaunchTests {
         let requests = try rpcEvents().filter { $0["kind"] as? String == "request" }.compactMap { $0["method"] as? String }
         check(writable.id == original.id && writable.nativeID == "sidebar-4" && requests.filter { $0 == "thread/resume" }.count == 3
               && !requests.contains("thread/start") && !requests.contains("turn/start"),
-              "file references retry the same writer without creating a session or sending a message")
+              "automatic restores and file reference retries reuse native sessions without starting a new turn")
         try await stop(occupied)
 
         try resetPages()
@@ -400,18 +444,23 @@ enum SidebarLaunchTests {
         defaults.set(try JSONEncoder().encode(completeSnapshot), forKey: "oneWorkspace.v1")
         try resetPages()
         let cachedSelection = launch().current
-        guard let highlighted = cachedSelection.sidebarEntries?.first(where: { $0.id == cachedSelection.sidebarSelectedID }),
-              case .saved = highlighted else {
-            throw Failure(description: "Expected a highlighted history row before native restoration")
+        guard let highlighted = cachedSelection.selectedSlot,
+              let highlightedNativeID = highlighted.nativeID,
+              highlightedNativeID == cachedSelection.sidebarSelectedID,
+              let rows = cachedSelection.sidebarEntries,
+              let highlightedIndex = rows.firstIndex(where: { $0.id == highlighted.sidebarID }) else {
+            throw Failure(description: "Expected the saved selection to restore before history refresh completes")
         }
-        cachedSelection.requestClose(highlighted)
-        let survivingCache = expected.filter { $0 != highlighted.id }
-        check(ids(cachedSelection) == survivingCache && cachedSelection.sidebarSelectedID == "sidebar-0",
-              "closing the highlighted cached row before RPC immediately selects its visible neighbor")
+        let neighborIndex = highlightedIndex + 1 < rows.count ? highlightedIndex + 1 : highlightedIndex - 1
+        let expectedNeighbor = rows[neighborIndex].id
+        cachedSelection.requestClose(highlighted.id)
+        let survivingCache = expected.filter { $0 != highlightedNativeID }
+        check(ids(cachedSelection) == survivingCache && cachedSelection.sidebarSelectedID == expectedNeighbor,
+              "closing the highlighted restored row before RPC immediately selects its visible neighbor")
         try await secondPage()
         try write("release-2")
-        try await wait("remaining dormant tab reconciled") { cachedSelection.slots.contains { $0.nativeID == "sidebar-2" } }
-        check(ids(cachedSelection) == survivingCache && cachedSelection.sidebarSelectedID == "sidebar-0",
+        try await wait("history refresh completes after cached close") { cachedSelection.browser.canPromoteHistoryTransport }
+        check(ids(cachedSelection) == survivingCache && cachedSelection.sidebarSelectedID == expectedNeighbor,
               "startup reconciliation preserves the neighbor selected by the cached close")
         try await stop(cachedSelection)
 
@@ -539,8 +588,9 @@ enum SidebarLaunchTests {
         try write("release-stale-history")
         try await wait("late history reply processed") { retrySession.model == "after-stale-history" }
         retryObservation.cancel()
-        check(retryPublications == [historyIDs] && retrySession.messages.last?.text == "Updated during resume",
-              "a paginated writer arriving first publishes both turns once and ignores a stale prefetch")
+        check(retryPublications.last == historyIDs && retrySession.messages.last?.text == "Updated during resume"
+              && retryPublications.allSatisfy { Set($0).isSubset(of: Set(historyIDs)) },
+              "resume publishes the recent turn first, completes history in the background, and ignores stale prefetch")
         let retryCalls = try rpcEvents().filter {
             $0["kind"] as? String == "request"
                 && $0["method"] as? String == "thread/resume"

@@ -1,5 +1,7 @@
+mod agents;
 mod codex;
 mod git;
+mod rollout;
 mod search;
 
 use std::error::Error;
@@ -11,10 +13,7 @@ use std::path::Path;
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [action, flag, directory] = args.as_slice() else {
-        return Err(
-            "Usage: workbench-core <codex|codex-path|status|git-summary|diff|git-blame|git-history|git-graph|git-commit|git-commit-file|git-snapshot|git-files|git-compare|file-search|content-search> --project DIRECTORY"
-                .into(),
-        );
+        return Err("Usage: workbench-core <codex|codex-path|agents|agent-versions|status|git-status|git-summary|diff|git-blame|git-history|git-graph|git-commit|git-commit-file|git-snapshot|git-files|git-compare|file-search|content-search|rollout-usage> --project DIRECTORY".into());
     };
     if flag != "--project" {
         return Err("Expected --project DIRECTORY".into());
@@ -24,9 +23,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("所选项目必须是目录。".into());
     }
     let output = match action.to_str() {
+        Some("rollout-usage") => {
+            let mut input = io::stdin().lock();
+            rollout::run(&mut input, &project)?
+        }
         Some("codex") => return codex::run_codex(&project, &codex::find_codex()?),
         Some("codex-path") => codex::find_codex()?.as_os_str().as_bytes().to_vec(),
+        Some("agents") => agents::scan(false),
+        Some("agent-versions") => agents::scan(true),
         Some("status") => git::status(&project)?,
+        Some("git-status") => git::status_with_stats(&project)?,
         Some("git-summary") => git::summary(&project)?,
         Some("diff") => {
             // Preserve the exact bytes from porcelain status, including newlines in filenames.

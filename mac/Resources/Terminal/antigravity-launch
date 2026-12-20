@@ -3,10 +3,14 @@
 exe=$1
 root=$2
 set --
-if [ "${NULLWAVE_ALLOW_ALL_PERMISSIONS:-}" = "1" ]; then
+permission_mode=${NULLWAVE_AGENT_PERMISSION_MODE:-}
+if [ -z "$permission_mode" ] && [ "${NULLWAVE_ALLOW_ALL_PERMISSIONS:-}" = "1" ]; then
+    permission_mode=unrestricted
+fi
+if [ "$permission_mode" = "unrestricted" ]; then
     set -- --dangerously-skip-permissions
 fi
-unset NULLWAVE_ALLOW_ALL_PERMISSIONS
+unset NULLWAVE_ALLOW_ALL_PERMISSIONS NULLWAVE_AGENT_PERMISSION_MODE permission_mode
 if [ -n "${NULLWAVE_AGY_RESUME_ID:-}" ]; then
     set -- "$@" --conversation "$NULLWAVE_AGY_RESUME_ID"
 fi

@@ -28,11 +28,30 @@ struct SystemResourceMonitor: View {
             .task(id: windowVisible, priority: .utility) {
                 hardware = nil
                 guard windowVisible else { return }
-                let sampler = HardwareResourceSampler()
+                let sampler = HardwareResourceSampler.shared
                 while !Task.isCancelled {
-                    let result = await sampler.sample()
+                    let disk = await sampler.sampleDisk()
                     guard !Task.isCancelled else { return }
-                    hardware = result
+                    hardware = HardwareResourceReading(
+                        disk: disk,
+                        thermal: hardware?.thermal,
+                        thermalResolved: hardware?.thermalResolved ?? false
+                    )
+                    do { try await Task.sleep(nanoseconds: 5_000_000_000) }
+                    catch { return }
+                }
+            }
+            .task(id: windowVisible, priority: .utility) {
+                guard windowVisible else { return }
+                let sampler = HardwareResourceSampler.shared
+                while !Task.isCancelled {
+                    let thermal = await sampler.sampleThermal()
+                    guard !Task.isCancelled else { return }
+                    hardware = HardwareResourceReading(
+                        disk: hardware?.disk,
+                        thermal: thermal,
+                        thermalResolved: true
+                    )
                     do { try await Task.sleep(nanoseconds: 5_000_000_000) }
                     catch { return }
                 }

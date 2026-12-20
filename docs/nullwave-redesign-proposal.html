@@ -590,11 +590,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
 .side-foot-row { display: flex; align-items: center; gap: 4px; }
 .foot-link {
   flex: 1;
+  position: relative;
   height: 26px;
   padding: 0 7px;
   border-radius: var(--r-sm);
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   font-size: 11.5px;
   color: var(--nw-muted);
@@ -603,6 +605,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
 .foot-link:hover { background: var(--nw-hover); color: var(--nw-ink); }
 .foot-link.active { background: var(--nw-active); color: var(--nw-cobalt); }
 .foot-link svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 1.6; }
+.foot-link .count-pill { position: absolute; right: 7px; }
 .side-foot-ctrl { display: flex; align-items: center; justify-content: space-between; padding-top: 2px; }
 .step-btns { display: inline-flex; align-items: center; gap: 3px; }
 .scale-toggle {
@@ -628,77 +631,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
 .stage-views { flex: 1; min-height: 0; min-width: 0; position: relative; display: flex; flex-direction: column; }
 .view-pane { display: none; flex: 1; min-height: 0; min-width: 0; flex-direction: column; }
 .view-pane.active { display: flex; }
-
-/* Integrated 36px Tab Strip */
-.tab-strip {
-  height: 36px;
-  flex: 0 0 auto;
-  display: flex;
-  align-items: stretch;
-  padding: 0 12px 0 8px;
-  gap: 2px;
-  background: var(--nw-surface);
-  border-bottom: 1px solid var(--nw-line);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.tab-strip::-webkit-scrollbar { display: none; }
-.tab-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 100%;
-  padding: 0 11px;
-  font-size: 12px;
-  color: var(--nw-muted);
-  border-bottom: 1.5px solid transparent;
-  white-space: nowrap;
-  transition: color 120ms ease, background-color 120ms ease;
-  flex: 0 0 auto;
-}
-.tab-item:hover { color: var(--nw-ink-2); background: var(--nw-hover); }
-.tab-item.active { color: var(--nw-ink); border-bottom-color: var(--nw-cobalt); background: var(--nw-abyss); }
-.tab-close {
-  width: 15px;
-  height: 15px;
-  border-radius: 3px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--nw-quiet);
-  font-size: 13px;
-  line-height: 1;
-}
-.tab-close:hover { background: var(--nw-line-strong); color: var(--nw-ink); }
-.tab-add {
-  width: 28px;
-  height: 28px;
-  align-self: center;
-  margin-left: 2px;
-  border-radius: var(--r-sm);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--nw-muted);
-}
-.tab-add:hover { background: var(--nw-cobalt-dim); color: var(--nw-cobalt); }
-.tab-spacer { flex: 1; }
-.tab-branch {
-  align-self: center;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 4px;
-  border: 1px solid var(--nw-line);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  color: var(--nw-muted);
-  white-space: nowrap;
-}
-.tab-branch:hover { border-color: var(--nw-line-strong); color: var(--nw-ink); }
-.tab-branch .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--nw-emerald); }
 
 /* ---- View A: Conversation ---- */
 .transcript-scroll {
@@ -1363,6 +1295,20 @@ html.static-mode .mx-card.running::before { animation: none; background: var(--n
 .sched-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .sched-table th, .sched-table td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--nw-line); }
 .sched-table th { font-size: 11.5px; font-weight: 500; color: var(--nw-muted); }
+.sched-create-card { width: 520px; margin-top: 0; max-width: calc(100vw - 28px); }
+.sched-form { display: grid; gap: 10px; padding: 16px; }
+.sched-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.sched-form-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.sched-form-field label { font-size: 11px; color: var(--nw-muted); }
+.sched-form-input, .sched-form-textarea {
+  width: 100%; border: 1px solid var(--nw-line-strong); border-radius: var(--r-sm);
+  background: var(--nw-abyss); color: var(--nw-ink); padding: 8px 9px; outline: none;
+  font: 12px var(--font-sans);
+}
+.sched-form-input { height: 32px; }
+.sched-form-textarea { min-height: 92px; resize: vertical; line-height: 1.5; }
+.sched-form-input:focus, .sched-form-textarea:focus { border-color: var(--nw-cobalt); box-shadow: 0 0 0 2px var(--nw-cobalt-dim); }
+.sched-form-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
 .switch {
   width: 32px;
   height: 18px;
@@ -1467,22 +1413,24 @@ html.static-mode .mx-card.running::before { animation: none; background: var(--n
   max-width: calc(100vw - 24px);
   border-radius: var(--r-lg);
   background: var(--nw-overlay);
+  border: 1px solid var(--nw-line-strong);
   box-shadow: var(--nw-popover-shadow);
   padding: 14px 15px;
   z-index: 90;
   display: none;
 }
 .telemetry-pop.open { display: block; }
-.tp-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0 12px; }
-.tp-cell { padding: 8px; border-radius: var(--r-sm); background: var(--nw-surface); border: 1px solid var(--nw-line); }
+.tp-grid { display: grid; grid-template-columns: repeat(4, 1fr); margin: 10px 0 8px; padding: 8px 0; border-top: 1px solid var(--nw-line); border-bottom: 1px solid var(--nw-line); }
+.tp-cell { padding: 4px 9px; border-right: 1px solid var(--nw-line); }
+.tp-cell:last-child { border-right: 0; }
 .tp-cell small { display: block; font-size: 10.5px; color: var(--nw-muted); margin-bottom: 2px; }
 .tp-cell strong { font-family: var(--font-mono); font-size: 12.5px; color: var(--nw-ink); }
-.spark-canvas { width: 100%; height: 68px; display: block; border-radius: var(--r-sm); background: var(--nw-code-bg); border: 1px solid var(--nw-line); margin-bottom: 10px; }
-.proc-list { display: flex; flex-direction: column; gap: 4px; font-family: var(--font-mono); font-size: 11px; }
-.proc-row { display: grid; grid-template-columns: 1fr 56px 64px; gap: 8px; padding: 4px 6px; border-radius: 4px; color: var(--nw-ink-2); }
-.proc-row:nth-child(odd) { background: var(--nw-hover); }
+.spark-canvas { width: 100%; height: 68px; display: block; margin: 0; }
+.proc-list { display: flex; flex-direction: column; gap: 0; font-family: var(--font-mono); font-size: 11px; border-top: 1px solid var(--nw-line); }
+.proc-row { display: grid; grid-template-columns: 1fr 56px 64px; gap: 8px; padding: 6px 4px; border-bottom: 1px solid var(--nw-line); color: var(--nw-ink-2); }
+.proc-row:last-child { border-bottom: 0; }
 
-/* Right Side Drawers (Summary & Spec HUD) */
+/* Right Side Summary Drawer */
 .side-drawer {
   position: fixed;
   top: var(--title-h);
@@ -1563,6 +1511,29 @@ html.static-mode .mx-card.running::before { animation: none; background: var(--n
 .pal-item:hover, .pal-item.selected { background: var(--nw-cobalt-dim); color: var(--nw-ink); }
 .pal-group { font-size: 10.5px; color: var(--nw-quiet); margin-left: auto; }
 
+.attn-badge.done { background: var(--nw-emerald-dim); border-color: rgba(74, 222, 128, 0.34); color: var(--nw-emerald); }
+.attn-badge.done .attn-dot { background: var(--nw-emerald); }
+.fc-row {
+  display: flex; align-items: center; gap: 8px; padding: 5px 9px;
+  border-radius: var(--r-xs); background: var(--nw-code-bg); border: 1px solid var(--nw-line);
+  font-size: 11.5px; color: var(--nw-muted); width: 100%; text-align: left;
+}
+.fc-row:hover { border-color: var(--nw-line-strong); color: var(--nw-ink); }
+.fc-kind { font-family: var(--font-mono); font-size: 10px; width: 14px; text-align: center; }
+.fc-kind.add { color: var(--nw-emerald); }
+.fc-kind.mod { color: var(--nw-cobalt); }
+.fc-kind.del { color: var(--nw-crimson); }
+.fc-name { font-family: var(--font-mono); color: var(--nw-ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc-stat { margin-left: auto; font-family: var(--font-mono); font-size: 10.5px; display: inline-flex; gap: 5px; }
+.bg-term-card {
+  border: 1px solid var(--nw-line); border-radius: var(--r-sm); background: var(--nw-code-bg);
+  padding: 8px 9px; display: flex; flex-direction: column; gap: 5px;
+}
+.bg-term-top { display: flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11px; }
+.bg-term-url {
+  font-family: var(--font-mono); font-size: 10.5px; color: var(--nw-cobalt);
+  padding: 2px 6px; border-radius: 4px; background: var(--nw-cobalt-dim); align-self: flex-start;
+}
 /* Toast */
 .toast-host { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 120; pointer-events: none; display: flex; flex-direction: column; gap: 6px; }
 .toast {
@@ -1638,14 +1609,14 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
         <span class="attn-dot" aria-hidden="true"></span>
         <span id="attnText">1 待审批</span>
       </button>
+      <button class="attn-badge done" id="doneBadge" type="button" title="跳转到已完成会话">
+        <span class="attn-dot" aria-hidden="true"></span>
+        <span id="doneText">2 已完成</span>
+      </button>
       <button class="tb-chip" id="paletteBtn" type="button" title="命令面板 (⌘K)">
         <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
         <span class="hide-sm">命令</span>
         <span class="kbd hide-sm">⌘K</span>
-      </button>
-      <button class="tb-chip" id="specBtn" type="button" title="架构规范、主题切换与实时性能指标">
-        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>
-        <span>架构透视</span>
       </button>
       <button class="tb-chip" id="summaryBtn" type="button" title="会话摘要：分支、来源与子智能体">
         <svg viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="16" y2="12"/><line x1="4" y1="17" x2="12" y2="17"/></svg>
@@ -1709,7 +1680,6 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
       <div class="stage-views">
         <!-- View A: Native Codex Conversation -->
         <section class="view-pane active" id="view-chat" aria-label="对话工作区">
-          <div class="tab-strip" id="tabStrip" role="tablist" aria-label="已打开的会话"></div>
           <div class="transcript-scroll" id="transcriptScroll">
             <div class="transcript-inner" id="transcriptInner"></div>
           </div>
@@ -1841,13 +1811,25 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
             <div class="view-head">
               <div>
                 <h2 class="view-title">定时任务</h2>
-                <div class="view-sub">在本地项目上下文按 Cron 调度后台 Agent 检查与构建审计。</div>
+                <div class="view-sub">在本地项目上下文按 Cron 调度后台 Agent 检查与构建审计，支持任务 / 执行记录双视图与项目范围筛选。</div>
               </div>
-              <button class="btn-ghost" id="schedRunAllBtn" type="button">立即检查全部</button>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <div class="filter-pills" id="schedTabs">
+                  <button class="filter-pill active" type="button" data-sched-tab="tasks">任务</button>
+                  <button class="filter-pill" type="button" data-sched-tab="runs">执行记录</button>
+                </div>
+                <select id="schedScope" aria-label="按项目筛选定时任务" style="height:27px;padding:0 8px;border-radius:6px;border:1px solid var(--nw-line);background:var(--nw-surface);color:var(--nw-ink-2);font-size:11.5px">
+                  <option value="">全部项目</option>
+                  <option value="CodexWorkbench">CodexWorkbench</option>
+                  <option value="workbench-core-rs">workbench-core-rs</option>
+                </select>
+                <button class="btn-primary" id="schedCreateBtn" type="button"><span aria-hidden="true">＋</span>新建任务</button>
+                <button class="btn-ghost" id="schedRunAllBtn" type="button">立即检查全部</button>
+              </div>
             </div>
             <div class="panel-box" style="padding:4px 10px">
               <table class="sched-table">
-                <thead>
+                <thead id="schedHead">
                   <tr><th>任务名称</th><th>Cron 频率</th><th>项目 / Agent</th><th>上次结果</th><th>启用</th><th style="text-align:right">操作</th></tr>
                 </thead>
                 <tbody id="schedBody"></tbody>
@@ -1923,55 +1905,23 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
       </button>
     </div>
     <div class="d-section">
-      <div class="d-label"><span>子智能体</span><button class="scale-toggle" id="toggleSubagents" type="button">收起</button></div>
+      <div class="d-label"><span>子智能体 · <span class="mono" style="color:var(--nw-cobalt)">1 执行中 · 1 已完成</span></span><button class="scale-toggle" id="toggleSubagents" type="button">收起</button></div>
       <div id="subagentsList">
         <div class="d-item"><span class="s-dot done"></span><span>Markdown 前缀审计</span><span class="mono" style="margin-left:auto;font-size:10.5px;color:var(--nw-emerald)">已完成</span></div>
         <div class="d-item"><span class="s-dot running"></span><span>Git 子进程防抖检查</span><span class="mono" style="margin-left:auto;font-size:10.5px;color:var(--nw-cobalt)">执行中</span></div>
       </div>
     </div>
-  </div>
-</aside>
-
-<!-- Architecture & Performance Spec Drawer -->
-<aside class="side-drawer wide" id="specDrawer" aria-label="架构与性能透视">
-  <div class="drawer-head">
-    <span>架构与性能透视</span>
-    <button class="icon-btn" type="button" data-close-drawer="specDrawer" aria-label="关闭架构透视">×</button>
-  </div>
-  <div class="drawer-body">
     <div class="d-section">
-      <div class="d-label"><span>实时浏览器度量</span><span class="mono" style="color:var(--nw-emerald)">零后台轮询</span></div>
-      <div class="spec-metric-grid">
-        <div class="spec-m"><small>DOM 节点数</small><strong class="tabular" id="hudDomCount">0</strong></div>
-        <div class="spec-m"><small>上次交互帧</small><strong class="tabular" id="hudFrameMs">0.0ms</strong></div>
-        <div class="spec-m"><small>空闲 rAF</small><strong class="tabular" id="hudIdleRaf">0</strong></div>
+      <div class="d-label"><span>后台终端</span><span class="mono" style="color:var(--nw-emerald)">1 运行中</span></div>
+      <div class="bg-term-card">
+        <div class="bg-term-top">
+          <span class="s-dot running"></span>
+          <span style="color:var(--nw-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">./script/dev-server --port 4310</span>
+          <span style="color:var(--nw-quiet);font-size:10px">PID 48210</span>
+        </div>
+        <button class="bg-term-url" id="bgTermUrlBtn" type="button">http://127.0.0.1:4310</button>
+        <div class="mono" style="font-size:10.5px;color:var(--nw-muted)">listening on 127.0.0.1:4310 · 0.1% CPU</div>
       </div>
-    </div>
-    <div class="d-section">
-      <div class="d-label"><span>视觉主题</span><span class="mono" id="hudThemeName">Obsidian</span></div>
-      <div class="theme-grid" id="themeGrid">
-        <button class="theme-opt active" type="button" data-theme-set="obsidian">Obsidian<br><span style="color:var(--nw-quiet);font-size:10px">黑曜光学</span></button>
-        <button class="theme-opt" type="button" data-theme-set="phosphor">Phosphor<br><span style="color:var(--nw-quiet);font-size:10px">演进荧光</span></button>
-        <button class="theme-opt" type="button" data-theme-set="alabaster">Alabaster<br><span style="color:var(--nw-quiet);font-size:10px">雪花石白</span></button>
-      </div>
-      <div class="swatch-strip">
-        <div><div class="swatch-chip" style="background:var(--nw-abyss)"></div><div class="swatch-cap">Abyss</div></div>
-        <div><div class="swatch-chip" style="background:var(--nw-surface)"></div><div class="swatch-cap">Surface</div></div>
-        <div><div class="swatch-chip" style="background:var(--nw-elevated)"></div><div class="swatch-cap">Elevated</div></div>
-        <div><div class="swatch-chip" style="background:var(--nw-cobalt)"></div><div class="swatch-cap">Cobalt</div></div>
-        <div><div class="swatch-chip" style="background:var(--nw-tungsten)"></div><div class="swatch-cap">Tungsten</div></div>
-      </div>
-    </div>
-    <div class="d-section">
-      <div class="d-label"><span>静止模式（0% Idle CPU）</span><button class="switch" id="staticModeSwitch" type="button" role="switch" aria-checked="false" aria-label="切换静止模式"></button></div>
-      <div style="font-size:11.5px;color:var(--nw-muted);line-height:1.55">关闭 GPU 光轨与过渡动画，对应 macOS 减少动态效果与 <code>oneStill</code> 设置。</div>
-    </div>
-    <div class="d-section" style="font-size:12px;line-height:1.65;color:var(--nw-ink-2)">
-      <div class="d-label"><span>原生 macOS 落地映射</span></div>
-      <p style="margin:0 0 8px"><strong>壳层降噪：</strong>移除 <code>OneBackdrop</code> 的 12–14fps CPU Canvas 逐帧重绘，改用静态径向微光与单像素内高光描边（<code>inset specular</code>）。</p>
-      <p style="margin:0 0 8px"><strong>零抖动遥测：</strong>全部动态数字启用 <code>tabular-nums</code>（SwiftUI 使用 <code>.monospacedDigit()</code>），顶栏多胶囊收束为一枚光学状态桥。</p>
-      <p style="margin:0 0 8px"><strong>合成器动效：</strong>取消按钮 60fps 脉冲（<code>StationInteraction</code>），仅在运行中卡片复用 <code>MatrixOrbit</code> 的 <code>CAGradientLayer</code> 旋转。</p>
-      <p style="margin:0"><strong>边界分工：</strong>仓库扫描、Git 状态与增量日志解析保持在 Rust <code>workbench-core</code>，Swift 仅负责呈现与输入协调。</p>
     </div>
   </div>
 </aside>
@@ -2021,6 +1971,50 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
       <button class="icon-btn" type="button" data-close-overlay="settingsOverlay" aria-label="关闭设置">×</button>
     </div>
     <div class="drawer-body" id="settingsBody" style="padding:16px;overflow-y:auto"></div>
+  </div>
+</div>
+
+<div class="backdrop-scrim" id="schedCreateOverlay" role="dialog" aria-modal="true" aria-label="新建定时任务">
+  <div class="palette-card sched-create-card">
+    <div class="drawer-head">
+      <span>新建定时任务</span>
+      <button class="icon-btn" type="button" data-close-overlay="schedCreateOverlay" aria-label="关闭新建任务">×</button>
+    </div>
+    <div class="sched-form">
+      <div class="sched-form-field">
+        <label for="schedCreateName">任务名称</label>
+        <input class="sched-form-input" id="schedCreateName" type="text" maxlength="120" placeholder="例如：每日依赖安全检查">
+      </div>
+      <div class="sched-form-grid">
+        <div class="sched-form-field">
+          <label for="schedCreateCron">Cron 频率</label>
+          <input class="sched-form-input mono" id="schedCreateCron" type="text" value="0 9 * * 1-5" spellcheck="false">
+        </div>
+        <div class="sched-form-field">
+          <label for="schedCreateProject">项目</label>
+          <select class="sched-form-input" id="schedCreateProject">
+            <option value="CodexWorkbench">CodexWorkbench</option>
+            <option value="workbench-core-rs">workbench-core-rs</option>
+          </select>
+        </div>
+      </div>
+      <div class="sched-form-grid">
+        <div class="sched-form-field">
+          <label for="schedCreateAgent">Agent</label>
+          <select class="sched-form-input" id="schedCreateAgent">
+            <option>Codex</option><option>Claude</option><option>Shell</option>
+          </select>
+        </div>
+        <div class="sched-form-field">
+          <label for="schedCreatePrompt">执行指令</label>
+          <input class="sched-form-input" id="schedCreatePrompt" type="text" placeholder="检查依赖更新与安全公告">
+        </div>
+      </div>
+      <div class="sched-form-actions">
+        <button class="btn-ghost" type="button" data-close-overlay="schedCreateOverlay">取消</button>
+        <button class="btn-primary" id="schedCreateConfirm" type="button">创建任务</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -2077,6 +2071,26 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
 
 <!-- Session Context Menu & Image Lightbox -->
 <div id="ctxMenu" role="menu" style="position:fixed;display:none;min-width:178px;padding:5px;border-radius:10px;background:var(--nw-overlay);box-shadow:var(--nw-popover-shadow);z-index:110;font-size:12px"></div>
+
+<div class="backdrop-scrim" id="activityOverlay" role="dialog" aria-modal="true" aria-label="统一活动详情">
+  <div class="palette-card" style="width:600px;margin-top:0">
+    <div class="drawer-head">
+      <span id="activityTitle">活动详情</span>
+      <button class="icon-btn" type="button" data-close-overlay="activityOverlay" aria-label="关闭活动详情">×</button>
+    </div>
+    <div class="drawer-body" id="activityBody" style="padding:14px"></div>
+  </div>
+</div>
+
+<div class="backdrop-scrim" id="indepFilesOverlay" role="dialog" aria-modal="true" aria-label="独立项目文件窗口">
+  <div class="palette-card" style="width:680px;margin-top:0">
+    <div class="drawer-head">
+      <span id="indepFilesTitle">独立文件窗口 · CodexWorkbench</span>
+      <button class="icon-btn" type="button" data-close-overlay="indepFilesOverlay" aria-label="关闭独立文件窗口">×</button>
+    </div>
+    <div class="drawer-body" id="indepFilesBody" style="padding:14px"></div>
+  </div>
+</div>
 
 <div class="backdrop-scrim" id="lightboxOverlay" role="dialog" aria-modal="true" aria-label="附件预览">
   <div class="palette-card" style="width:620px;margin-top:0">
@@ -2320,7 +2334,6 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
     newProjTool: 'codex',
     streamingTimer: null,
     telemetryTimer: null,
-    lastFrameMs: 1.4,
     contextPct: 62,
     outputTps: 42.8,
     sessionTokens: { input: 48200, cached: 39042, output: 12600 },
@@ -2336,7 +2349,7 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
         id: 'p1', name: 'CodexWorkbench', path: '~/work/CodexWorkbench', branch: 'feat/optical-chrome', changed: 4, collapsed: false,
         sessions: [
           {
-            id: 's1', title: '重构流式 Markdown 引擎', tool: 'codex', model: 'gpt-5.4', effort: 'high', status: 'waiting', time: '2m', openTab: true,
+            id: 's1', title: '重构流式 Markdown 引擎', tool: 'codex', model: 'gpt-5.4', effort: 'high', status: 'waiting', time: '2m',
             excerpt: '增量前缀对比已将 240 次流式追加的解析 P95 从 1.76ms 降至 0.28ms，等待批准运行完整 macOS 回归脚本。',
             messages: [
               {
@@ -2351,6 +2364,11 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
                   { kind: 'READ', cmd: 'src/git.rs (L1-L94)', dur: '0.9ms' },
                   { kind: 'EXEC', cmd: 'cargo check --locked --message-format=short', dur: '412ms' },
                   { kind: 'BENCH', cmd: 'markdown --benchmark-stream (240 chunks, 354 KiB)', dur: '67ms' }
+                ],
+                fileChanges: [
+                  { kind: 'M', path: 'mac/OneMarkdown.swift', add: 42, del: 18, started: '22:48:51', dur: '0.9s', summary: '改为 UTF-8 字节前缀增量解析，降低流式解析延迟' },
+                  { kind: 'M', path: 'src/git.rs', add: 56, del: 24, started: '22:48:56', dur: '1.1s', summary: '清除继承 Git 环境变量并关闭 stdin，防抖子进程并发' },
+                  { kind: 'A', path: 'mac/MatrixPreviewLayers.swift', add: 16, del: 0, started: '22:49:02', dur: '0.4s', summary: '新增仅在运行中卡片启用的 GPU 合成光轨层' }
                 ],
                 paragraphs: [
                   '已完成 UTF-8 字节前缀增量解析与 Git 子进程受控环境改造。核心改动位于 [[mac/OneMarkdown.swift#L42-L52]] 与 [[src/git.rs#L12-L21]]：',
@@ -2373,7 +2391,7 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
             ]
           },
           {
-            id: 's2', title: 'Claude Code · 性能审计', tool: 'claude', model: 'claude-sonnet-4.6', effort: 'medium', status: 'running', time: '刚刚', openTab: true,
+            id: 's2', title: 'Claude Code · 性能审计', tool: 'claude', model: 'claude-sonnet-4.6', effort: 'medium', status: 'running', time: '刚刚',
             excerpt: '正在扫描 mac/OneSidebar.swift 与 MatrixPreviewLayers.swift 中的 TimelineView 唤醒频率…',
             messages: [
               { role: 'user', time: '22:50', text: '审计侧栏光圈与总览卡片在静止模式下的 Core Animation 图层生命周期。' },
@@ -2391,7 +2409,7 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
             ]
           },
           {
-            id: 's3', title: 'Shell · Release 打包验证', tool: 'shell', model: 'zsh', effort: 'local', status: 'done', time: '18m', openTab: false,
+            id: 's3', title: 'Shell · Release 打包验证', tool: 'shell', model: 'zsh', effort: 'local', status: 'done', time: '18m',
             excerpt: 'dist/Nullwave.app 签名校验通过，物理内存基线 50.4 MiB，测试全部绿灯。',
             messages: [
               { role: 'user', time: '22:30', text: '运行 cargo fmt --check && cargo check --locked' },
@@ -2404,7 +2422,7 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
         id: 'p2', name: 'workbench-core-rs', path: '~/work/workbench-core-rs', branch: 'main', changed: 2, collapsed: false,
         sessions: [
           {
-            id: 's4', title: '索引增量 Rollout 日志分块器', tool: 'codex', model: 'gpt-5.4-mini', effort: 'medium', status: 'running', time: '5m', openTab: false,
+            id: 's4', title: '索引增量 Rollout 日志分块器', tool: 'codex', model: 'gpt-5.4-mini', effort: 'medium', status: 'running', time: '5m',
             excerpt: '按 64 KiB 分块扫描 token_count 事件，按 inode + size 复用缓存摘要。',
             messages: [
               { role: 'user', time: '22:42', text: '核对 64 KiB 日志分块器在文件截断与轮转时的 tail 校验逻辑。' },
@@ -2412,7 +2430,7 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
             ]
           },
           {
-            id: 's5', title: 'Antigravity · 架构对比评审', tool: 'antigravity', model: 'gemini-4', effort: 'high', status: 'done', time: '1h', openTab: false,
+            id: 's5', title: 'Antigravity · 架构对比评审', tool: 'antigravity', model: 'gemini-4', effort: 'high', status: 'done', time: '1h',
             excerpt: '完成 Obsidian Precision 令牌体系与 3 套主题的对比度 WCAG AA 校验。',
             messages: [
               { role: 'user', time: '21:50', text: '校验 Obsidian / Phosphor / Alabaster 三套主题正文与等宽数字的对比度。' },
@@ -2442,14 +2460,6 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
   };
 
   /* ===================== HELPERS ===================== */
-  function measure(fn) {
-    const t0 = performance.now();
-    const res = fn();
-    state.lastFrameMs = Math.max(0.1, performance.now() - t0);
-    if ($('specDrawer').classList.contains('open')) updatePerfHud();
-    return res;
-  }
-
   function showToast(msg) {
     const host = $('toastHost');
     const el = document.createElement('div');
@@ -2491,17 +2501,10 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
     return '$' + usd.toFixed(2);
   }
 
-  function updatePerfHud() {
-    $('hudDomCount').textContent = String(document.getElementsByTagName('*').length);
-    $('hudFrameMs').textContent = state.lastFrameMs.toFixed(1) + 'ms';
-    $('hudIdleRaf').textContent = '0';
-  }
-
   function setTheme(name) {
     state.theme = name;
     document.documentElement.setAttribute('data-theme', name);
     const labelMap = { obsidian: 'Obsidian', phosphor: 'Phosphor', alabaster: 'Alabaster' };
-    $('hudThemeName').textContent = labelMap[name] || name;
     document.querySelectorAll('[data-theme-set]').forEach((b) => {
       b.classList.toggle('active', b.getAttribute('data-theme-set') === name);
     });
@@ -2514,7 +2517,6 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
   function setStaticMode(on) {
     state.staticMode = !!on;
     document.documentElement.classList.toggle('static-mode', state.staticMode);
-    $('staticModeSwitch').setAttribute('aria-checked', String(state.staticMode));
     if (state.staticMode) stopTelemetryTimer();
     else if (state.telemetryOpen) startTelemetryTimer();
     if ($('settingsOverlay').classList.contains('open') && state.settingsTab === 'appearance') renderSettingsBody();
@@ -2545,6 +2547,9 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
     }));
     $('attnBadge').classList.toggle('hidden', pending === 0);
     $('attnText').textContent = pending + ' 待审批';
+    const doneCount = allSessions().filter(({ session: s }) => s.status === 'done').length;
+    $('doneBadge').classList.toggle('hidden', doneCount === 0);
+    $('doneText').textContent = doneCount + ' 已完成';
   }
 
   function renderProcList() {
@@ -2687,23 +2692,21 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
 
   /* ===================== VIEW SWITCHER ===================== */
   function setView(v) {
-    measure(() => {
-      state.view = v;
-      ['chat', 'matrix', 'files', 'usage', 'sched'].forEach((name) => {
-        $('view-' + name).classList.toggle('active', name === v);
-      });
-      $('navMatrix').classList.toggle('active', v === 'matrix');
-      $('navMatrix').setAttribute('aria-selected', String(v === 'matrix'));
-      $('navUsage').classList.toggle('active', v === 'usage');
-      $('navUsage').setAttribute('aria-selected', String(v === 'usage'));
-      $('navSched').classList.toggle('active', v === 'sched');
-      renderSidebar();
-      if (v === 'chat') { renderTabs(); renderTranscript(); }
-      if (v === 'matrix') renderMatrix();
-      if (v === 'files') { renderFileList(); renderCodeViewport(); }
-      if (v === 'usage') { renderUsage(); drawUsageChart(); }
-      if (v === 'sched') renderSched();
+    state.view = v;
+    ['chat', 'matrix', 'files', 'usage', 'sched'].forEach((name) => {
+      $('view-' + name).classList.toggle('active', name === v);
     });
+    $('navMatrix').classList.toggle('active', v === 'matrix');
+    $('navMatrix').setAttribute('aria-selected', String(v === 'matrix'));
+    $('navUsage').classList.toggle('active', v === 'usage');
+    $('navUsage').setAttribute('aria-selected', String(v === 'usage'));
+    $('navSched').classList.toggle('active', v === 'sched');
+    renderSidebar();
+    if (v === 'chat') renderTranscript();
+    if (v === 'matrix') renderMatrix();
+    if (v === 'files') { renderFileList(); renderCodeViewport(); }
+    if (v === 'usage') { renderUsage(); drawUsageChart(); }
+    if (v === 'sched') renderSched();
   }
 
   function selectSession(sid) {
@@ -2712,7 +2715,6 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
       if (s) {
         state.activeProjectId = p.id;
         state.activeSessionId = s.id;
-        s.openTab = true;
         setView('chat');
         renderBridge();
         return;
@@ -2721,24 +2723,6 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
   }
 
   /* ===================== VIEW A: CHAT & STREAMING ===================== */
-  function renderTabs() {
-    const { project } = getActiveEntry();
-    const openTabs = project.sessions.filter((s) => s.openTab);
-    const tabsHtml = openTabs.map((s) => {
-      const active = s.id === state.activeSessionId ? ' active' : '';
-      const g = toolGlyph(s.tool);
-      return '<div class="tab-item' + active + '" role="tab" aria-selected="' + String(!!active) + '" data-tab-sid="' + esc(s.id) + '">' +
-        '<span style="color:' + g.col + '">' + g.ch + '</span>' +
-        '<span>' + esc(s.title) + '</span>' +
-        (openTabs.length > 1 ? '<button class="tab-close" type="button" data-close-tab="' + esc(s.id) + '" aria-label="关闭标签">×</button>' : '') +
-      '</div>';
-    }).join('');
-    $('tabStrip').innerHTML = tabsHtml +
-      '<button class="tab-add" id="tabWheelBtn" type="button" title="新建会话轮盘 (⇧⌘P)" aria-label="新建会话">+</button>' +
-      '<span class="tab-spacer"></span>' +
-      '<button class="tab-branch" id="tabBranchBtn" type="button" title="查看分支与 Git 改动"><span class="dot"></span><span>' + esc(project.branch) + ' · ' + project.changed + ' 变更</span></button>';
-  }
-
   function formatInline(text) {
     let html = esc(text);
     // File line references [[path#L1-L2]]
@@ -2780,6 +2764,20 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
           ).join('') + '</div></details>'
       ) : '';
 
+      const fileChangesHtml = m.fileChanges && m.fileChanges.length ? (
+        '<div style="display:flex;flex-direction:column;gap:4px">' +
+          '<div style="font-size:11.5px;color:var(--nw-muted)">修改了 ' + m.fileChanges.length + ' 个文件</div>' +
+          m.fileChanges.map((fc, fci) => {
+            const kcls = fc.kind === 'A' ? 'add' : fc.kind === 'D' ? 'del' : 'mod';
+            return '<button type="button" class="fc-row" data-fc-msg="' + idx + '" data-fc-idx="' + fci + '">' +
+              '<span class="fc-kind ' + kcls + '">' + esc(fc.kind) + '</span>' +
+              '<span class="fc-name">' + esc(fc.path) + '</span>' +
+              '<span class="fc-stat tabular"><span class="stat-add">+' + fc.add + '</span><span class="stat-del">-' + fc.del + '</span></span>' +
+            '</button>';
+          }).join('') +
+        '</div>'
+      ) : '';
+
       const copyHtml = '<div class="asst-copy">' + (m.paragraphs || []).map((p) => '<p>' + formatInline(p) + '</p>').join('') + (m.streaming ? '<span class="stream-cursor"></span>' : '') + '</div>';
       const codeHtml = m.code ? '<div class="tx-code"><div class="tx-code-head"><span>' + esc(m.code.lang) + '</span><button type="button" class="scale-toggle" data-copy-code="' + idx + '">复制</button></div><pre>' + highlightSyntax(m.code.body) + '</pre></div>' : '';
 
@@ -2801,7 +2799,7 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
 
       return '<div class="msg msg-assistant">' +
         '<div class="asst-head"><span class="asst-badge' + (isClaude ? ' claude' : '') + '">' + g.ch + '</span><span>' + esc(session.model) + '</span><span class="msg-meta tabular">' + esc(m.time) + '</span></div>' +
-        toolHtml + copyHtml + codeHtml + apprHtml + '</div>';
+        toolHtml + fileChangesHtml + copyHtml + codeHtml + apprHtml + '</div>';
     }).join('');
     $('transcriptInner').innerHTML = html;
   }
@@ -3129,10 +3127,27 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
   }
 
   /* ===================== VIEW E: SCHEDULED TASKS ===================== */
+  state.schedTab = 'tasks';
+  state.schedRuns = [
+    { name: '每日依赖与 Cargo 安全检查', project: 'CodexWorkbench', time: '09:00', dur: '1.8s', result: '通过 · 0 漏洞', ok: true },
+    { name: '空闲 CPU 与内存回归采样', project: 'CodexWorkbench', time: '昨日 22:30', dur: '12.4s', result: '通过 · 0.18% CPU', ok: true },
+    { name: 'Worktree 过期分支清理提醒', project: 'workbench-core-rs', time: '昨日 18:00', dur: '0.6s', result: '发现 1 个过期分支', ok: true }
+  ];
   function renderSched() {
+    const scope = $('schedScope') ? $('schedScope').value : '';
     const activeCount = state.schedules.filter((s) => s.enabled).length;
     $('schedActiveCount').textContent = String(activeCount);
-    $('schedBody').innerHTML = state.schedules.map((sc) =>
+    if (state.schedTab === 'runs') {
+      $('schedHead').innerHTML = '<tr><th>任务名称</th><th>项目</th><th>执行时间</th><th>耗时</th><th style="text-align:right">结果</th></tr>';
+      const rows = state.schedRuns.filter((r) => !scope || r.project === scope);
+      $('schedBody').innerHTML = rows.map((r) =>
+        '<tr><td style="font-weight:500">' + esc(r.name) + '</td><td style="color:var(--nw-muted)">' + esc(r.project) + '</td><td class="mono tabular">' + esc(r.time) + '</td><td class="mono tabular" style="color:var(--nw-muted)">' + esc(r.dur) + '</td><td class="mono" style="text-align:right;color:' + (r.ok ? 'var(--nw-emerald)' : 'var(--nw-crimson)') + '">' + esc(r.result) + '</td></tr>'
+      ).join('');
+      return;
+    }
+    $('schedHead').innerHTML = '<tr><th>任务名称</th><th>Cron 频率</th><th>项目 / Agent</th><th>上次结果</th><th>启用</th><th style="text-align:right">操作</th></tr>';
+    const tasks = state.schedules.filter((sc) => !scope || sc.target.startsWith(scope));
+    $('schedBody').innerHTML = tasks.map((sc) =>
       '<tr>' +
         '<td style="font-weight:500">' + esc(sc.name) + '</td>' +
         '<td class="mono" style="color:var(--nw-cobalt)">' + esc(sc.cron) + '</td>' +
@@ -3256,7 +3271,7 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
     const title = isNative ? '原生 Codex 新会话' : (toolObj ? toolObj.label + ' 会话' : '新会话');
     const model = isNative ? 'gpt-5.4' : (toolId === 'claude' ? 'claude-sonnet-4.6' : toolId);
     p.sessions.unshift({
-      id, title, tool: toolId, model, effort: isNative ? 'high' : 'cli', status: 'running', time: '刚刚', openTab: true,
+      id, title, tool: toolId, model, effort: isNative ? 'high' : 'cli', status: 'running', time: '刚刚',
       excerpt: '会话已就绪，工作目录 ' + p.path + '，分支 ' + p.branch + '。',
       messages: [
         {
@@ -3324,11 +3339,24 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
       b.classList.toggle('active', b.getAttribute('data-stab') === state.settingsTab);
     });
     if (state.settingsTab === 'appearance') {
-      body.innerHTML = '<div class="d-section"><div class="d-label"><span>配色方案</span><span class="mono">' + esc(state.theme) + '</span></div>' +
+      const themeLabels = {
+        obsidian: ['Obsidian', '黑曜光学'],
+        phosphor: ['Phosphor', '演进荧光'],
+        alabaster: ['Alabaster', '雪花石白']
+      };
+      body.innerHTML = '<div class="d-section"><div class="d-label"><span>视觉主题</span><span class="mono">' + esc(themeLabels[state.theme][0]) + '</span></div>' +
         '<div class="theme-grid">' +
         ['obsidian', 'phosphor', 'alabaster'].map((t) =>
-          '<button class="theme-opt' + (state.theme === t ? ' active' : '') + '" type="button" data-theme-set="' + t + '">' + t + '</button>'
-        ).join('') + '</div></div>' +
+          '<button class="theme-opt' + (state.theme === t ? ' active' : '') + '" type="button" data-theme-set="' + t + '" aria-pressed="' + String(state.theme === t) + '">' +
+            '<strong>' + themeLabels[t][0] + '</strong><br><span style="color:var(--nw-quiet);font-size:10px">' + themeLabels[t][1] + '</span></button>'
+        ).join('') + '</div>' +
+        '<div class="swatch-strip" aria-label="当前主题色板">' +
+          '<div><div class="swatch-chip" style="background:var(--nw-abyss)"></div><div class="swatch-cap">背景</div></div>' +
+          '<div><div class="swatch-chip" style="background:var(--nw-surface)"></div><div class="swatch-cap">侧栏</div></div>' +
+          '<div><div class="swatch-chip" style="background:var(--nw-elevated)"></div><div class="swatch-cap">浮层</div></div>' +
+          '<div><div class="swatch-chip" style="background:var(--nw-cobalt)"></div><div class="swatch-cap">强调</div></div>' +
+          '<div><div class="swatch-chip" style="background:var(--nw-tungsten)"></div><div class="swatch-cap">文字</div></div>' +
+        '</div></div>' +
         '<div class="d-section"><div class="d-label"><span>静止模式（关闭光轨与动效）</span>' +
         '<button class="switch" type="button" role="switch" aria-checked="' + String(state.staticMode) + '" data-set-static="1"></button></div>' +
         '<div style="font-size:11.5px;color:var(--nw-muted)">自动同步 macOS 辅助功能中的“减弱动态效果”。</div></div>';
@@ -3385,16 +3413,14 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
   /* ===================== DRAWERS & OVERLAY CLOSE ===================== */
   function closeDrawers() {
     $('summaryDrawer').classList.remove('open');
-    $('specDrawer').classList.remove('open');
     $('summaryBtn').classList.remove('active');
-    $('specBtn').classList.remove('active');
   }
   function closeAllOverlays() {
     closeWheel();
     toggleTelemetry(false);
     closeDrawers();
     $('ctxMenu').style.display = 'none';
-    ['paletteOverlay', 'settingsOverlay', 'archiveOverlay', 'newProjOverlay', 'promptsOverlay', 'lightboxOverlay'].forEach((id) => {
+    ['paletteOverlay', 'settingsOverlay', 'archiveOverlay', 'newProjOverlay', 'promptsOverlay', 'lightboxOverlay', 'activityOverlay', 'indepFilesOverlay'].forEach((id) => {
       $(id).classList.remove('open');
     });
   }
@@ -3466,16 +3492,28 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
       if (card) card.scrollIntoView({ behavior: state.staticMode ? 'auto' : 'smooth', block: 'center' });
     }, 30);
   });
+  $('doneBadge').addEventListener('click', () => {
+    const found = allSessions().find(({ session: s }) => s.status === 'done');
+    if (found) { selectSession(found.session.id); showToast('已跳转到已完成会话：' + found.session.title); }
+  });
+  $('bgTermUrlBtn').addEventListener('click', () => {
+    toggleTerminal(true);
+    appendTerm('后台终端输出 -> http://127.0.0.1:4310 [200 OK · hot-reload active]', 'var(--nw-emerald)');
+    showToast('已在下方终端查看后台服务');
+  });
+  $('schedTabs').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-sched-tab]');
+    if (!b) return;
+    state.schedTab = b.getAttribute('data-sched-tab');
+    document.querySelectorAll('#schedTabs .filter-pill').forEach((x) => x.classList.toggle('active', x === b));
+    renderSched();
+  });
+  $('schedScope').addEventListener('change', renderSched);
 
   $('summaryBtn').addEventListener('click', () => {
     const open = !$('summaryDrawer').classList.contains('open');
     closeDrawers();
     if (open) { $('summaryDrawer').classList.add('open'); $('summaryBtn').classList.add('active'); }
-  });
-  $('specBtn').addEventListener('click', () => {
-    const open = !$('specDrawer').classList.contains('open');
-    closeDrawers();
-    if (open) { updatePerfHud(); $('specDrawer').classList.add('open'); $('specBtn').classList.add('active'); }
   });
   $('summaryJumpDiff').addEventListener('click', () => { state.fileTab = 'git'; state.diffMode = true; closeDrawers(); setView('files'); });
   $('toggleSubagents').addEventListener('click', () => {
@@ -3529,6 +3567,20 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
   });
 
   $('sideProjects').addEventListener('contextmenu', (e) => {
+    const filesRow = e.target.closest('[data-open-files]');
+    if (filesRow) {
+      e.preventDefault();
+      const pid = filesRow.getAttribute('data-open-files');
+      const menu = $('ctxMenu');
+      menu.innerHTML = [
+        { act: 'indep-files', label: '独立窗口打开' },
+        { act: 'inline-files', label: '在当前窗口打开' }
+      ].map((it) => '<button class="d-item" type="button" data-ctx-act="' + it.act + '" data-ctx-sid="' + esc(pid) + '">' + it.label + '</button>').join('');
+      menu.style.left = Math.min(window.innerWidth - 190, e.clientX) + 'px';
+      menu.style.top = Math.min(window.innerHeight - 120, e.clientY) + 'px';
+      menu.style.display = 'block';
+      return;
+    }
     const row = e.target.closest('[data-sid]');
     if (!row) return;
     e.preventDefault();
@@ -3551,6 +3603,17 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
     const act = btn.getAttribute('data-ctx-act');
     const sid = btn.getAttribute('data-ctx-sid');
     $('ctxMenu').style.display = 'none';
+    if (act === 'indep-files') {
+      const proj = getProject(sid);
+      $('indepFilesTitle').textContent = '独立文件窗口 · ' + proj.name;
+      $('indepFilesBody').innerHTML = Object.keys(FILES).map((path) => {
+        const f = FILES[path];
+        return '<button class="fc-row" type="button" data-open-file="' + esc(path) + '" data-line="1"><span class="fc-kind ' + (f.git === 'A' ? 'add' : 'mod') + '">' + esc(f.git) + '</span><span class="fc-name">' + esc(path) + '</span><span class="fc-stat tabular"><span class="stat-add">+' + f.add + '</span><span class="stat-del">-' + f.del + '</span></span></button>';
+      }).join('');
+      openOverlay('indepFilesOverlay');
+      return;
+    }
+    if (act === 'inline-files') { state.activeProjectId = sid; setView('files'); return; }
     if (act === 'split') { toggleTerminal(true); appendTerm('已将终端会话挂载到下方分屏区', 'var(--nw-cobalt)'); }
     if (act === 'prompts') { selectSession(sid); openPrompts(); }
     if (act === 'handoff') { showToast('已释放写入锁并交接至 Codex 桌面客户端（只读跟随中）'); }
@@ -3561,33 +3624,13 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
           const [removed] = p.sessions.splice(idx, 1);
           state.archived.unshift({ id: 'ar-' + Date.now(), kind: '会话', name: removed.title, detail: p.name + ' · 刚刚归档' });
           if (state.activeSessionId === sid) state.activeSessionId = p.sessions[0].id;
-          renderSidebar(); renderTabs(); renderTranscript();
+          renderSidebar(); renderTranscript();
           showToast('已归档会话：' + removed.title);
           return;
         }
       }
       showToast('项目至少保留一个会话');
     }
-  });
-
-  // Tab strip delegation
-  $('tabStrip').addEventListener('click', (e) => {
-    if (e.target.closest('#tabWheelBtn')) { openWheel(state.activeProjectId); return; }
-    if (e.target.closest('#tabBranchBtn')) { state.fileTab = 'git'; state.diffMode = true; setView('files'); return; }
-    const closeBtn = e.target.closest('[data-close-tab]');
-    if (closeBtn) {
-      e.stopPropagation();
-      const sid = closeBtn.getAttribute('data-close-tab');
-      const { project } = getActiveEntry();
-      const target = project.sessions.find((s) => s.id === sid);
-      if (target) target.openTab = false;
-      const remaining = project.sessions.filter((s) => s.openTab);
-      if (state.activeSessionId === sid && remaining.length) state.activeSessionId = remaining[0].id;
-      renderTabs(); renderTranscript(); renderSidebar(); renderBridge();
-      return;
-    }
-    const tab = e.target.closest('[data-tab-sid]');
-    if (tab) selectSession(tab.getAttribute('data-tab-sid'));
   });
 
   // Transcript delegation (approvals, file links, copy, lightbox)
@@ -3611,6 +3654,21 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
     if (lb) {
       $('lightboxTitle').textContent = '附件预览 · ' + lb.getAttribute('data-open-lightbox');
       openOverlay('lightboxOverlay');
+      return;
+    }
+    const fcBtn = e.target.closest('[data-fc-msg]');
+    if (fcBtn) {
+      const { session } = getActiveEntry();
+      const msg = session.messages[Number(fcBtn.getAttribute('data-fc-msg'))];
+      const fc = msg && msg.fileChanges && msg.fileChanges[Number(fcBtn.getAttribute('data-fc-idx'))];
+      if (fc) {
+        $('activityTitle').textContent = '活动详情 · ' + fc.path;
+        $('activityBody').innerHTML =
+          '<div class="d-section"><div class="d-label"><span>路径与变更统计</span><span class="mono tabular"><span class="stat-add">+' + fc.add + '</span> <span class="stat-del">-' + fc.del + '</span></span></div><div class="mono" style="font-size:12px;color:var(--nw-cobalt)">' + esc(fc.path) + '</div></div>' +
+          '<div class="d-section"><div class="d-label"><span>时间与耗时</span><span class="mono tabular">' + esc(fc.started) + ' · ' + esc(fc.dur) + '</span></div><div style="font-size:12.5px;color:var(--nw-ink-2)">' + esc(fc.summary) + '</div></div>' +
+          '<div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn-primary" type="button" data-open-file="' + esc(fc.path) + '" data-line="1">在文件视图中打开</button></div>';
+        openOverlay('activityOverlay');
+      }
       return;
     }
     const cp = e.target.closest('[data-copy-code]');
@@ -3761,6 +3819,36 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
     renderSched();
     showToast('已触发全部启用中的定时任务');
   });
+  $('schedCreateBtn').addEventListener('click', () => {
+    $('schedCreateName').value = '';
+    $('schedCreateCron').value = '0 9 * * 1-5';
+    $('schedCreatePrompt').value = '';
+    openOverlay('schedCreateOverlay', 'schedCreateName');
+  });
+  $('schedCreateConfirm').addEventListener('click', () => {
+    const name = $('schedCreateName').value.trim();
+    const cron = $('schedCreateCron').value.trim();
+    const project = $('schedCreateProject').value;
+    const agent = $('schedCreateAgent').value;
+    const prompt = $('schedCreatePrompt').value.trim();
+    if (!name || !cron || !prompt) {
+      showToast('请填写任务名称、Cron 频率和执行指令');
+      return;
+    }
+    const task = {
+      id: 'sc' + Date.now(), name, cron, target: project + ' · ' + agent,
+      last: '尚未运行', ok: false, enabled: true, prompt
+    };
+    state.schedules.unshift(task);
+    state.schedTab = 'tasks';
+    $('schedScope').value = project;
+    document.querySelectorAll('#schedTabs [data-sched-tab]').forEach((button) => {
+      button.classList.toggle('active', button.getAttribute('data-sched-tab') === 'tasks');
+    });
+    $('schedCreateOverlay').classList.remove('open');
+    renderSched();
+    showToast('已创建定时任务：' + name);
+  });
 
   // Wheel pointer tracking (real atan2) & clicks
   $('wheelSvg').addEventListener('pointermove', (e) => {
@@ -3801,7 +3889,6 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
   });
 
   // Settings, Archive, New Project, Static switch
-  $('staticModeSwitch').addEventListener('click', () => setStaticMode(!state.staticMode));
   $('settingsTabs').addEventListener('click', (e) => {
     const b = e.target.closest('[data-stab]');
     if (!b) return;
@@ -3851,7 +3938,7 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
     state.projects.unshift({
       id: pid, name, path: '~/work/' + name, branch: 'main', changed: 0, collapsed: false,
       sessions: [{
-        id: sid, title: name + ' · 初始会话', tool: state.newProjTool, model: state.newProjTool === 'claude' ? 'claude-sonnet-4.6' : 'gpt-5.4', effort: 'high', status: 'running', time: '刚刚', openTab: true,
+        id: sid, title: name + ' · 初始会话', tool: state.newProjTool, model: state.newProjTool === 'claude' ? 'claude-sonnet-4.6' : 'gpt-5.4', effort: 'high', status: 'running', time: '刚刚',
         excerpt: '已创建并初始化本地项目目录 ~/work/' + name,
         messages: [{ role: 'assistant', tool: state.newProjTool, time: new Date().toTimeString().slice(0, 5), paragraphs: ['已创建项目 `' + name + '` 并启动默认工作区会话。'] }]
       }]
@@ -3908,7 +3995,6 @@ html.static-mode *, html.static-mode *::before, html.static-mode *::after {
   /* ===================== BOOTSTRAP (ZERO IDLE rAF) ===================== */
   wireSplitters();
   renderSidebar();
-  renderTabs();
   renderTranscript();
   renderBridge();
   renderSched();

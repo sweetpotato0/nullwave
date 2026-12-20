@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import UniformTypeIdentifiers
 
 enum SidebarEntry: Identifiable {
     case live(WorkspaceSlot)
@@ -18,9 +17,12 @@ enum SidebarEntry: Identifiable {
 struct OneSidebar: View {
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var workspace: Workspace
+    @ObservedObject var scheduledTasks: ScheduledTaskStore
     let filesOpen: Bool
     let overviewOpen: Bool
     let usageOpen: Bool
+    let scheduledTasksOpen: Bool
+    let archivesOpen: Bool
     let onOverview: (CGPoint) -> Void
     let onUsage: (CGPoint) -> Void
     let onFiles: () -> Void
@@ -38,10 +40,18 @@ struct OneSidebar: View {
     @AppStorage("onePinnedProjects") private var pins = Data()
     @AppStorage("nullwave.indexZoomPercent") private var zoomPercent = 100
     private var scale: CGFloat { CGFloat(min(130, max(85, zoomPercent))) / 100 }
+    private var activeScheduledTaskCount: Int { scheduledTasks.tasks.filter(\.isEnabled).count }
+    private var scheduledTaskAttentionCount: Int {
+        var latest: [UUID: ScheduledTaskRun] = [:]
+        for run in scheduledTasks.runs where latest[run.taskID].map({ $0.startedAt < run.startedAt }) ?? true {
+            latest[run.taskID] = run
+        }
+        return latest.values.filter { $0.status == .failed }.count
+    }
     @State private var folded = Set<String>()
     @State private var search = ""
-    @State private var dropTargetSessionID: String?
-    @State private var dropTargetProjectPath: String?
+    @State private var dragLayout = SidebarDragLayout()
+    @GestureState private var drag: SidebarDrag?
     @State private var dragNotice: String?
     @StateObject private var worktreeStatus = WorktreeDevelopmentStore()
     private var pinned: [String] { (try? JSONDecoder().decode([String].self, from: pins)) ?? [] }
@@ -52,93 +62,118 @@ struct OneSidebar: View {
 
     var body: some View {
         GeometryReader { sidebarGeometry in
-        VStack(alignment: .leading, spacing: 8) {
-            InsightDock(overviewOpen: overviewOpen, usageOpen: usageOpen,
-                        onOverview: onOverview, onUsage: onUsage)
+        VStack(alignment: .leading, spacing: 0) {
+            let compact = sidebarGeometry.size.height < 550
+            HStack(spacing: 8) {
+                SidebarInsightButton(symbol: Action.matrix.symbol, title: "会话总览", shortcut: Action.matrix.shortcut,
+                                     tint: NWInk.cyan, active: overviewOpen, compact: compact, action: onOverview)
+                SidebarInsightButton(symbol: "chart.xyaxis.line", title: "用量分析", shortcut: Action.dashboard.shortcut,
+                                     tint: NWInk.emerald, active: usageOpen, compact: compact, action: onUsage)
+            }
+            .frame(maxWidth: 280).padding(.horizontal, 10).frame(maxWidth: .infinity)
+            .padding(.top, compact ? 6 : 12).padding(.bottom, compact ? 4 : 9)
 
-            VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "square.stack.3d.up").font(.system(size: 14, weight: .semibold)).foregroundStyle(NWInk.green)
-                        Text("项目索引").font(.system(size: 16, weight: .bold))
-                        Spacer()
-                        Text(String(shelf.projects.count)).font(NWInk.mono(11)).foregroundStyle(NWInk.muted)
-                        ChromeButton(symbol: "archivebox", label: "查看归档" + (shelf.archivedProjects.isEmpty ? "" : " · \(shelf.archivedProjects.count)"), action: onArchives)
-                        Menu {
-                            Picker("列表缩放", selection: $zoomPercent) {
-                                ForEach([85, 100, 115, 130], id: \.self) { value in
-                                    Text(verbatim: String(value) + "%").tag(value)
-                                }
-                            }.pickerStyle(.inline)
-                        } label: {
-                            Image(systemName: "textformat.size").font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(NWInk.muted).frame(width: 25, height: 23)
-                                .background(NWInk.raised, in: Capsule())
-                        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                            .accessibilityLabel("项目与会话列表缩放")
-                            .accessibilityValue(String(zoomPercent) + "%").help("调整项目与会话列表的字号和行高")
-                        ChromeButton(symbol: "folder.badge.plus", label: "新建项目  " + Action.project.shortcut,
-                                     action: onNew)
-                    }
-                }.padding(.horizontal, 11).padding(.vertical, 13)
-                HStack(spacing: 7) {
-                    Image(systemName: "line.3.horizontal.decrease").font(.system(size: 11))
-                    TextField("筛选项目或会话", text: $search).textFieldStyle(.plain)
-                        .font(.system(size: 11)).accessibilityLabel("筛选项目或会话")
-                    if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }
-                }.foregroundStyle(NWInk.muted).padding(.horizontal, 9).frame(height: 28)
-                    .background(NWInk.base, in: Capsule()).overlay(Capsule().strokeBorder(NWInk.edge))
-                    .padding(.horizontal, 14).padding(.bottom, 14)
-                Button { onScheduledTasks(nil) } label: {
-                    Label("定时任务", systemImage: "calendar.badge.clock")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(NWInk.text)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12).frame(height: 32)
-                        .background(NWInk.raised.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(.plain).padding(.horizontal, 9).padding(.bottom, 5)
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        if shelf.projects.isEmpty {
-                            Text("尚未打开项目").foregroundStyle(NWInk.muted)
-                                .font(.system(size: 12)).padding(16)
-                        }
-                        ForEach(ordered, id: \.projectURL) { owner in
-                            if let url = owner.projectURL {
-                                let rows = sessionItems(owner)
-                                let match = search.isEmpty || url.lastPathComponent.localizedStandardContains(search)
-                                let filtered = match ? rows : rows.filter { $0.title.localizedStandardContains(search) }
-                                if match || !filtered.isEmpty {
-                                    project(url, owner, filtered, rowWidth: max(0, sidebarGeometry.size.width - 30))
-                                        .frame(width: max(0, sidebarGeometry.size.width - 24), alignment: .leading)
-                                }
-                            }
-                        }
-                    }.padding(.horizontal, 6).padding(.vertical, 3)
-                }
-                if let dragNotice {
-                    Label(dragNotice, systemImage: "info.circle")
-                        .font(.system(size: 10)).foregroundStyle(NWInk.amber)
-                        .lineLimit(2).padding(.horizontal, 13).padding(.vertical, 6)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-                if !workspace.slots.isEmpty {
-                    Divider().overlay(NWInk.edge)
-                    HStack(spacing: 4) {
-                        stepButton(.previousSession, direction: -1)
-                        Spacer(minLength: 1)
-                        stepButton(.nextSession, direction: 1)
-                    }.padding(.horizontal, 10).frame(height: 35)
-                        .disabled(workspace.slots.count < 2).opacity(workspace.slots.count < 2 ? 0.56 : 1)
+            SessionExecutionSignal(runningCount: shelf.sessionStatusCounts.running)
+
+            HStack(spacing: 8) {
+                Image(systemName: "square.stack.3d.up")
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(NWInk.green)
+                Text("项目索引").font(.system(size: 13, weight: .semibold))
+                Text(String(shelf.projects.count)).font(NWInk.mono(10)).foregroundStyle(NWInk.muted)
+                Spacer(minLength: 2)
+                ChromeButton(symbol: "folder.badge.plus", label: "新建项目  " + Action.project.shortcut,
+                             action: onNew)
+            }
+            .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 6)
+
+            HStack(spacing: 7) {
+                Image(systemName: "line.3.horizontal.decrease").font(.system(size: 11))
+                TextField("筛选项目或会话", text: $search).textFieldStyle(.plain)
+                    .font(.system(size: 11.5)).accessibilityLabel("筛选项目或会话")
+                if !search.isEmpty {
+                    Button { search = "" } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).accessibilityLabel("清除筛选")
                 }
             }
-            .background(NWInk.panel, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(NWInk.edge.opacity(0.82)))
+            .foregroundStyle(NWInk.muted).padding(.horizontal, 9).frame(height: 28)
+            .background(NWInk.base.opacity(0.86), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .strokeBorder(NWInk.edge.opacity(0.95), lineWidth: 0.85))
+            .padding(.horizontal, 10).padding(.bottom, 7)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if shelf.projects.isEmpty {
+                        Text("尚未打开项目").foregroundStyle(NWInk.muted)
+                            .font(.system(size: 12)).padding(.horizontal, 8).padding(.vertical, 12)
+                    }
+                    ForEach(ordered, id: \.projectURL) { owner in
+                        if let url = owner.projectURL {
+                            let rows = sessionItems(owner)
+                            let match = search.isEmpty || url.lastPathComponent.localizedStandardContains(search)
+                            let filtered = match ? rows : rows.filter { $0.title.localizedStandardContains(search) }
+                            if match || !filtered.isEmpty {
+                                project(url, owner, filtered, rowWidth: max(0, sidebarGeometry.size.width - 22))
+                                    .frame(width: max(0, sidebarGeometry.size.width - 16), alignment: .leading)
+                            }
+                        }
+                    }
+                }.padding(.horizontal, 8).padding(.vertical, 3)
+            }
+            .coordinateSpace(name: SidebarDragLayout.space)
+            .onGeometryChange(for: CGSize.self, of: { $0.size }) {
+                dragLayout.viewport = CGRect(origin: .zero, size: $0)
+            }
+
+            if let dragNotice {
+                Label(dragNotice, systemImage: "info.circle")
+                    .font(.system(size: 10)).foregroundStyle(NWInk.amber)
+                    .lineLimit(2).padding(.horizontal, 13).padding(.vertical, 6)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            Divider().overlay(NWInk.edge)
+
+            HStack(spacing: 4) {
+                stepButton(.previousSession, direction: -1)
+                stepButton(.nextSession, direction: 1)
+                Spacer(minLength: 4)
+                Menu {
+                    Picker("列表缩放", selection: $zoomPercent) {
+                        ForEach([85, 100, 115, 130], id: \.self) { value in
+                            Text(verbatim: String(value) + "%").tag(value)
+                        }
+                    }.pickerStyle(.inline)
+                } label: {
+                    Text("Aa \(zoomPercent)%")
+                        .font(NWInk.mono(10.5, .medium)).foregroundStyle(NWInk.muted)
+                        .padding(.horizontal, 7).frame(height: 22)
+                        .background(NWInk.base.opacity(0.7), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(NWInk.edge.opacity(0.86), lineWidth: 0.75))
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("项目与会话列表缩放")
+                .accessibilityValue(String(zoomPercent) + "%")
+                .help("调整项目与会话列表的字号和行高")
+            }
+            .padding(.horizontal, 10).padding(.vertical, 4)
+
+            HStack(spacing: 7) {
+                SidebarFooterButton(symbol: "calendar.badge.clock", title: "定时任务", compactTitle: "任务",
+                                    shortcut: Action.scheduledTasks.shortcut,
+                                    count: activeScheduledTaskCount, countLabel: "已启用",
+                                    attentionCount: scheduledTaskAttentionCount, tint: NWInk.amber,
+                                    active: scheduledTasksOpen) { onScheduledTasks(nil) }
+                SidebarFooterButton(symbol: "archivebox", title: "归档项目", compactTitle: "归档",
+                                    shortcut: Action.archives.shortcut,
+                                    count: shelf.archivedProjects.count, countLabel: "已归档", tint: NWInk.muted,
+                                    active: archivesOpen, action: onArchives)
+            }
+            .padding(.horizontal, 9).padding(.bottom, 9)
         }
-        .padding(6)
         .foregroundStyle(NWInk.text)
-        .background(NWInk.base.opacity(0.66))
+        .background(NWInk.panel)
         }
         .task {
             await refreshWorktreeStatus()
@@ -197,11 +232,12 @@ struct OneSidebar: View {
 
     private func stepButton(_ action: Action, direction: Int) -> some View {
         Button { onStep(direction) } label: {
-            HStack(spacing: 4) {
-                Image(systemName: direction < 0 ? "arrow.left" : "arrow.right").font(.system(size: 10))
-                StationKeycap(text: action.shortcut)
-            }.padding(.vertical, 3).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel(action.title).help(action.title + "  " + action.shortcut)
+            Image(systemName: direction < 0 ? "chevron.left" : "chevron.right")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(NWInk.muted)
+                .frame(width: 24, height: 22).contentShape(Rectangle())
+        }.buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 4))
+            .accessibilityLabel(action.title).help(action.title + "  " + action.shortcut)
     }
 
     private func sessionItems(_ owner: Workspace) -> [SidebarSessionItem] {
@@ -228,15 +264,18 @@ struct OneSidebar: View {
                     model: model,
                     date: [slot.terminal?.lastActivityAt, slot.claude?.lastUpdatedAt, nativeDate, cliThread?.updatedAt]
                         .compactMap { $0 }.max(),
-                    state: slot.activityStatusText, statusLabel: slot.sidebarStatusText, attention: slot.attention,
+                    state: slot.activityStatusText, attention: slot.attention,
+                    unreadCompletion: shelf.isCompletionUnread(slot, in: owner),
+                    completed: slot.isCompleted,
                     phase: phase, statusColor: statusColor, selected: selectedID == entry.id
                 )
             case .saved(let thread):
                 return SidebarSessionItem(
                     entry: .saved(thread), id: thread.id,
                     title: thread.title, tool: .codex, presentation: .workbench,
-                    model: thread.model ?? "Codex", date: thread.updatedAt, state: "历史", statusLabel: nil, attention: nil,
-                    phase: .idle, statusColor: NWInk.muted, selected: selectedID == thread.id
+                    model: thread.model ?? "Codex", date: thread.updatedAt, state: "历史", attention: nil,
+                    unreadCompletion: false, completed: false, phase: .idle,
+                    statusColor: NWInk.muted, selected: selectedID == thread.id
                 )
             }
         }
@@ -245,6 +284,7 @@ struct OneSidebar: View {
     private func project(_ url: URL, _ owner: Workspace, _ rows: [SidebarSessionItem], rowWidth: CGFloat) -> some View {
         let current = shelf.current === owner
         let open = !folded.contains(url.path) || !search.isEmpty
+        let header = SidebarDropRow(project: ObjectIdentifier(owner), sessionID: nil)
         return LazyVStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 Button {
@@ -255,9 +295,10 @@ struct OneSidebar: View {
                         Image(systemName: open ? "chevron.down" : "chevron.right").font(NWInk.mono(9))
                         Text(verbatim: url.lastPathComponent).font(NWInk.mono(13 * scale,.semibold)).lineLimit(1)
                         if pinned.contains(url.path) { Image(systemName: "pin.fill").font(.system(size: 9)) }
-                        Spacer(minLength: 0)
                     }.contentShape(Rectangle()).foregroundStyle(current ? NWInk.green : NWInk.text)
                 }.buttonStyle(.plain).help(url.path)
+                Spacer(minLength: 4)
+                SidebarProjectStatus(shelf: shelf, workspace: owner)
                 GeometryReader { geo in
                     ChromeButton(symbol: "plus", label: "启动工具，" + url.lastPathComponent) {
                         let rect = geo.frame(in: .named("oneDesktop"))
@@ -265,21 +306,15 @@ struct OneSidebar: View {
                     }
                 }.frame(width: 29,height: 28)
             }
-            .padding(.leading, 9).padding(.trailing, 4).frame(height: 34 * scale)
-                .background(current ? NWInk.raised : NWInk.panel, in: RoundedRectangle(cornerRadius: 8))
+                .padding(.leading, 9).padding(.trailing, 4).frame(height: 34 * scale)
+                .sidebarDropRow(header, in: dragLayout)
                 .overlay {
-                    if dropTargetProjectPath == url.path {
+                    if drag?.target == header {
                         RoundedRectangle(cornerRadius: 8)
                             .strokeBorder(NWInk.cyan.opacity(0.8), lineWidth: 1.5)
                             .allowsHitTesting(false)
                     }
                 }
-                .onDrop(of: [SidebarDragPayload.type], delegate: SidebarProjectDropDelegate(
-                    projectPath: url.path,
-                    dropTargetPath: $dropTargetProjectPath,
-                    perform: { payload in applySidebarDrop(payload, to: owner, relativeTo: nil) },
-                    onInvalidPayload: { showDragNotice("无法读取拖动的会话，请重试") }
-                ))
                 .contextMenu {
                     Button(pinned.contains(url.path) ? "取消固定" : "固定项目") {
                         var paths = pinned
@@ -313,9 +348,7 @@ struct OneSidebar: View {
                 ForEach(rows) { entry in session(entry, owner, rowWidth: rowWidth) }
             }
         }
-        .padding(3)
-        .background(NWInk.base.opacity(0.42), in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(NWInk.edge.opacity(0.75)).allowsHitTesting(false))
+        .padding(.vertical, 3).padding(.horizontal, 2)
     }
 
     private func session(_ item: SidebarSessionItem, _ owner: Workspace, rowWidth: CGFloat) -> some View {
@@ -324,6 +357,7 @@ struct OneSidebar: View {
         let accessoryWidth = showsFolder ? 42 * scale : 0
         let arrowWidth = item.selected ? 20 * scale : 0
         let sessionWidth = max(0, rowWidth - accessoryWidth - arrowWidth)
+        let row = SidebarDropRow(project: ObjectIdentifier(owner), sessionID: item.id)
         let accent = item.presentation?.tint ?? NWInk.green
         return HStack(spacing: 0) {
             sessionButton(item, owner: owner, showsDate: !showsFolder)
@@ -343,37 +377,44 @@ struct OneSidebar: View {
             }
         }
         .frame(width: rowWidth, height: 43 * scale, alignment: .leading)
-        .background(item.selected ? accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        .background(item.selected ? LinearGradient(colors: [accent.opacity(0.14), NWInk.raised.opacity(0.76)], startPoint: .leading, endPoint: .trailing)
+                                  : LinearGradient(colors: [.clear, .clear], startPoint: .leading, endPoint: .trailing),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         .overlay {
             if item.selected {
-                RoundedRectangle(cornerRadius: 7)
-                    .strokeBorder(accent.opacity(0.58), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(accent.opacity(0.42), lineWidth: 0.85)
                     .allowsHitTesting(false)
             }
         }
-        .overlay {
-            if dropTargetSessionID == item.id {
-                RoundedRectangle(cornerRadius: 7)
-                    .strokeBorder(NWInk.cyan.opacity(0.8), lineWidth: 1.5)
+        .overlay(alignment: drag?.before == true ? .top : .bottom) {
+            if let drag, drag.target == row {
+                insertionIndicator
+                    .padding(.horizontal, 7 * scale)
+                    .offset(y: drag.before ? -scale : scale)
                     .allowsHitTesting(false)
             }
         }
         .overlay(alignment: .leading) {
-            if item.selected { Capsule().fill(accent).frame(width: 2, height: 21 * scale) }
+            if item.selected {
+                Capsule().fill(accent).frame(width: 2.5, height: 22 * scale)
+                    .shadow(color: accent.opacity(0.65), radius: 4)
+                    .allowsHitTesting(false)
+            }
         }
-        .onDrag {
-            SidebarDragPayload.provider(SidebarDragPayload(projectPath: owner.projectURL?.path ?? "", entryID: item.id))
-        }
-        .onDrop(of: [SidebarDragPayload.type], delegate: SidebarSessionDropDelegate(
-            targetID: item.id,
-            rowHeight: 43 * scale,
-            dropTargetID: $dropTargetSessionID,
-            perform: { payload, before in
-                applySidebarDrop(payload, to: owner, relativeTo: item.id, before: before)
-            },
-            onInvalidPayload: { showDragNotice("无法读取拖动的会话，请重试") }
-        ))
-        .oneSecondaryAction("会话操作", in:"oneDesktop") { point in onSessionMenu(owner,item.entry,point) }
+        .opacity(drag?.source == row ? 0.55 : 1)
+        .sidebarDropRow(row, in: dragLayout)
+        .contentShape(Rectangle())
+        .highPriorityGesture(sessionDrag(from: row))
+        .oneSecondaryAction("会话操作", in: "oneDesktop") { point in onSessionMenu(owner, item.entry, point) }
+    }
+
+    private var insertionIndicator: some View {
+        Capsule()
+            .fill(LinearGradient(colors: [NWInk.cyan.opacity(0.25), NWInk.cyan, NWInk.emerald.opacity(0.82)],
+                                 startPoint: .leading, endPoint: .trailing))
+            .frame(height: max(2, 2 * scale))
+            .shadow(color: NWInk.cyan.opacity(0.72), radius: 5 * scale)
     }
 
     private func sessionButton(_ item: SidebarSessionItem, owner: Workspace, showsDate: Bool) -> some View {
@@ -387,23 +428,38 @@ struct OneSidebar: View {
             SidebarSessionLabel(item: item, scale: scale, showsDate: showsDate).equatable()
         }
         .buttonStyle(StationInteraction(tint: item.presentation?.tint ?? NWInk.green, radius: 7))
-        .help(item.title)
+        .help(item.title + " · " + item.state)
         .accessibilityLabel(item.title + (item.presentation.map { "，" + $0.label } ?? ""))
         .accessibilityIdentifier("sidebar-session-" + item.id)
         .accessibilityValue(item.state)
+        .accessibilityHint("拖动以调整会话顺序")
     }
 
-    private func applySidebarDrop(_ payload: SidebarDragPayload, to destination: Workspace,
-                                  relativeTo targetID: String?, before: Bool = false) {
-        if payload.projectPath == destination.projectURL?.path {
-            if let targetID { destination.reorderSidebarEntry(payload.entryID, relativeTo: targetID, before: before) }
-            else { destination.moveSidebarEntryToEnd(payload.entryID) }
+    private func sessionDrag(from row: SidebarDropRow) -> some Gesture {
+        // Let the session and Worktree buttons handle clicks until the pointer actually moves.
+        DragGesture(minimumDistance: 5, coordinateSpace: .named(SidebarDragLayout.space))
+            .updating($drag) { value, state, _ in
+                let next = dragLayout.drag(from: row, at: value.location)
+                if state != next { state = next }
+            }
+            .onEnded { value in
+                applySidebarDrop(dragLayout.drag(from: row, at: value.location))
+            }
+    }
+
+    private func applySidebarDrop(_ drag: SidebarDrag) {
+        guard let entryID = drag.source.sessionID, let target = drag.target,
+              let source = shelf.projects.first(where: { ObjectIdentifier($0) == drag.source.project }),
+              let destination = shelf.projects.first(where: { ObjectIdentifier($0) == target.project }),
+              let projectPath = source.projectURL?.path else { return }
+        if source === destination {
+            if let targetID = target.sessionID { destination.reorderSidebarEntry(entryID, relativeTo: targetID, before: drag.before) }
+            else { destination.moveSidebarEntryToEnd(entryID) }
             return
         }
-        guard shelf.moveSavedThread(payload.entryID, fromProjectPath: payload.projectPath,
-                                    to: destination, relativeTo: targetID, before: before) else {
-            let source = shelf.projects.first { $0.projectURL?.path == payload.projectPath }
-            let entry = source?.sidebarEntries?.first { $0.id == payload.entryID }
+        guard shelf.moveSavedThread(entryID, fromProjectPath: projectPath,
+                                    to: destination, relativeTo: target.sessionID, before: drag.before) else {
+            let entry = source.sidebarEntries?.first { $0.id == entryID }
             let message: String
             if let entry, case .live = entry {
                 message = "正在运行的会话暂不能移动到其他项目"
@@ -463,96 +519,40 @@ struct OneSidebar: View {
 
 }
 
-private struct SidebarDragPayload: Codable {
-    static let type = UTType(exportedAs: "com.nullwave.sidebar-entry")
+private struct SidebarDropRow: Hashable {
+    let project: ObjectIdentifier
+    let sessionID: String? // A project header appends to the end of its list.
+}
 
-    let projectPath: String
-    let entryID: String
+private struct SidebarDrag: Equatable {
+    let source: SidebarDropRow
+    let target: SidebarDropRow?
+    let before: Bool
+}
 
-    static func provider(_ payload: SidebarDragPayload) -> NSItemProvider {
-        let provider = NSItemProvider()
-        guard let data = try? JSONEncoder().encode(payload) else { return provider }
-        provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .ownProcess) { completion in
-            completion(data, nil)
-            return nil
+// Only mounted rows participate. Scrolling updates hit testing without invalidating the sidebar.
+private final class SidebarDragLayout {
+    static let space = "sidebarSessions"
+    var viewport = CGRect.zero
+    var frames: [SidebarDropRow: CGRect] = [:]
+
+    func drag(from source: SidebarDropRow, at point: CGPoint) -> SidebarDrag {
+        // Include half of the 2 pt row spacing so dropping on the insertion line works.
+        guard viewport.contains(point),
+              let (row, frame) = frames.first(where: { $0.value.insetBy(dx: 0, dy: -1).contains(point) }),
+              row != source else {
+            return SidebarDrag(source: source, target: nil, before: false)
         }
-        return provider
-    }
-
-    static func load(from provider: NSItemProvider, completion: @escaping (SidebarDragPayload?) -> Void) {
-        provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
-            let payload = data.flatMap { try? JSONDecoder().decode(SidebarDragPayload.self, from: $0) }
-            DispatchQueue.main.async { completion(payload) }
-        }
+        return SidebarDrag(source: source, target: row, before: point.y < frame.midY)
     }
 }
 
-private struct SidebarSessionDropDelegate: DropDelegate {
-    let targetID: String
-    let rowHeight: CGFloat
-    @Binding var dropTargetID: String?
-    let perform: (SidebarDragPayload, Bool) -> Void
-    let onInvalidPayload: () -> Void
-
-    func validateDrop(info: DropInfo) -> Bool {
-        info.hasItemsConforming(to: [SidebarDragPayload.type])
-    }
-
-    func dropEntered(info: DropInfo) {
-        dropTargetID = targetID
-    }
-
-    func dropExited(info: DropInfo) {
-        if dropTargetID == targetID { dropTargetID = nil }
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        guard let provider = info.itemProviders(for: [SidebarDragPayload.type]).first else { return false }
-        let before = info.location.y < rowHeight / 2
-        SidebarDragPayload.load(from: provider) { payload in
-            if let payload {
-                perform(payload, before)
-            } else { onInvalidPayload() }
-            if dropTargetID == targetID { dropTargetID = nil }
+private extension View {
+    func sidebarDropRow(_ row: SidebarDropRow, in layout: SidebarDragLayout) -> some View {
+        onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(SidebarDragLayout.space)) }) { frame in
+            layout.frames[row] = frame
         }
-        return true
-    }
-}
-
-private struct SidebarProjectDropDelegate: DropDelegate {
-    let projectPath: String
-    @Binding var dropTargetPath: String?
-    let perform: (SidebarDragPayload) -> Void
-    let onInvalidPayload: () -> Void
-
-    func validateDrop(info: DropInfo) -> Bool {
-        info.hasItemsConforming(to: [SidebarDragPayload.type])
-    }
-
-    func dropEntered(info: DropInfo) {
-        dropTargetPath = projectPath
-    }
-
-    func dropExited(info: DropInfo) {
-        if dropTargetPath == projectPath { dropTargetPath = nil }
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        guard let provider = info.itemProviders(for: [SidebarDragPayload.type]).first else { return false }
-        SidebarDragPayload.load(from: provider) { payload in
-            if let payload { perform(payload) }
-            else { onInvalidPayload() }
-            if dropTargetPath == projectPath { dropTargetPath = nil }
-        }
-        return true
+        .onDisappear { layout.frames[row] = nil }
     }
 }
 
@@ -565,8 +565,9 @@ private struct SidebarSessionItem: Identifiable {
     let model: String
     let date: Date?
     let state: String
-    let statusLabel: String?
     let attention: WorkspaceAttention?
+    let unreadCompletion: Bool
+    let completed: Bool
     let phase: SessionPhase
     let statusColor: Color
     let selected: Bool
@@ -586,8 +587,9 @@ private struct SidebarSessionLabel: View, Equatable {
             && lhs.item.date == rhs.item.date
             && lhs.item.phase == rhs.item.phase
             && lhs.item.attention == rhs.item.attention
+            && lhs.item.unreadCompletion == rhs.item.unreadCompletion
+            && lhs.item.completed == rhs.item.completed
             && lhs.item.state == rhs.item.state
-            && lhs.item.statusLabel == rhs.item.statusLabel
             && lhs.item.statusColor == rhs.item.statusColor
             && lhs.item.selected == rhs.item.selected
             && lhs.scale == rhs.scale
@@ -597,7 +599,9 @@ private struct SidebarSessionLabel: View, Equatable {
     var body: some View {
         HStack(spacing: 9) {
             SidebarToolGlyph(tool: item.tool, presentation: item.presentation, phase: item.phase,
-                             state: item.state, attention: item.attention,
+                             attention: item.attention,
+                             unreadCompletion: item.unreadCompletion,
+                             completed: item.completed,
                              statusColor: item.statusColor, scale: scale)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
@@ -605,15 +609,6 @@ private struct SidebarSessionLabel: View, Equatable {
                         .font(.system(size: 12 * scale, weight: item.selected ? .semibold : .regular))
                         .lineLimit(1)
                     Spacer(minLength: 2)
-                    if let status = item.statusLabel {
-                        Text(status)
-                            .font(.system(size: 8 * scale, weight: .medium))
-                            .foregroundStyle(item.attention != nil || item.phase == .failed ? NWInk.amber : item.statusColor)
-                            .padding(.horizontal, 4 * scale).padding(.vertical, 2 * scale)
-                            .background((item.attention != nil || item.phase == .failed ? NWInk.amber : item.statusColor).opacity(0.12),
-                                        in: RoundedRectangle(cornerRadius: 4 * scale))
-                            .lineLimit(1).fixedSize()
-                    }
                     if showsDate, let date = item.date {
                         RelativeMinuteText(date: date)
                             .font(NWInk.mono(8 * scale))
@@ -626,7 +621,7 @@ private struct SidebarSessionLabel: View, Equatable {
             }
             Spacer(minLength: 2)
         }
-        .padding(.leading, 27 * scale)
+        .padding(.leading, 7 * scale)
         .padding(.trailing, 8)
         .frame(height: 43 * scale)
         .contentShape(RoundedRectangle(cornerRadius: 7))
@@ -637,59 +632,73 @@ private struct SidebarToolGlyph: View {
     let tool: WorkbenchTool
     let presentation: CodexPresentation?
     let phase: SessionPhase
-    let state: String
     let attention: WorkspaceAttention?
+    let unreadCompletion: Bool
+    let completed: Bool
     let statusColor: Color
     let scale: CGFloat
 
     var body: some View {
         let terminal = presentation == .cli
-        let completed = state.localizedCaseInsensitiveContains("已完成")
-            || state.localizedCaseInsensitiveContains("completed")
-            || state.localizedCaseInsensitiveContains("exited")
-        ZStack(alignment: .bottomTrailing) {
+        HStack(spacing: 3 * scale) {
+            statusMark
+                .frame(width: 12 * scale, height: 16 * scale)
             OneToolGlyph(tool: tool, size: (terminal ? 13 : 17) * scale, tint: presentation?.tint)
-                .frame(width: 19 * scale, height: 19 * scale)
+                .frame(width: 18 * scale, height: 19 * scale)
                 .overlay {
                     if terminal {
                         RoundedRectangle(cornerRadius: 3 * scale)
                             .strokeBorder(CodexPresentation.cli.tint, lineWidth: scale)
                     }
                 }
-            if let attention {
-                Image(systemName: attention == .approval ? "hand.raised.fill" : "questionmark.bubble.fill")
-                    .font(.system(size: 9 * scale, weight: .bold))
-                    .foregroundStyle(NWInk.amber).padding(1 * scale)
-                    .background(NWInk.base, in: Circle())
-            } else if phase == .readOnly {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 7 * scale, weight: .bold))
-                    .foregroundStyle(NWInk.muted)
-                    .padding(1 * scale).background(NWInk.base, in: Circle())
-            } else if completed {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 9 * scale, weight: .semibold))
-                    .foregroundStyle(NWInk.green).background(NWInk.base, in: Circle())
-            } else if phase == .running {
-                SessionStatusMark(phase: phase, tint: statusColor, dotSize: 4)
-                    .scaleEffect(0.72, anchor: .bottomTrailing)
-                    .background(NWInk.base, in: Circle())
-            } else if phase == .failed || phase == .waiting {
-                Circle().fill(statusColor).frame(width: 6 * scale, height: 6 * scale)
-                    .overlay(Circle().strokeBorder(NWInk.base, lineWidth: 1.5 * scale))
-            }
         }
-        .frame(width: 22 * scale, height: 21 * scale)
-        .accessibilityLabel(statusAccessibilityLabel(completed: completed))
+        .frame(width: 34 * scale, height: 21 * scale, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(statusAccessibilityLabel)
     }
 
-    private func statusAccessibilityLabel(completed: Bool) -> String {
+    @ViewBuilder private var statusMark: some View {
+        if let attention {
+            Image(systemName: attention == .approval ? "hand.raised.fill" : "questionmark.bubble.fill")
+                .font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(NWInk.amber)
+        } else if phase == .running {
+            SessionStatusMark(phase: phase, tint: statusColor, dotSize: 4 * scale)
+                .scaleEffect(0.9, anchor: .center)
+        } else if completed || unreadCompletion {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(NWInk.green)
+        } else if phase == .waiting {
+            Image(systemName: "ellipsis.circle.fill")
+                .font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(NWInk.amber)
+        } else if phase == .failed {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(NWInk.amber)
+        } else if phase == .readOnly {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 9 * scale, weight: .semibold)).foregroundStyle(NWInk.muted)
+        } else if phase == .connecting {
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(NWInk.cyan)
+        } else if phase == .idle {
+            Image(systemName: "clock")
+                .font(.system(size: 10 * scale, weight: .medium)).foregroundStyle(NWInk.muted)
+        } else if phase == .ready {
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(statusColor)
+        } else {
+            Circle().fill(statusColor.opacity(0.85)).frame(width: 7 * scale, height: 7 * scale)
+        }
+    }
+
+    private var statusAccessibilityLabel: String {
         if let attention { return attention == .approval ? "需要审批" : "需要回答" }
-        if phase == .readOnly { return "只读" }
         if phase == .running { return "运行中" }
-        if completed { return "已完成" }
+        if completed || unreadCompletion { return "已完成" }
         if phase == .waiting { return "等待中" }
         if phase == .failed { return "出错" }
+        if phase == .readOnly { return "只读" }
+        if phase == .connecting { return "连接中" }
+        if phase == .idle { return "历史会话" }
         return "就绪"
     }
 }
@@ -709,121 +718,199 @@ private struct SidebarSessionDetails: View {
     }
 }
 
-private struct InsightDock: View {
-    let overviewOpen: Bool
-    let usageOpen: Bool
-    let onOverview: (CGPoint) -> Void
-    let onUsage: (CGPoint) -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage("oneStill") private var still = false
+private struct SidebarProjectStatus: View {
+    @ObservedObject var shelf: ProjectShelf
+    @ObservedObject var workspace: Workspace
 
-    var body: some View {
-        HStack(spacing: 17) {
-            insightButton(symbol: "square.3.layers.3d", label: "会话总览  ⇧⌘M", active: overviewOpen, action: onOverview)
-            insightButton(symbol: "chart.xyaxis.line", label: "用量分析  ⇧⌘U", active: usageOpen, action: onUsage)
-        }
-        .padding(.horizontal, 15).padding(.vertical, 11)
-        .frame(maxWidth: .infinity, minHeight: 78, alignment: .center)
-        .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(NWInk.panel.opacity(0.84))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(NWInk.edge.opacity(0.9)))
-        )
+    private var attentionCount: Int { workspace.slots.filter { $0.attention != nil }.count }
+    private var failedCount: Int { workspace.slots.filter { $0.phase == .failed }.count }
+    private var completedCount: Int {
+        workspace.slots.filter { shelf.isCompletionUnread($0, in: workspace) }.count
     }
 
-    private func insightButton(symbol: String, label: String, active: Bool,
-                               action: @escaping (CGPoint) -> Void) -> some View {
-        GeometryReader { proxy in
-            Button {
-                let frame = proxy.frame(in: .named("oneDesktop"))
-                action(CGPoint(x: frame.midX, y: frame.midY))
-            } label: {
-                Image(systemName: symbol)
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 50, height: 50)
-                    .foregroundStyle(active ? NWInk.base : NWInk.text)
-                    .background(active ? NWInk.green : NWInk.raised, in: Circle())
-                    .overlay {
-                        InsightRing(width: active ? 1.4 : 0.85, rotates: !reduceMotion && !still)
-                            .allowsHitTesting(false).accessibilityHidden(true)
-                    }
-                    .shadow(color: active ? NWInk.green.opacity(0.36) : NWInk.cyan.opacity(0.12),
-                            radius: active ? 9 : 4)
-                    .contentShape(Circle())
-            }
+    var body: some View {
+        HStack(spacing: 5) {
+            statusCount(attentionCount, symbol: "hand.raised.fill", tint: NWInk.amber, label: "待处理")
+            statusCount(failedCount, symbol: "exclamationmark.triangle.fill", tint: NWInk.amber, label: "出错")
+            statusCount(completedCount, symbol: "checkmark.circle.fill", tint: NWInk.emerald, label: "新完成")
         }
-        .frame(width: 50, height: 50)
-        .shadow(color: active ? NWInk.green.opacity(0.24) : NWInk.cyan.opacity(0.10), radius: active ? 11 : 5)
-        .buttonStyle(StationInteraction(tint: active ? NWInk.green : NWInk.cyan, radius: 25))
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(active ? .isSelected : [])
-        .help(label)
+        .accessibilityElement(children: .combine)
+        .accessibilityHidden(attentionCount + failedCount + completedCount == 0)
+    }
+
+    @ViewBuilder private func statusCount(_ count: Int, symbol: String, tint: Color, label: String) -> some View {
+        if count > 0 {
+            HStack(spacing: 2) {
+                Image(systemName: symbol).font(.system(size: 8, weight: .semibold))
+                Text(String(min(99, count))).font(NWInk.mono(8, .bold)).monospacedDigit()
+            }
+            .foregroundStyle(tint)
+            .accessibilityLabel("\(count) 个\(label)会话")
+        }
     }
 }
 
-/// Composite the orbit independently of SwiftUI session layout.
-private struct InsightRing: NSViewRepresentable {
-    let width: CGFloat
-    let rotates: Bool
+private struct SidebarInsightButton: View {
+    let symbol: String
+    let title: String
+    let shortcut: String
+    let tint: Color
+    let active: Bool
+    let compact: Bool
+    let action: (CGPoint) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("oneStill") private var still = false
+    @State private var hovered = false
 
-    final class RingView: NSView {
-        private let gradient = CAGradientLayer()
-        private let outline = CAShapeLayer()
-        var rotates = false { didSet { updateMotion() } }
-        var strokeWidth: CGFloat = 1 {
-            didSet { if oldValue != strokeWidth { needsLayout = true } }
-        }
-
-        override init(frame: NSRect) {
-            super.init(frame: frame)
-            wantsLayer = true
-            gradient.type = .conic
-            gradient.colors = [NWInk.green, NWInk.cyan, NWInk.green].map { NSColor($0).cgColor }
-            gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
-            gradient.endPoint = CGPoint(x: 1, y: 0.5)
-            outline.fillColor = nil
-            outline.strokeColor = NSColor.white.cgColor
-            gradient.mask = outline
-            layer?.addSublayer(gradient)
-        }
-        required init?(coder: NSCoder) { nil }
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            updateMotion()
-        }
-        override func layout() {
-            super.layout()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            gradient.bounds = CGRect(origin: .zero, size: bounds.size)
-            gradient.position = CGPoint(x: bounds.midX, y: bounds.midY)
-            outline.frame = gradient.bounds
-            outline.contentsScale = window?.backingScaleFactor ?? 2
-            outline.lineWidth = strokeWidth
-            outline.path = CGPath(ellipseIn: gradient.bounds.insetBy(dx: strokeWidth / 2, dy: strokeWidth / 2), transform: nil)
-            CATransaction.commit()
-        }
-        private func updateMotion() {
-            if rotates && window != nil {
-                guard gradient.animation(forKey: "orbit") == nil else { return }
-                let orbit = CABasicAnimation(keyPath: "transform.rotation.z")
-                orbit.fromValue = 0
-                orbit.toValue = 2 * Double.pi
-                orbit.duration = 9
-                orbit.repeatCount = .infinity
-                gradient.add(orbit, forKey: "orbit")
-            } else {
-                gradient.removeAnimation(forKey: "orbit")
+    var body: some View {
+        let diameter: CGFloat = compact ? 50 : 64
+        let lit = active || hovered
+        let motion = still || reduceMotion
+        GeometryReader { proxy in
+            Button {
+                let frame = proxy.frame(in: .named("oneDesktop"))
+                action(CGPoint(x: frame.midX, y: frame.minY + diameter / 2))
+            } label: {
+                ZStack {
+                    Circle().fill(LinearGradient(colors: [tint.opacity(lit ? 0.3 : 0.13), NWInk.raised, NWInk.base],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .overlay(Circle().strokeBorder(tint.opacity(lit ? 0.72 : 0.34), lineWidth: 1))
+                        .padding(5)
+                    Circle().strokeBorder(
+                        AngularGradient(colors: [tint, tint.opacity(0.08), tint.opacity(0.18), tint,
+                                                 tint.opacity(0.05), tint.opacity(0.12), tint], center: .center),
+                        lineWidth: lit ? 2 : 1.3
+                    )
+                    Circle().inset(by: 2).strokeBorder(NWInk.specular.opacity(lit ? 0.8 : 0.48), lineWidth: 0.6)
+                    VStack(spacing: 2) {
+                        Image(systemName: symbol).font(.system(size: compact ? 12 : 15, weight: .medium))
+                            .foregroundStyle(tint)
+                        Text(title == "会话总览" ? "总览" : "用量")
+                            .font(.system(size: compact ? 10 : 12, weight: .semibold))
+                            .foregroundStyle(lit ? tint : NWInk.text)
+                    }
+                }
+                .frame(width: diameter, height: diameter)
+                .scaleEffect(lit && !motion ? 1.045 : 1)
+                .shadow(color: tint.opacity(lit ? 0.2 : 0.06), radius: lit ? 10 : 4, y: 2)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .animation(motion ? nil : .easeOut(duration: 0.18), value: hovered)
+            .accessibilityLabel(title + "，" + shortcut)
+            .accessibilityIdentifier(title == "会话总览" ? "sidebar-insight-overview" : "sidebar-insight-usage")
+            .accessibilityAddTraits(active ? .isSelected : [])
+            .help(title + "  " + shortcut)
         }
+        .frame(height: diameter + 2)
+    }
+}
+
+struct SessionExecutionSignal: View {
+    let runningCount: Int
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("oneStill") private var still = false
+    @State private var windowVisible = false
+
+    private var animating: Bool {
+        runningCount > 0 && windowVisible && !reduceMotion && !still
     }
 
-    func makeNSView(context: Context) -> RingView { RingView(frame: .zero) }
-    func updateNSView(_ view: RingView, context: Context) {
-        view.strokeWidth = width
-        view.rotates = rotates
+    var body: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle().fill(runningCount > 0 ? NWInk.green.opacity(0.13) : NWInk.raised)
+                    .frame(width: 29, height: 29)
+                Circle().strokeBorder(runningCount > 0 ? NWInk.green.opacity(0.66) : NWInk.edge,
+                                      lineWidth: 1.1).frame(width: 29, height: 29)
+                if runningCount > 0 {
+                    Text(String(format: "%02d", min(99, runningCount)))
+                        .font(NWInk.mono(8, .bold)).monospacedDigit()
+                        .foregroundStyle(NWInk.green)
+                        .accessibilityHidden(true)
+                } else {
+                    Circle().fill(NWInk.muted).frame(width: 4, height: 4)
+                }
+            }
+            .frame(width: 30)
+            SessionActivitySignal(active: runningCount > 0, animating: animating,
+                                  tint: NWInk.green, muted: NWInk.muted)
+                .frame(maxWidth: .infinity).frame(height: 34)
+                .clipShape(Capsule())
+                .padding(.horizontal, 8)
+                .background {
+                    Capsule().fill(LinearGradient(colors: [NWInk.base, NWInk.raised.opacity(0.94), NWInk.base],
+                                                   startPoint: .top, endPoint: .bottom))
+                    Capsule().strokeBorder(NWInk.edge.opacity(0.92), lineWidth: 1)
+                        .overlay(alignment: .top) {
+                            Capsule().fill(NWInk.specular.opacity(0.25)).frame(height: 0.8)
+                                .padding(.horizontal, 13).padding(.top, 1)
+                        }
+                }
+                .shadow(color: animating ? NWInk.green.opacity(0.21) : .black.opacity(0.14), radius: 7, y: 2)
+        }
+        .frame(maxWidth: .infinity).frame(height: 46)
+        .padding(.horizontal, 12).padding(.vertical, 2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("会话执行状态")
+        .accessibilityIdentifier("sidebar-execution-signal")
+        .accessibilityValue(runningCount > 0 ? "\(runningCount) 个会话正在执行" : "当前没有会话执行")
+        .background { BackdropWindowObserver { windowVisible = $0 }.frame(width: 0, height: 0) }
+    }
+
+}
+
+private struct SidebarFooterButton: View {
+    let symbol: String
+    let title: String
+    let compactTitle: String
+    let shortcut: String
+    let count: Int
+    let countLabel: String
+    var attentionCount = 0
+    let tint: Color
+    let active: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ViewThatFits(in: .horizontal) {
+                label(title, showCount: true)
+                label(compactTitle, showCount: true)
+                label(compactTitle, showCount: false)
+            }
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .background(LinearGradient(colors: [tint.opacity(active ? 0.2 : 0.085), NWInk.raised],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing), in: Capsule())
+            .overlay(Capsule().strokeBorder(tint.opacity(active ? 0.7 : 0.25), lineWidth: 0.8))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(StationInteraction(tint: tint, radius: 20))
+        .accessibilityLabel(title + "，" + shortcut)
+        .accessibilityValue("\(count) 个\(countLabel)" + (attentionCount > 0 ? "，\(attentionCount) 个需要处理" : ""))
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .help("\(title) · \(shortcut) · \(count) 个\(countLabel)")
+    }
+
+    private func label(_ text: String, showCount: Bool) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol).foregroundStyle(tint)
+            Text(text).foregroundStyle(active ? tint : NWInk.text)
+            if showCount && count > 0 {
+                Text(String(count)).font(NWInk.mono(10, .bold)).foregroundStyle(tint)
+            }
+            if attentionCount > 0 {
+                Text(String(min(99, attentionCount))).font(NWInk.mono(9, .bold))
+                    .foregroundStyle(NWInk.base)
+                    .padding(.horizontal, 4).frame(minWidth: 15, minHeight: 15)
+                    .background(NWInk.amber, in: Circle())
+            }
+        }
+        .font(.system(size: 11, weight: .semibold))
+        .padding(.horizontal, 9).fixedSize()
     }
 }
 

@@ -14,6 +14,7 @@ struct SessionContextMenu: View {
     let target: TargetSessionMenu
     let select: (SessionMenuChoice) -> Void
     let dismiss: () -> Void
+    @AppStorage(AgentDisplayPreferences.storageKey) private var visibleAgentIDs = AgentDisplayPreferences.defaultValue
     @State private var reviews = false
     @State private var hovering: String?
     private var ink: Color { NWInk.text }
@@ -29,15 +30,20 @@ struct SessionContextMenu: View {
 
     private var hasID: Bool {
         switch target.entry {
-        case .live: return slot?.conversationID != nil
+        case .live: return slot != nil
         case .saved: return true
         }
+    }
+
+    private var sessionIDLabel: String {
+        if case .live = target.entry, slot?.conversationID == nil { return "复制 Nullwave 会话 ID" }
+        return "复制 Session ID"
     }
 
     var body: some View {
         GeometryReader { bounds in
             let width: CGFloat = 216
-            let height: CGFloat = (hasID ? 228 : 194) + (slot?.terminal != nil ? 32 : 0)
+            let height: CGFloat = (hasID ? 248 : 216) + (slot?.terminal != nil ? 32 : 0)
             let x = min(max(6, target.point.x), bounds.size.width - width - 6)
             let y = min(max(6, target.point.y), bounds.size.height - height - 6)
             ZStack(alignment: .topLeading) {
@@ -45,7 +51,7 @@ struct SessionContextMenu: View {
                 VStack(spacing: 0) {
                     row("重命名", "pencil") { select(.rename) }
                     row("提示词足迹", "clock.arrow.circlepath") { select(.prompts) }
-                    if hasID { row("复制 Session ID", "square.on.square") { select(.sessionID) } }
+                    if hasID { row(sessionIDLabel, "square.on.square") { select(.sessionID) } }
                     separator
                     row("发起审查", "sparkles", submenu: true) { reviews = true }
                     row("交接至新会话…", "return") { select(.handoff) }
@@ -61,23 +67,32 @@ struct SessionContextMenu: View {
                     let subWidth: CGFloat = 190
                     let subX = x + width + subWidth < bounds.size.width - 5 ? x + width - 1 : x - subWidth + 1
                     let otherReviewTools = [WorkbenchTool.claude, .antigravity, .kimi, .grok, .cursor, .codebuddy]
-                    let subHeight = CGFloat((otherReviewTools.count + 2) * 32 + 10)
+                        .filter { AgentDisplayPreferences.isVisible($0, in: visibleAgentIDs) }
+                    let showCodex = AgentDisplayPreferences.isVisible(.codex, in: visibleAgentIDs)
+                    let hasReviewTools = showCodex || !otherReviewTools.isEmpty
+                    let subHeight = CGFloat(max(1, otherReviewTools.count + (showCodex ? 2 : 0)) * 32 + 10)
                     let subY = max(4, min(y + (hasID ? 110 : 76), bounds.size.height - subHeight - 4))
                     VStack(spacing: 0) {
-                        reviewToolButton(.codex)
-                        Button { select(.reviewCodexCLI) } label: {
-                            HStack {
-                                OneToolGlyph(tool: .codex, size: 16, tint: CodexPresentation.cli.tint)
-                                Text(CodexPresentation.cli.label)
-                                Spacer()
-                                if !WorkbenchTool.codex.isAvailable { Text("未安装").font(.caption2).foregroundStyle(.secondary) }
-                            }.font(.system(size: 13)).padding(.horizontal, 9).frame(height: 32)
-                                .background(hovering == "codexCLI" ? blue.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 5))
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain).disabled(!WorkbenchTool.codex.isAvailable)
-                            .accessibilityLabel("用 Codex CLI 审查")
-                            .onHover { if $0 { hovering = "codexCLI" } }
+                        if showCodex {
+                            reviewToolButton(.codex)
+                            Button { select(.reviewCodexCLI) } label: {
+                                HStack {
+                                    OneToolGlyph(tool: .codex, size: 16, tint: CodexPresentation.cli.tint)
+                                    Text(CodexPresentation.cli.label)
+                                    Spacer()
+                                    if !WorkbenchTool.codex.isAvailable { Text("未安装").font(.caption2).foregroundStyle(.secondary) }
+                                }.font(.system(size: 13)).padding(.horizontal, 9).frame(height: 32)
+                                    .background(hovering == "codexCLI" ? blue.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.plain).disabled(!WorkbenchTool.codex.isAvailable)
+                                .accessibilityLabel("用 Codex CLI 审查")
+                                .onHover { if $0 { hovering = "codexCLI" } }
+                        }
                         ForEach(otherReviewTools) { tool in reviewToolButton(tool) }
+                        if !hasReviewTools {
+                            Text("没有显示中的 Agent").font(.system(size: 11)).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity).frame(height: 32)
+                        }
                     }.padding(5).frame(width: subWidth).background(menuSurface).offset(x: max(4, subX), y: subY)
                 }
             }
@@ -132,6 +147,7 @@ struct HandoffSheet: View {
     let slotID: UUID
     let start: (WorkbenchTool, String) -> Void
     let close: () -> Void
+    @AppStorage(AgentDisplayPreferences.storageKey) private var visibleAgentIDs = AgentDisplayPreferences.defaultValue
     @State private var tool = WorkbenchTool.codex
     @State private var brief = ""
     @State private var edited = false
@@ -146,6 +162,9 @@ struct HandoffSheet: View {
     }
 
     private var source: WorkspaceSlot? { workspace.slots.first { $0.id == slotID } }
+    private var visibleAgentTools: [WorkbenchTool] {
+        AgentDisplayPreferences.visibleTools(in: visibleAgentIDs)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
@@ -159,11 +178,15 @@ struct HandoffSheet: View {
                     .foregroundStyle(.secondary).lineLimit(1)
                 HStack {
                     Text("接手工具")
-                    Picker("接手工具", selection: $tool) {
-                        ForEach(OneAgentWheel.tools.filter { $0 != .shell }) { candidate in
-                            Text(candidate.title + (candidate.isAvailable ? "" : " · 未安装")).tag(candidate).disabled(!candidate.isAvailable)
-                        }
-                    }.labelsHidden().frame(maxWidth: 175)
+                    if visibleAgentTools.isEmpty {
+                        Text("没有显示中的 Agent").font(.system(size: 11)).foregroundStyle(.secondary)
+                    } else {
+                        Picker("接手工具", selection: $tool) {
+                            ForEach(visibleAgentTools) { candidate in
+                                Text(candidate.title + (candidate.isAvailable ? "" : " · 未安装")).tag(candidate).disabled(!candidate.isAvailable)
+                            }
+                        }.labelsHidden().frame(maxWidth: 175)
+                    }
                 }
                 Text("交接内容").fontWeight(.medium)
                 TextEditor(text: Binding(get: { brief }, set: { brief = $0; edited = true }))
@@ -175,19 +198,33 @@ struct HandoffSheet: View {
                     Button("取消", action: close).keyboardShortcut(.cancelAction)
                     Button("创建并交接") { start(tool, brief) }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !tool.isAvailable || (tool == .codex && !workspace.canOpenThread))
+                        .disabled(visibleAgentTools.isEmpty || !visibleAgentTools.contains(tool)
+                                  || brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  || !tool.isAvailable || (tool == .codex && !workspace.canOpenThread))
                 }
             }
         }.padding(19).frame(maxWidth: 570, maxHeight: 450)
             .background(OneStyle.ink(0x181825), in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.14)))
-            .onAppear { update() }
+            .onAppear {
+                update()
+                synchronizeVisibleTool()
+            }
             .onChange(of: source?.messages.last?.text) { _ in update() }
+            .onChange(of: visibleAgentIDs) { _ in
+                synchronizeVisibleTool()
+            }
             .onChange(of: source?.terminal?.preview) { _ in update() }
     }
 
     private func update() {
         if !edited, let source { brief = Self.brief(for: source, directory: workspace.projectURL) }
+    }
+
+    private func synchronizeVisibleTool() {
+        guard !AgentDisplayPreferences.isVisible(tool, in: visibleAgentIDs),
+              let first = AgentDisplayPreferences.visibleTools(in: visibleAgentIDs).first else { return }
+        tool = first
     }
 
     static func brief(for source: WorkspaceSlot, directory: URL?) -> String {

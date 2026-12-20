@@ -98,11 +98,16 @@ struct OneAgentWheel: View {
     var keyboardEnabled = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("oneStill") private var still = false
-    @State private var selected = 0
+    @AppStorage(AgentDisplayPreferences.storageKey) private var visibleAgentIDs = AgentDisplayPreferences.defaultValue
+    @State private var selectedTool = WorkbenchTool.shell
     @State private var appeared = false
 
     private static let diameter: CGFloat = 310
     private static let footer: CGFloat = 34
+
+    private var visibleTools: [WorkbenchTool] {
+        Self.tools.filter { $0 == .shell || AgentDisplayPreferences.isVisible($0, in: visibleAgentIDs) }
+    }
 
     /// Keep the complete dial and its shortcut bar inside the active window.
     static func fittedCenter(_ origin: CGPoint, in size: CGSize) -> CGPoint {
@@ -120,11 +125,15 @@ struct OneAgentWheel: View {
         let y = point.y - Self.diameter / 2
         guard (55...143).contains(hypot(x, y)) else { return nil }
         let radians = atan2(y, x) + CGFloat.pi / 2
-        let step = 2 * CGFloat.pi / CGFloat(Self.tools.count)
-        return (Int((radians / step).rounded()) + Self.tools.count) % Self.tools.count
+        let count = visibleTools.count
+        let step = 2 * CGFloat.pi / CGFloat(count)
+        return (Int((radians / step).rounded()) + count) % count
     }
 
-    private var active: WorkbenchTool { Self.tools[selected] }
+    private var active: WorkbenchTool {
+        visibleTools.first(where: { $0 == selectedTool }) ?? visibleTools.first ?? .shell
+    }
+    private var selectedIndex: Int { visibleTools.firstIndex(of: active) ?? 0 }
     private func title(for tool: WorkbenchTool) -> String {
         tool == .codex ? CodexPresentation.cli.label : tool.title
     }
@@ -141,7 +150,7 @@ struct OneAgentWheel: View {
                 VStack(spacing: 0) {
                     ZStack {
                         dialFace
-                        ForEach(Array(Self.tools.enumerated()), id: \.element.id) { index, tool in
+                        ForEach(Array(visibleTools.enumerated()), id: \.element.id) { index, tool in
                             sector(index, tool: tool)
                         }
                         hub
@@ -152,7 +161,7 @@ struct OneAgentWheel: View {
                             }
                         }
                     HStack(spacing: 9) {
-                        Text("1–8 直达")
+                        Text("1–\(visibleTools.count) 直达")
                         Rectangle().fill(NWInk.edge).frame(width: 1, height: 10)
                         Text("← → 选择 · ↵ 启动")
                         Button(action: onClose) { Text("Esc 关闭") }
@@ -170,6 +179,9 @@ struct OneAgentWheel: View {
             }
         }
         .onAppear { withAnimation(motion) { appeared = true } }
+        .onChange(of: visibleTools) { tools in
+            if !tools.contains(selectedTool), let first = tools.first { selectedTool = first }
+        }
         .background(WindowMenuKeyboard(enabled: keyboardEnabled, handle: key))
     }
 
@@ -177,33 +189,36 @@ struct OneAgentWheel: View {
         ZStack {
             Circle()
                 .fill(RadialGradient(colors: [NWInk.raised, NWInk.panel, NWInk.base],
-                                     center: .center, startRadius: 28, endRadius: Self.diameter / 2))
-                .overlay(Circle().strokeBorder(NWInk.text.opacity(0.28)))
-                .shadow(color: .black.opacity(0.7), radius: 15, y: 6)
+                                     center: .center, startRadius: 24, endRadius: Self.diameter / 2))
+                .overlay(Circle().strokeBorder(NWInk.edge.opacity(0.95), lineWidth: 1.1))
+                .overlay(Circle().inset(by: 1).strokeBorder(NWInk.specular, lineWidth: 0.7))
+                .shadow(color: .black.opacity(0.75), radius: 22, y: 10)
             Canvas { ctx, size in
                 let mid = CGPoint(x: size.width / 2, y: size.height / 2)
                 let edge = size.width / 2 - 4
+                let innerRing = Path(ellipseIn: CGRect(x: mid.x - 54, y: mid.y - 54, width: 108, height: 108))
+                ctx.stroke(innerRing, with: .color(NWInk.cyan.opacity(0.24)), lineWidth: 0.75)
                 for step in 0..<96 {
                     let theta = CGFloat(step) * .pi / 48 - .pi / 2
                     let isIndex = step.isMultiple(of: 16)
-                    let radius = edge - (isIndex ? 6 : 2.8)
+                    let radius = edge - (isIndex ? 7 : 3)
                     var mark = Path()
                     mark.move(to: CGPoint(x: mid.x + edge * cos(theta), y: mid.y + edge * sin(theta)))
                     mark.addLine(to: CGPoint(x: mid.x + radius * cos(theta), y: mid.y + radius * sin(theta)))
-                    ctx.stroke(mark, with: .color(isIndex ? NWInk.text : NWInk.muted.opacity(0.44)),
-                               lineWidth: isIndex ? 1.6 : 0.7)
+                    ctx.stroke(mark, with: .color(isIndex ? NWInk.cyan.opacity(0.88) : NWInk.muted.opacity(0.38)),
+                               lineWidth: isIndex ? 1.5 : 0.65)
                 }
             }
         }.accessibilityHidden(true)
     }
 
     private func sector(_ index: Int, tool: WorkbenchTool) -> some View {
-        let highlighted = selected == index
+        let highlighted = selectedTool == tool
         let available = tool.isAvailable
         let title = title(for: tool)
         let tint = tint(for: tool)
-        let segment = DialSector(index: index, count: Self.tools.count, inner: 55, outer: 143)
-        let step = 2 * CGFloat.pi / CGFloat(Self.tools.count)
+        let segment = DialSector(index: index, count: visibleTools.count, inner: 55, outer: 143)
+        let step = 2 * CGFloat.pi / CGFloat(visibleTools.count)
         let bearing = CGFloat(index) * step - .pi / 2
         return Button { onSelect(tool) } label: {
             ZStack {
@@ -212,9 +227,9 @@ struct OneAgentWheel: View {
                                          startPoint: .topLeading, endPoint: .bottomTrailing))
                     .overlay(segment.stroke(tint.opacity(highlighted ? 0.85 : 0.19), lineWidth: highlighted ? 1.2 : 0.7))
                 if highlighted {
-                    DialSector(index: index, count: Self.tools.count, inner: 140, outer: 143).fill(tint)
+                    DialSector(index: index, count: visibleTools.count, inner: 140, outer: 143).fill(tint)
                         .shadow(color: tint.opacity(0.55), radius: 3)
-                    DialSector(index: index, count: Self.tools.count, inner: 53, outer: 55).fill(tint)
+                    DialSector(index: index, count: visibleTools.count, inner: 53, outer: 55).fill(tint)
                     Circle().fill(tint).frame(width: 5, height: 5)
                         .offset(x: 138 * cos(bearing), y: 138 * sin(bearing))
                 }
@@ -260,9 +275,11 @@ struct OneAgentWheel: View {
                     Text("↵ 启动").font(.system(size: 10)).foregroundStyle(hubTint)
                 }
             }.frame(width: 99, height: 99)
-                .background(Circle().fill(RadialGradient(colors: [hubTint.opacity(0.10), NWInk.base],
+                .background(Circle().fill(RadialGradient(colors: [hubTint.opacity(0.22), NWInk.raised, NWInk.base],
                                                          center: .center, startRadius: 0, endRadius: 49)))
-                .overlay(Circle().strokeBorder(hubTint.opacity(0.55)))
+                .overlay(Circle().strokeBorder(hubTint.opacity(0.68), lineWidth: 1.1))
+                .overlay(Circle().inset(by: 1.2).strokeBorder(NWInk.specular, lineWidth: 0.6))
+                .shadow(color: hubTint.opacity(0.22), radius: 10)
                 .contentShape(Circle())
         }.buttonStyle(DialPressStyle(staticMode: reduceMotion || still))
             .disabled(onNewNative == nil && !active.isAvailable)
@@ -271,8 +288,10 @@ struct OneAgentWheel: View {
     }
 
     private func highlight(_ index: Int) {
-        guard index != selected else { return }
-        withAnimation(motion) { selected = index }
+        guard visibleTools.indices.contains(index) else { return }
+        let tool = visibleTools[index]
+        guard tool != selectedTool else { return }
+        withAnimation(motion) { selectedTool = tool }
     }
 
     private func key(_ code: UInt16) -> Bool {
@@ -282,11 +301,12 @@ struct OneAgentWheel: View {
             if active.isAvailable { onSelect(active) }
         case 48, 123, 124, 125, 126:
             let forward = code == 124 || code == 125 || (code == 48 && !NSEvent.modifierFlags.contains(.shift))
-            highlight((selected + (forward ? 1 : Self.tools.count - 1)) % Self.tools.count)
+            let count = visibleTools.count
+            highlight((selectedIndex + (forward ? 1 : count - 1)) % count)
         case 18, 19, 20, 21, 23, 22, 26, 28:
             let digitCodes: [UInt16] = [18, 19, 20, 21, 23, 22, 26, 28]
-            if let index = digitCodes.firstIndex(of: code), index < Self.tools.count {
-                let tool = Self.tools[index]
+            if let index = digitCodes.firstIndex(of: code), index < visibleTools.count {
+                let tool = visibleTools[index]
                 if tool.isAvailable { onSelect(tool) }
                 else { highlight(index) }
             }

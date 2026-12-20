@@ -9,15 +9,15 @@ struct OneBackdrop: View {
     @State private var elapsed: TimeInterval = 0
     @State private var anchor: TimeInterval?
 
-    static let scenes = ["纯净深色", "星轨回廊", "潮汐流线", "轨道环", "霓虹地平线", "流星跃迁", "全息花瓣"]
-    private var activeScene: String { Self.scenes.contains(scene) ? scene : "纯净深色" }
+    static let scenes = ["光学极光", "纯净深色", "星轨回廊", "潮汐流线", "轨道环", "霓虹地平线", "流星跃迁", "全息花瓣"]
+    private var activeScene: String { Self.scenes.contains(scene) ? scene : "光学极光" }
 
-    private var moving: Bool { windowVisible && !reduceMotion && !still && activeScene != "纯净深色" }
+    private var isStaticScene: Bool { activeScene == "纯净深色" || activeScene == "光学极光" }
+    private var moving: Bool { windowVisible && !reduceMotion && !still && !isStaticScene }
     private var fps: Double {
         switch activeScene {
         case "霓虹地平线", "流星跃迁", "全息花瓣": return 14
         case "星轨回廊": return 12
-        case "潮汐流线": return 12
         case "轨道环": return 14
         default: return 10
         }
@@ -25,7 +25,11 @@ struct OneBackdrop: View {
 
     var body: some View {
         ZStack {
-            if activeScene != "纯净深色" {
+            if activeScene == "光学极光" {
+                opticalAurora
+            } else if activeScene == "潮汐流线" {
+                TidalWaveBackdrop(active: moving)
+            } else if activeScene != "纯净深色" {
                 // Removing TimelineView when paused leaves no periodic work in the view.
                 if moving {
                     TimelineView(.periodic(from: .now, by: 1 / fps)) { _ in
@@ -50,6 +54,22 @@ struct OneBackdrop: View {
         .accessibilityHidden(true)
     }
 
+    /// Zero-CPU static optical stage glow aligned with the Obsidian Precision palette.
+    private var opticalAurora: some View {
+        GeometryReader { proxy in
+            let w = max(1, proxy.size.width)
+            let h = max(1, proxy.size.height)
+            ZStack {
+                RadialGradient(colors: [NWInk.cyan.opacity(0.085), NWInk.cyan.opacity(0.025), .clear],
+                               center: UnitPoint(x: 0.58, y: -0.06),
+                               startRadius: 12, endRadius: max(w, h) * 0.58)
+                RadialGradient(colors: [NWInk.amber.opacity(0.045), .clear],
+                               center: UnitPoint(x: 0.92, y: 0.96),
+                               startRadius: 8, endRadius: max(w, h) * 0.42)
+            }
+        }
+    }
+
     private func frame(at time: TimeInterval) -> some View {
         Canvas(opaque: false, rendersAsynchronously: false) { context, size in
             guard size.width > 0 && size.height > 0 else { return }
@@ -58,7 +78,6 @@ struct OneBackdrop: View {
             case "流星跃迁": Self.warpStars(context, size, time)
             case "全息花瓣": Self.hologram(context, size, time)
             case "星轨回廊": Self.starTrails(context, size, time)
-            case "潮汐流线": Self.tidalWaves(context, size, time)
             case "轨道环": Self.orbitalRings(context, size, time)
             default: break
             }
@@ -294,26 +313,6 @@ struct OneBackdrop: View {
             context.stroke(path, with: .color(tint.opacity(0.07 + noise(index, 48) * 0.13)), lineWidth: 0.6 + noise(index, 49) * 1.2)
         }
         glow(context, at: center, radius: min(size.width, size.height) * 0.22, color: Color(red: 0.35, green: 0.45, blue: 0.95), opacity: 0.06)
-    }
-
-    private static func tidalWaves(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {
-        let colors = [Color(red: 0.25, green: 0.86, blue: 0.84),
-                      Color(red: 0.33, green: 0.56, blue: 0.98),
-                      Color(red: 0.63, green: 0.42, blue: 0.92)]
-        for index in 0..<5 {
-            let baseline = size.height * (0.28 + CGFloat(index) * 0.13)
-            let amplitude = size.height * (0.018 + CGFloat(index) * 0.004)
-            let phase = noise(index, 54) * .pi * 2
-            var path = Path()
-            path.move(to: CGPoint(x: -12, y: baseline))
-            for column in stride(from: CGFloat(-12), through: size.width + 12, by: CGFloat(18)) {
-                let normalized = column / max(1, size.width)
-                let y = baseline + amplitude * sin(normalized * 10 + time * (0.16 + Double(index) * 0.025) + phase)
-                path.addLine(to: CGPoint(x: column, y: y))
-            }
-            context.stroke(path, with: .color(colors[index % colors.count].opacity(0.09)), lineWidth: 8)
-            context.stroke(path, with: .color(colors[index % colors.count].opacity(0.19)), lineWidth: 0.85)
-        }
     }
 
     private static func orbitalRings(_ context: GraphicsContext, _ size: CGSize, _ time: Double) {

@@ -166,9 +166,8 @@ private struct ConversationTabSplit<Content: View>: View {
 
 private struct ConversationTabBar: View {
     @ObservedObject var tabs: ConversationTabs
-    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
     @ObservedObject private var themeAppearance = ThemeAppearance.shared
-    private var theme: String { themeAppearance.previewTheme ?? savedTheme }
+    private var theme: String { themeAppearance.effectiveTheme }
     @State private var discard: ConversationTabs.Tab?
     @State private var hovered: String?
 

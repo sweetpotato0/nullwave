@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -11,6 +12,7 @@ const DIFF_LIMIT: usize = 512 * 1024;
 const BLAME_LIMIT: usize = 32 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 2 * 1024 * 1024;
 const FILE_LIMIT: u64 = 8 * 1024 * 1024;
+const O_NOFOLLOW: i32 = 0x0100;
 type GitResult<T> = Result<T, Box<dyn Error>>;
 
 fn append_field(output: &mut Vec<u8>, field: &[u8]) {
@@ -363,6 +365,163 @@ pub fn status(project: &Path) -> GitResult<Vec<u8>> {
     Ok(result)
 }
 
+/// Return status, relative path, additions, and deletions as length-prefixed fields.
+/// A dash marks a binary or oversized file whose line totals are unavailable.
+pub fn status_with_stats(project: &Path) -> GitResult<Vec<u8>> {
+    let entries = status(project)?;
+    let mut files = Vec::new();
+    for entry in entries
+        .split(|byte| *byte == 0)
+        .filter(|entry| entry.len() > 3)
+    {
+        let status = entry[..2].to_vec();
+        let path = entry[3..].to_vec();
+        files.push((status, path));
+    }
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut head = command(project);
+    head.args(["rev-parse", "--verify", "--quiet", "HEAD"]);
+    let has_head = head
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?
+        .success();
+    let base = if has_head {
+        "HEAD".to_owned()
+    } else {
+        let mut empty = command(project);
+        empty.args(["hash-object", "-t", "tree", "--stdin"]);
+        String::from_utf8(run(&mut empty, 128, false, false)?)?
+            .trim()
+            .to_owned()
+    };
+
+    let mut cmd = command(project);
+    cmd.args([
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+        &base,
+        "--",
+        ".",
+    ]);
+    let numbers = run(&mut cmd, STATUS_LIMIT, false, false)?;
+    let mut counts = std::collections::HashMap::<Vec<u8>, (Option<u64>, Option<u64>)>::new();
+    for (path, additions, deletions) in parse_numstat_records(&numbers)? {
+        counts.insert(path, (additions, deletions));
+    }
+
+    let mut output = Vec::new();
+    for (status, path) in files {
+        let (additions, deletions) = if status == b"??" {
+            untracked_line_counts(project, &path).unwrap_or((None, None))
+        } else {
+            counts.get(&path).copied().unwrap_or((None, None))
+        };
+        append_field(&mut output, &status);
+        append_field(&mut output, &path);
+        append_field(
+            &mut output,
+            additions
+                .map_or_else(|| b"-".to_vec(), |value| value.to_string().into_bytes())
+                .as_slice(),
+        );
+        append_field(
+            &mut output,
+            deletions
+                .map_or_else(|| b"-".to_vec(), |value| value.to_string().into_bytes())
+                .as_slice(),
+        );
+    }
+    Ok(output)
+}
+
+fn parse_numstat(field: &[u8]) -> GitResult<Option<u64>> {
+    if field == b"-" {
+        Ok(None)
+    } else {
+        Ok(Some(std::str::from_utf8(field)?.parse()?))
+    }
+}
+
+fn parse_numstat_records(input: &[u8]) -> GitResult<Vec<(Vec<u8>, Option<u64>, Option<u64>)>> {
+    let mut records = Vec::new();
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let additions_end = input[cursor..]
+            .iter()
+            .position(|&byte| byte == b'\t')
+            .map(|offset| cursor + offset)
+            .ok_or("Git 返回了无效的 numstat 记录")?;
+        let additions = parse_numstat(&input[cursor..additions_end])?;
+        cursor = additions_end + 1;
+
+        let deletions_end = input[cursor..]
+            .iter()
+            .position(|&byte| byte == b'\t')
+            .map(|offset| cursor + offset)
+            .ok_or("Git 返回了无效的 numstat 记录")?;
+        let deletions = parse_numstat(&input[cursor..deletions_end])?;
+        cursor = deletions_end + 1;
+
+        let path_end = input[cursor..]
+            .iter()
+            .position(|&byte| byte == 0)
+            .map(|offset| cursor + offset)
+            .ok_or("Git 返回了无效的 numstat 路径")?;
+        let path = if path_end == cursor {
+            cursor = path_end + 1;
+            let path_end = input[cursor..]
+                .iter()
+                .position(|&byte| byte == 0)
+                .map(|offset| cursor + offset)
+                .ok_or("Git 返回了无效的 numstat 路径")?;
+            let path = input[cursor..path_end].to_vec();
+            cursor = path_end + 1;
+            path
+        } else {
+            let path = input[cursor..path_end].to_vec();
+            cursor = path_end + 1;
+            path
+        };
+        records.push((path, additions, deletions));
+    }
+    Ok(records)
+}
+
+fn untracked_line_counts(project: &Path, path: &[u8]) -> Option<(Option<u64>, Option<u64>)> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let relative = Path::new(std::ffi::OsStr::from_bytes(path));
+    validate_path(project, relative).ok()?;
+    let metadata = fs::symlink_metadata(project.join(relative)).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > FILE_LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(project.join(relative))
+        .ok()?
+        .take(FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > FILE_LIMIT || bytes.contains(&0) {
+        return None;
+    }
+    let lines = bytes.iter().filter(|&&byte| byte == b'\n').count() as u64
+        + u64::from(bytes.last().is_some_and(|byte| *byte != b'\n'));
+    Some((Some(lines), Some(0)))
+}
+
 // File count includes untracked paths. As in git diff --numstat HEAD, line totals
 // describe the net tracked change (a staged edit reverted in the worktree counts once).
 pub fn summary(project: &Path) -> GitResult<Vec<u8>> {
@@ -649,5 +808,40 @@ mod tests {
         );
         assert!(resolve_commit(&repo.0, "--help").is_err());
         assert!(validate_path(&repo.0, Path::new("../escape")).is_err());
+    }
+
+    #[test]
+    fn status_stats_count_tracked_and_untracked_text_without_corrupting_paths() {
+        let repo = Fixture::new();
+        repo.git(&["init", "--quiet"]);
+        repo.git(&["config", "user.name", "GitLens Test"]);
+        repo.git(&["config", "user.email", "gitlens@example.invalid"]);
+        fs::write(repo.0.join("tracked.txt"), "before\nremove\n").unwrap();
+        repo.commit("initial");
+        fs::write(repo.0.join("tracked.txt"), "before\nadd one\nadd two\n").unwrap();
+
+        let odd_name = std::ffi::OsStr::from_bytes(b"odd\tname\n.swift");
+        fs::write(repo.0.join(odd_name), "one\ntwo").unwrap();
+        fs::write(repo.0.join("binary.dat"), [0, 1, 2]).unwrap();
+
+        let fields = length_prefixed_fields(&status_with_stats(&repo.0).unwrap()).unwrap();
+        let rows: std::collections::HashMap<Vec<u8>, Vec<Vec<u8>>> = fields
+            .chunks_exact(4)
+            .map(|row| (row[1].clone(), row.iter().map(Clone::clone).collect()))
+            .collect();
+
+        let tracked = &rows[b"tracked.txt".as_slice()];
+        assert_eq!(tracked[0], b" M");
+        assert_eq!(tracked[2], b"2");
+        assert_eq!(tracked[3], b"1");
+
+        let odd = &rows[b"odd\tname\n.swift".as_slice()];
+        assert_eq!(odd[0], b"??");
+        assert_eq!(odd[2], b"2");
+        assert_eq!(odd[3], b"0");
+
+        let binary = &rows[b"binary.dat".as_slice()];
+        assert_eq!(binary[2], b"-");
+        assert_eq!(binary[3], b"-");
     }
 }

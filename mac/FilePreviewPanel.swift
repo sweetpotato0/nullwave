@@ -134,9 +134,8 @@ struct FilePreviewPanel: View {
     let onClose: () -> Void
     let onOpenFull: () -> Void
     @Environment(\.nativeTerminalType) private var typography
-    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
     @ObservedObject private var themeAppearance = ThemeAppearance.shared
-    private var theme: String { themeAppearance.previewTheme ?? savedTheme }
+    private var theme: String { themeAppearance.effectiveTheme }
     @AppStorage("nullwave.editorTabSize") private var tabSize = 4
     @AppStorage("nullwave.filePreviewZoom") private var zoom = 100
     @State private var reading = true
@@ -216,6 +215,7 @@ struct FilePreviewPanel: View {
                 .buttonStyle(.bordered).controlSize(.small)
             Button("在文件视图中打开") { onOpenFull() }
                 .buttonStyle(.borderedProminent).tint(TerminalInk.green).controlSize(.small)
+                .accessibilityIdentifier("conversation-file-preview-open")
         }
         .padding(.horizontal, 11).frame(height: 47)
     }

@@ -18,13 +18,29 @@ final class ToolTerminal: ObservableObject {
     @Published private(set) var launchDraft: String?
     @Published private(set) var codexSessionID: String?
     @Published private(set) var antigravitySessionID: String?
+    @Published private(set) var kimiSessionID: String?
     @Published private(set) var codexTUICommandHint: CodexTUICommandHint?
     var onCodexTUIExit: (() -> Void)?
     var onReturnToWorkbench: (() -> Void)?
 
-    @Published private(set) var badgePhase: SessionPhase = .idle
+    @Published private(set) var badgePhase: SessionPhase = .idle {
+        didSet {
+            // A short run can begin and finish between two terminal snapshots.
+            if badgePhase == .running && oldValue != .running { runVersion &+= 1 }
+        }
+    }
+    private(set) var runVersion: UInt = 0
     private var turnStatus: String?
     var badgeStatus: String { turnStatus ?? statusText }
+    var conversationID: String? {
+        switch tool {
+        case .claude: observedTranscriptID ?? id.uuidString.lowercased()
+        case .codex: codexSessionID
+        case .kimi: kimiSessionID
+        case .antigravity: antigravitySessionID
+        default: nil
+        }
+    }
     private var processStarted: Date?
     private var codexIdentity: String?
     private var codexIdentityLookup: Task<Void, Never>?
@@ -34,7 +50,6 @@ final class ToolTerminal: ObservableObject {
     private var antigravityProgramStatus = false
     private var observedTranscriptID: String?
     private var kimiSessionEnded = false
-    private var kimiSessionID: String?
     private var kimiToken = UUID().uuidString + UUID().uuidString
     private var kimiOutputTail = Data()
     private lazy var kimiExitHint = Data(("To resume this session: kimi -r " + id.uuidString.lowercased()).utf8)
@@ -49,6 +64,10 @@ final class ToolTerminal: ObservableObject {
         let multiplier = tool == .claude ? sub2APIMultiplier : nil
         var metrics = antigravity?.metrics ?? badgeRead?.metrics(custom: customPricing,
                                                                  sub2APIMultiplier: multiplier) ?? SessionBadgeMetrics()
+        if metrics.total == nil, tool != .shell {
+            metrics.total = estimatedTokenCount
+            metrics.totalIsEstimated = true
+        }
         if metrics.started == nil { metrics.started = processStarted }
         return metrics
     }
@@ -315,11 +334,16 @@ final class ToolTerminal: ObservableObject {
     private var outputTPSTracker = OutputTPSTracker()
     var outputTPS: Double { outputTPSTracker.rate() }
     var outputTPSIsEstimated: Bool { outputTPSTracker.estimated }
+    private var estimatedTokenTotal = 0.0
+    @Published private(set) var estimatedTokenCount = 0
     private var input = Data()
     private var inFlight = false
     private var started = false
     private var closed = false
     private var ready = false
+    private(set) var launchVersion = UUID()
+    private(set) var localInputVersion = UUID()
+    private(set) var lastTerminalOutput: Date?
     private let sessionToken = UUID().uuidString
     private var renderer: ToolScreen?
     private var pendingInput: [(text: String, submit: Bool)] = []
@@ -329,6 +353,7 @@ final class ToolTerminal: ObservableObject {
 
     init(tool: WorkbenchTool, projectURL: URL, id: UUID = UUID(), codexSessionID: String? = nil,
          antigravitySessionID: String? = nil,
+         kimiSessionID: String? = nil,
          reviewsUncommittedChanges: Bool = false, codexTUICommandHint: CodexTUICommandHint? = nil) {
         self.id = id
         self.tool = tool
@@ -336,6 +361,7 @@ final class ToolTerminal: ObservableObject {
         self.reviewsUncommittedChanges = reviewsUncommittedChanges
         self.codexSessionID = codexSessionID.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() }
         self.antigravitySessionID = antigravitySessionID.flatMap { UUID(uuidString: $0) == nil ? nil : $0 }
+        self.kimiSessionID = kimiSessionID.flatMap(KimiTerminalReport.normalizedID)
         self.codexTUICommandHint = codexTUICommandHint
     }
 
@@ -346,6 +372,8 @@ final class ToolTerminal: ObservableObject {
             return
         }
         started = true
+        estimatedTokenTotal = 0
+        estimatedTokenCount = 0
         guard let command = tool.executableURL else {
             badgePhase = .failed
             statusText = "未找到 " + tool.title + " CLI"
@@ -362,7 +390,7 @@ final class ToolTerminal: ObservableObject {
         }
         var env = ProcessInfo.processInfo.environment
         env["TERM"] = "xterm-256color"
-        env["NULLWAVE_ALLOW_ALL_PERMISSIONS"] = AgentPermissions.allowAll ? "1" : nil
+        env["NULLWAVE_AGENT_PERMISSION_MODE"] = AgentPermissions.currentMode.rawValue
         env["COLORTERM"] = "truecolor"
         env["PATH"] = WorkbenchTool.path(for: command)
         env["PWD"] = projectURL.path
@@ -406,6 +434,7 @@ final class ToolTerminal: ObservableObject {
             }
             if tool == .kimi {
                 env["NULLWAVE_KIMI_ID"] = id.uuidString.lowercased()
+                env["NULLWAVE_KIMI_RESUME_ID"] = kimiSessionID
                 env["OSC7577_TOKEN"] = kimiToken
             }
             if tool == .claude {
@@ -518,6 +547,9 @@ final class ToolTerminal: ObservableObject {
 
     func restart() {
         guard !closed, !isRunning, child == 0 else { return }
+        localInputVersion = UUID()
+        lastTerminalOutput = nil
+        launchVersion = UUID()
         started = false
         didNotifyCodexTUIExit = false
         if let claudeObserver { try? FileManager.default.removeItem(at: claudeObserver); self.claudeObserver = nil }
@@ -526,9 +558,10 @@ final class ToolTerminal: ObservableObject {
         antigravityProgramStatus = false
         observedTranscriptID = nil
         kimiSessionEnded = false
-        kimiSessionID = nil
         kimiToken = UUID().uuidString + UUID().uuidString
         kimiOutputTail.removeAll()
+        estimatedTokenTotal = 0
+        estimatedTokenCount = 0
         codexIdentityLookup?.cancel()
         codexIdentityLookup = nil
         codexIdentity = nil
@@ -611,10 +644,16 @@ final class ToolTerminal: ObservableObject {
         while output.count < 256 * 1024 {
             let count = Darwin.read(master, &bytes, bytes.count)
             if count > 0 {
+                lastTerminalOutput = Date()
                 let text = String(decoding: bytes[..<count], as: UTF8.self)
                 let withoutANSI = text.replacingOccurrences(of: #"\x{1B}\[[0-?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
                 let visibleScalars = withoutANSI.unicodeScalars.filter { $0.properties.generalCategory != .control }
-                if !visibleScalars.isEmpty { _ = outputTPSTracker.record(String(String.UnicodeScalarView(visibleScalars))) }
+                if !visibleScalars.isEmpty {
+                    let visible = String(String.UnicodeScalarView(visibleScalars))
+                    _ = outputTPSTracker.record(visible)
+                    estimatedTokenTotal += OutputTPSTracker.estimatedTokens(in: visible)
+                    estimatedTokenCount = Int(estimatedTokenTotal.rounded())
+                }
                 if tool == .kimi, kimiSessionID == nil, !kimiSessionEnded {
                     // Kimi can immediately redraw its TUI after /new or /resume. Observe
                     // its lifecycle notice before the renderer coalesces that output.
@@ -641,6 +680,7 @@ final class ToolTerminal: ObservableObject {
     }
 
     fileprivate func screenReady() {
+        localInputVersion = UUID()
         ready = true
         inFlight = false
         flushOutput()
@@ -660,6 +700,7 @@ final class ToolTerminal: ObservableObject {
     }
 
     fileprivate func screenLost() {
+        localInputVersion = UUID()
         ready = false
         inFlight = false
         if recoveringScreen {
@@ -739,6 +780,47 @@ final class ToolTerminal: ObservableObject {
 
     func paste(_ text: String) { stage(text, submitted: false) }
     func submit(_ text: String) { stage(text, submitted: true) }
+
+    struct AgentFrame {
+        let lines: [String]
+        let hasDraft: Bool
+        let revision: Int
+        let inputVersion: UUID
+        let runVersion: UInt
+    }
+
+    var agentScreenReady: Bool {
+        ready && isRunning && !inFlight && output.isEmpty && lastTerminalOutput != nil
+    }
+
+    fileprivate func localEdit() { localInputVersion = UUID() }
+
+    func agentFrame() async -> AgentFrame? {
+        guard tool != .shell, ready, let renderer else { return nil }
+        let version = localInputVersion
+        let run = runVersion
+        let result = try? await renderer.web.callAsyncJavaScript("return window.agentFrame()", contentWorld: .page)
+        guard !Task.isCancelled, self.renderer === renderer, version == localInputVersion,
+              let frame = result as? [String: Any], let lines = frame["lines"] as? [String],
+              let revision = frame["localRevision"] as? Int, let draft = frame["hasDraft"] as? Bool else { return nil }
+        return AgentFrame(lines: lines, hasDraft: draft, revision: revision, inputVersion: version, runVersion: run)
+    }
+
+    func submitAgentText(_ text: String, after frame: AgentFrame) async -> Bool {
+        guard !Task.isCancelled, tool != .shell, !reviewsUncommittedChanges, badgePhase == .ready,
+              agentScreenReady, !frame.hasDraft, frame.inputVersion == localInputVersion, frame.runVersion == runVersion,
+              launchDraft == nil, !text.isEmpty, let renderer else { return false }
+        let result = try? await renderer.web.callAsyncJavaScript("return window.submitAgentText(value, revision)",
+            arguments: ["value": text, "revision": frame.revision], contentWorld: .page)
+        guard result as? Bool == true, self.renderer === renderer else { return false }
+        markActivity()
+        return true
+    }
+
+    func interruptAgent(inputVersion: UUID) {
+        guard isRunning, tool != .shell, inputVersion == localInputVersion else { return }
+        write(Data([tool == .codex || tool == .claude ? 0x1b : 0x03]))
+    }
 
     private func stage(_ text: String, submitted: Bool) {
         guard isRunning else {
@@ -824,6 +906,7 @@ private final class ToolScreen: NSObject, WKScriptMessageHandler, WKNavigationDe
               let event = message.body as? [String: Any], let type = event["type"] as? String else { return }
         switch type {
         case "ready": owner.screenReady()
+        case "local-edit": owner.localEdit()
         case "drained": owner.drained()
         case "resize":
             if let dims = event["value"] as? [Int], dims.count == 2 { owner.resize(columns: dims[0], rows: dims[1]) }

@@ -18,6 +18,11 @@ enum StationColumnResizeDirection {
     }
 }
 
+enum StationDividerAxis: Equatable {
+    case horizontal
+    case vertical
+}
+
 /// Draws a narrow separator with a wider drag target. Keep the preferred width
 /// in the caller so resizing a small window never overwrites its wider layout.
 struct StationColumnDivider: View {
@@ -26,6 +31,7 @@ struct StationColumnDivider: View {
     let limits: ClosedRange<CGFloat>
     let defaultWidth: Double
     let label: String
+    var axis: StationDividerAxis = .horizontal
     var direction: StationColumnResizeDirection = .growsToRight
     var onEditingChanged: ((Bool) -> Void)? = nil
     @State private var dragStart: CGFloat?
@@ -34,13 +40,17 @@ struct StationColumnDivider: View {
     var body: some View {
         ZStack {
             Color.clear
-            Capsule().fill(NWInk.edge.opacity(hovered ? 1 : 0.7)).frame(width: 1)
+            Capsule().fill(NWInk.edge.opacity(hovered ? 1 : 0.7))
+                .frame(width: axis == .horizontal ? 1 : nil,
+                       height: axis == .vertical ? 1 : nil)
             Capsule().fill(hovered || dragStart != nil ? NWInk.cyan : NWInk.muted.opacity(0.55))
-                .frame(width: 3, height: hovered ? 42 : 25)
+                .frame(width: axis == .horizontal ? 3 : (hovered ? 42 : 25),
+                       height: axis == .vertical ? 3 : (hovered ? 42 : 25))
         }
-        .frame(width: 8)
+        .frame(width: axis == .horizontal ? 8 : nil,
+               height: axis == .vertical ? 8 : nil)
         .contentShape(Rectangle())
-        .background(ResizeCursor())
+        .background(ResizeCursor(axis: axis))
         .onHover { hovered = $0 }
         .gesture(TapGesture(count: 2).onEnded { reset() }
             .exclusively(before: DragGesture(minimumDistance: 1, coordinateSpace: .global)
@@ -50,7 +60,8 @@ struct StationColumnDivider: View {
                         onEditingChanged?(true)
                     }
                     let initial = dragStart ?? visibleWidth
-                    adjust(to: initial + drag.translation.width * direction.multiplier)
+                    let movement = axis == .horizontal ? drag.translation.width : drag.translation.height
+                    adjust(to: initial + movement * direction.multiplier)
                 }
                 .onEnded { _ in
                     dragStart = nil
@@ -80,14 +91,25 @@ struct StationColumnDivider: View {
     }
 
     private struct ResizeCursor: NSViewRepresentable {
+        let axis: StationDividerAxis
+
         final class Host: NSView {
+            var axis: StationDividerAxis = .horizontal
+
             override func resetCursorRects() {
                 super.resetCursorRects()
-                addCursorRect(bounds, cursor: .resizeLeftRight)
+                addCursorRect(bounds, cursor: axis == .horizontal ? .resizeLeftRight : .resizeUpDown)
             }
             override func hitTest(_ point: NSPoint) -> NSView? { nil }
         }
-        func makeNSView(context: Context) -> Host { Host() }
-        func updateNSView(_ view: Host, context: Context) {}
+        func makeNSView(context: Context) -> Host {
+            let view = Host()
+            view.axis = axis
+            return view
+        }
+        func updateNSView(_ view: Host, context: Context) {
+            view.axis = axis
+            view.resetCursorRects()
+        }
     }
 }

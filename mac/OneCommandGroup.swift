@@ -64,11 +64,19 @@ struct TranscriptRowView: View {
     }
 }
 
-struct WorkSummary {
+struct WorkSummarySegment: Identifiable {
     let icon: String
     let title: String
+    let tint: Color
+    var id: String { icon + "\u{0}" + title }
+}
+
+struct WorkSummary {
+    let segments: [WorkSummarySegment]
     let running: Bool
     let failed: Bool
+    var icon: String { segments.first?.icon ?? "list.bullet" }
+    var title: String { segments.map(\.title).joined(separator: " · ") }
 
     init(_ messages: [SessionMessage]) {
         let activeIndex = messages.indices.last { index in
@@ -79,45 +87,105 @@ struct WorkSummary {
         failed = messages.contains { $0.activity?.commandFailed == true }
 
         if let active, let action = active.actions.last {
-            if active.activity?.kind == .subAgentActivity || active.activity?.kind == .collabAgentToolCall {
-                icon = "person.2"
-                title = "正在调用子代理"
-            } else {
-                icon = action.icon(for: active.activity)
-                title = active.label(for: action)
-            }
-        } else if messages.contains(where: { $0.activity?.status == "interrupted" }) {
-            icon = "stop.circle"
-            title = "操作已中断"
-        } else if failed {
-            icon = "list.bullet"
-            title = messages.count == 1 ? "操作失败" : "共 \(messages.count) 项操作"
-        } else if messages.allSatisfy({ $0.activity?.command != nil }) {
-            icon = "terminal"
-            title = "运行了命令"
-        } else if messages.allSatisfy({ $0.activity?.kind == .fileChange || $0.activity?.fileChanges.isEmpty == false }) {
-            let changes = messages.flatMap { $0.activity?.fileChanges ?? [] }
-            let operation = FileChangeOperation.combined(changes)
-            icon = operation.icon
-            title = operation.summary(fileCount: Set(changes.map(\.path)).count)
-        } else if messages.allSatisfy({ $0.imageViewTurn != nil }) {
-            let count = messages.reduce(0) { $0 + $1.images.count }
-            icon = "photo.on.rectangle.angled"
-            title = "已查看 \(count) 张图像"
-        } else if messages.allSatisfy({ $0.activity?.kind == .webSearch }) {
-            icon = "globe"
-            title = "已搜索网页"
-        } else if messages.allSatisfy({ $0.activity?.kind == .subAgentActivity || $0.activity?.kind == .collabAgentToolCall }),
-                  let agent = messages.last {
-            icon = "person.2"
-            title = agent.activity?.status == "interrupted" ? "子代理已中断" : "子代理已完成"
-        } else if messages.count == 1, messages.first?.activity?.agentTargets.isEmpty == false {
-            icon = "person.2"
-            title = "子代理活动"
-        } else {
-            icon = "list.bullet"
-            title = "执行了 \(messages.count) 项操作"
+            let icon = active.activity?.kind == .subAgentActivity || active.activity?.kind == .collabAgentToolCall
+                ? "person.2" : action.icon(for: active.activity)
+            let title = active.activity?.kind == .subAgentActivity || active.activity?.kind == .collabAgentToolCall
+                ? "正在调用子代理" : active.label(for: action)
+            segments = [WorkSummarySegment(icon: icon, title: title, tint: NWInk.cyan)]
+            return
         }
+
+        var toolNames = Set<String>()
+        var readFiles = Set<String>()
+        var searchCount = 0
+        var listedCount = 0
+        var commandCount = 0
+        var changedFiles: [FileChangeOperation: Set<String>] = [:]
+        var imageCount = 0
+        var webSearchCount = 0
+        var agentIDs = Set<String>()
+        var agentCountWithoutID = 0
+        var compactionCount = 0
+
+        func collectCommandActions(_ actions: [CommandAction]) {
+            for action in actions {
+                switch action {
+                case .read(let name): readFiles.insert(name)
+                case .search: searchCount += 1
+                case .list: listedCount += 1
+                case .run: commandCount += 1
+                case .tool: break
+                }
+            }
+        }
+        func collectFileChanges(_ changes: [FileChangeReference]) {
+            for change in changes {
+                changedFiles[change.operation, default: []].insert(change.path)
+            }
+        }
+
+        for message in messages {
+            guard let activity = message.activity else {
+                if message.imageViewTurn != nil { imageCount += message.images.count }
+                continue
+            }
+            if activity.kind != .fileChange, !activity.fileChanges.isEmpty {
+                collectFileChanges(activity.fileChanges)
+            }
+            switch activity.kind {
+            case .mcpToolCall, .dynamicToolCall:
+                let name = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                toolNames.insert(name.isEmpty ? activity.toolTitle ?? "工具" : name)
+            case .commandExecution:
+                collectCommandActions(message.actions)
+            case .fileChange:
+                collectFileChanges(activity.fileChanges)
+            case .webSearch:
+                webSearchCount += 1
+            case .subAgentActivity, .collabAgentToolCall:
+                let ids = activity.agentTargets.map(\.id).filter { !$0.isEmpty }
+                if ids.isEmpty { agentCountWithoutID += 1 }
+                else { agentIDs.formUnion(ids) }
+            case .contextCompaction:
+                compactionCount += 1
+            case nil:
+                if activity.command != nil { collectCommandActions(message.actions) }
+                if message.imageViewTurn != nil { imageCount += message.images.count }
+            }
+        }
+
+        func segment(_ icon: String, _ title: String, _ tint: Color) -> WorkSummarySegment {
+            WorkSummarySegment(icon: icon, title: title, tint: tint)
+        }
+        var summaries = [WorkSummarySegment]()
+        if !toolNames.isEmpty { summaries.append(segment("wrench.and.screwdriver", "已加载 \(toolNames.count) 个工具", NWInk.cyan)) }
+        if !readFiles.isEmpty { summaries.append(segment("book.closed", "已读取 \(readFiles.count) 个文件", NWInk.green)) }
+        if searchCount > 0 { summaries.append(segment("magnifyingglass", "已搜索文件 \(searchCount) 次", NWInk.cyan)) }
+        if listedCount > 0 { summaries.append(segment("folder", listedCount == 1 ? "已列出文件" : "已列出文件 \(listedCount) 次", NWInk.amber)) }
+        if commandCount > 0 { summaries.append(segment("terminal", "执行了 \(commandCount) 条命令", NWInk.cyan)) }
+        for operation in [FileChangeOperation.added, .modified, .deleted, .renamed, .mixed] {
+            let paths = changedFiles[operation] ?? []
+            guard !paths.isEmpty else { continue }
+            let title = operation.summary(fileCount: paths.count)
+            let tint = operation == .deleted ? NWInk.amber : (operation == .added ? NWInk.emerald : NWInk.pink)
+            summaries.append(segment(operation.icon, title, tint))
+        }
+        if imageCount > 0 { summaries.append(segment("photo", "已查看 \(imageCount) 张图像", NWInk.emerald)) }
+        if webSearchCount > 0 { summaries.append(segment("globe", "已搜索网页 \(webSearchCount) 次", NWInk.cyan)) }
+        let agentCount = agentIDs.count + agentCountWithoutID
+        if agentCount > 0 { summaries.append(segment("person.2", "调用了 \(agentCount) 个子代理", NWInk.emerald)) }
+        if compactionCount > 0 { summaries.append(segment("rectangle.compress.vertical", "压缩上下文 \(compactionCount) 次", NWInk.muted)) }
+
+        if summaries.isEmpty {
+            if messages.contains(where: { $0.activity?.status == "interrupted" }) {
+                summaries = [segment("stop.circle", "操作已中断", NWInk.amber)]
+            } else if failed {
+                summaries = [segment("exclamationmark.circle", "操作失败", NWInk.pink)]
+            } else {
+                summaries = [segment("list.bullet", "执行了 \(messages.count) 项操作", NWInk.muted)]
+            }
+        }
+        segments = summaries
     }
 
     private static func isRunning(_ message: SessionMessage, at index: Int, among messages: [SessionMessage]) -> Bool {
@@ -168,7 +236,8 @@ private struct WorkSummaryRow: View {
 
     var body: some View {
         let summary = WorkSummary(messages)
-        TranscriptDisclosure(icon: summary.icon, summary: summary.title, running: summary.running, failed: summary.failed) {
+        TranscriptDisclosure(icon: summary.icon, summary: summary.title, segments: summary.segments,
+                             running: summary.running, failed: summary.failed) {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(details) { message in
                     if message.imageViewTurn != nil {
@@ -269,6 +338,7 @@ private struct ActivityLabel: View {
 private struct TranscriptDisclosure<Details: View>: View {
     let icon: String
     let summary: String
+    let segments: [WorkSummarySegment]
     var running = false
     var failed = false
     @ViewBuilder let details: () -> Details
@@ -280,11 +350,24 @@ private struct TranscriptDisclosure<Details: View>: View {
         VStack(alignment: .leading, spacing: 6) {
             Button { expanded.toggle() } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: icon).frame(width: size)
-                    ActivityLabel(label: summary, running: running)
+                    if running {
+                        Image(systemName: icon).frame(width: size)
+                        ActivityLabel(label: summary, running: true)
+                    } else {
+                        SummaryFlowLayout(horizontalSpacing: 10, verticalSpacing: 4) {
+                            ForEach(segments) { segment in
+                                HStack(spacing: 4) {
+                                    Image(systemName: segment.icon).foregroundStyle(segment.tint)
+                                    Text(verbatim: segment.title).foregroundStyle(TerminalInk.subtle)
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                    }
                     if failed {
                         Image(systemName: "exclamationmark.circle").foregroundStyle(TerminalInk.pink)
                     }
+                    Spacer(minLength: 0)
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: size * 0.68, weight: .semibold))
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
@@ -300,6 +383,48 @@ private struct TranscriptDisclosure<Details: View>: View {
                     .padding(.leading, size / 2)
             }
         }.font(typography.font(size: size)).padding(.horizontal, 3)
+    }
+}
+
+private struct SummaryFlowLayout: Layout {
+    let horizontalSpacing: CGFloat
+    let verticalSpacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+            ?? subviews.reduce(CGFloat.zero) { $0 + $1.sizeThatFits(.unspecified).width }
+        return layout(subviews, width: width).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let result = layout(subviews, width: bounds.width)
+        for (index, subview) in subviews.enumerated() {
+            subview.place(at: CGPoint(x: bounds.minX + result.positions[index].x,
+                                      y: bounds.minY + result.positions[index].y),
+                          proposal: .unspecified)
+        }
+    }
+
+    private func layout(_ subviews: Subviews, width: CGFloat) -> (positions: [CGPoint], size: CGSize) {
+        var positions = [CGPoint]()
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var maxX: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > width {
+                y += lineHeight + verticalSpacing
+                x = 0
+                lineHeight = 0
+            }
+            positions.append(CGPoint(x: x, y: y))
+            x += size.width + horizontalSpacing
+            lineHeight = max(lineHeight, size.height)
+            maxX = max(maxX, x - horizontalSpacing)
+        }
+        return (positions, CGSize(width: min(width, maxX), height: y + lineHeight))
     }
 }
 

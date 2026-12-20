@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private enum StationDestination: Equatable { case terminal, matrix, dashboard, files, scheduledTasks }
-private enum Layer { case settings, palette, newProject, prompts, wheel, sessionMenu, rename, handoff, archive }
+private enum Layer { case palette, newProject, prompts, wheel, sessionMenu, rename, handoff, archive }
 
 private struct StationWorkAreaBounds: PreferenceKey {
     static var defaultValue: Anchor<CGRect>?
@@ -17,7 +17,6 @@ private struct StationWorkAreaBounds: PreferenceKey {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let networkStatus = MenuBarNetworkStatus()
-    private let sessionStatus = MenuBarSessionStatus()
     private var preferencesObserver: AnyCancellable?
     var hasActiveWork: () -> Bool = { false }
     var sessionStatusProvider: () -> SessionStatusCounts = { .init() }
@@ -26,7 +25,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         UserDefaults.standard.register(defaults: [MenuBarNetworkStatus.preference: true])
         updateMenuBar()
-        sessionStatus.setCounts(sessionStatusProvider())
         preferencesObserver = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.standard)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.updateMenuBar() }
@@ -36,13 +34,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateMenuBar() {
         networkStatus.setEnabled(UserDefaults.standard.bool(forKey: MenuBarNetworkStatus.preference))
-        sessionStatus.setCounts(sessionStatusProvider())
     }
 
     func refreshSessionStatus() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.sessionStatus.setCounts(self.sessionStatusProvider())
+            let counts = self.sessionStatusProvider()
+            NSApp.dockTile.badgeLabel = counts.actionable > 0 ? String(min(99, counts.actionable)) : nil
+            NSApp.dockTile.display()
         }
     }
 
@@ -89,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 enum Action: String, CaseIterable {
     case open, project, new, newClaude, newShell, codexCLI, files, matrix, dashboard, terminal
+    case scheduledTasks, archives
     case quickFile, contentSearch
     case previousSession, nextSession, splitTerminal, launcher, sidebar, palette, settings, prompts
 
@@ -105,6 +105,8 @@ enum Action: String, CaseIterable {
         case .files: return "打开或关闭文件窗口"
         case .matrix: return "打开会话总览"
         case .dashboard: return "打开用量面板"
+        case .scheduledTasks: return "打开定时任务"
+        case .archives: return "打开归档项目"
         case .terminal: return "聚焦当前会话"
         case .launcher: return "新会话启动轮盘"
         case .splitTerminal: return "分屏终端"
@@ -130,6 +132,8 @@ enum Action: String, CaseIterable {
         case .files: return "sidebar.left"
         case .matrix: return "square.3.layers.3d"
         case .dashboard: return "square.grid.2x2"
+        case .scheduledTasks: return "calendar.badge.clock"
+        case .archives: return "archivebox"
         case .terminal: return "scope"
         case .launcher: return "plus.circle"
         case .splitTerminal: return "rectangle.split.1x2"
@@ -152,6 +156,8 @@ enum Action: String, CaseIterable {
         case .open, .files: return "o"
         case .matrix: return "m"
         case .dashboard: return "u"
+        case .scheduledTasks: return "r"
+        case .archives: return "a"
         case .launcher: return "p"
         case .splitTerminal: return "j"
         case .terminal: return "1"
@@ -166,7 +172,8 @@ enum Action: String, CaseIterable {
 
     var modifiers: EventModifiers {
         switch self {
-        case .contentSearch, .project, .newClaude, .codexCLI, .open, .matrix, .dashboard, .splitTerminal, .launcher: return [.shift, .command]
+        case .contentSearch, .project, .newClaude, .codexCLI, .open, .matrix, .dashboard,
+             .scheduledTasks, .archives, .splitTerminal, .launcher: return [.shift, .command]
         case .previousSession, .nextSession: return [.option, .command]
         default: return .command
         }
@@ -187,22 +194,29 @@ private let launchCLI = Notification.Name("local.codexworkbench.launchCLI")
 @main
 struct WorkbenchApp: App {
     static let stationWindowID = "station"
+    static let settingsWindowID = "settings"
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var shared = SharedWorkbenchState()
     @ObservedObject private var themeAppearance = ThemeAppearance.shared
-    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
+    @AppStorage("oneTheme") private var savedTheme = "Obsidian"
+    @AppStorage("oneFollowSystemAppearance") private var followsSystemAppearance = false
+    @AppStorage(AgentDisplayPreferences.storageKey) private var visibleAgentIDs = AgentDisplayPreferences.defaultValue
 
     init() { NullwavePreferences.importEditorPreferences() }
 
     var body: some Scene {
         Window("Nullwave", id: Self.stationWindowID) {
             Desktop(shelf: shared.shelf, changes: shared.changes, inspector: shared.inspector, shared: shared)
-                .preferredColorScheme(OneStyle.isLight(themeAppearance.previewTheme ?? savedTheme) ? .light : .dark)
+                .preferredColorScheme(themeAppearance.previewTheme.map { OneStyle.isLight($0) ? .light : .dark }
+                                      ?? (followsSystemAppearance ? nil : (OneStyle.isLight(savedTheme) ? .light : .dark)))
+                .background { SystemAppearanceReader().frame(width: 1, height: 1).opacity(0).allowsHitTesting(false) }
                 .onAppear {
+                    themeAppearance.setFollowsSystemAppearance(followsSystemAppearance)
                     delegate.hasActiveWork = { [weak state = shared] in state?.hasActiveWork ?? false }
                     delegate.sessionStatusProvider = { [weak state = shared] in state?.shelf.sessionStatusCounts ?? .init() }
                     delegate.refreshSessionStatus()
                 }
+                .onChange(of: followsSystemAppearance) { themeAppearance.setFollowsSystemAppearance($0) }
                 .onReceive(shared.shelf.objectWillChange) { _ in delegate.refreshSessionStatus() }
         }
         .defaultSize(width: 1340, height: 824)
@@ -232,18 +246,27 @@ struct WorkbenchApp: App {
                 item(.splitTerminal)
                 item(.matrix)
                 item(.dashboard)
+                item(.scheduledTasks)
+                item(.archives)
                 item(.sidebar)
                 item(.prompts)
             }
             CommandMenu("Agents") {
                 Menu("在 Nullwave 中启动 CLI") {
-                    ForEach(OneAgentWheel.tools) { tool in
+                    ForEach(OneAgentWheel.tools.filter {
+                        $0 == .shell || AgentDisplayPreferences.isVisible($0, in: visibleAgentIDs)
+                    }) { tool in
                         Button(tool.title) { NotificationCenter.default.post(name: launchCLI, object: tool.rawValue) }
                             .disabled(!tool.isAvailable)
                     }
                 }
             }
         }
+        Window("Nullwave 设置", id: Self.settingsWindowID) {
+            OneSettings(weChatClawBot: shared.weChatClawBot)
+        }
+        .defaultSize(width: 1080, height: 760)
+        .windowResizability(.contentMinSize)
     }
 
     private func item(_ action: Action) -> some View {
@@ -257,6 +280,7 @@ struct WorkbenchApp: App {
 @MainActor
 final class SharedWorkbenchState: ObservableObject {
     let shelf: ProjectShelf
+    let weChatClawBot: WeChatClawBotController
     let scheduledTasks: ScheduledTaskStore
     let changes = GitChanges()
     let inspector = StationInspectorState()
@@ -265,6 +289,7 @@ final class SharedWorkbenchState: ObservableObject {
     var hasActiveWork: Bool { shelf.projects.contains(where: \.hasExecutingSessions) || scheduledTasks.hasActiveExecutions }
     init() {
         shelf = Desktop.launchShelf()
+        weChatClawBot = WeChatClawBotController(shelf: shelf)
         scheduledTasks = ScheduledTaskStore(shelf: shelf)
     }
 }
@@ -333,16 +358,17 @@ private struct TitleDrag: NSViewRepresentable {
 }
 
 private struct Desktop: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var changes: GitChanges
     @State private var inspectorState: StationInspectorState
     @ObservedObject var shared: SharedWorkbenchState
     @StateObject private var sub2APIBilling = Sub2APIBillingMonitor.shared
     @AppStorage("oneRestore") private var restore = true
-    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
     @ObservedObject private var themeAppearance = ThemeAppearance.shared
-    private var theme: String { themeAppearance.previewTheme ?? savedTheme }
-    @AppStorage("oneBackdrop") private var backdrop = "纯净深色"
+    private var theme: String { themeAppearance.effectiveTheme }
+    @AppStorage("oneBackdrop") private var backdrop = "光学极光"
     @AppStorage("oneStill") private var still = false
     @State private var detail: StationDestination?
     @State private var detailOrigin: CGPoint = .zero
@@ -364,6 +390,15 @@ private struct Desktop: View {
     @State private var renameProblem: String?
     @State private var renaming = false
     private var workspace: Workspace { shelf.current }
+    private var detailOpenMotion: Animation? {
+        reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.92)
+    }
+    private var detailCloseMotion: Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.16)
+    }
+    private var popupMotion: Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.16)
+    }
 
     init(shelf: ProjectShelf, changes: GitChanges, inspector: StationInspectorState, shared: SharedWorkbenchState) {
         self.shelf = shelf
@@ -382,13 +417,21 @@ private struct Desktop: View {
         OneTopBar(shelf: shelf, workspace: workspace, sub2APIBilling: sub2APIBilling, sidebar: sidebar,
                   overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
                   onPrompts: showPrompts, onHandoff: openHandoff,
+                  onSessionStatus: { owner, slot in
+                      shelf.activate(owner)
+                      owner.selectSlot(slot.id)
+                      shelf.markCompletionSeen(slot, in: owner)
+                      navigate(.terminal)
+                  },
                   onDashboard: openDashboard, run: run, onSummary: showSummaryItem)
             .background(TitleDrag())
     }
 
     private func projectSidebar(width: CGFloat) -> some View {
-        OneSidebar(shelf: shelf, workspace: workspace, filesOpen: filesOpen,
+        OneSidebar(shelf: shelf, workspace: workspace, scheduledTasks: shared.scheduledTasks,
+                   filesOpen: filesOpen,
                    overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
+                   scheduledTasksOpen: detail == .scheduledTasks, archivesOpen: archiveLayerOpen,
                    onOverview: showOverview, onUsage: showUsage,
                    onFiles: openFiles, onWorktreeFiles: openWorktreeFiles,
                    onOpen: chooseProject, onNew: showNewProject, onArchives: showArchives,
@@ -440,7 +483,7 @@ private struct Desktop: View {
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .anchorPreference(key: StationWorkAreaBounds.self, value: .bounds) { $0 }
                         }
-                        .padding(.horizontal, 6).padding(.vertical, 5)
+                        .padding(.trailing, 6)
                         StationToolStrip(shelf: shelf, splitOpen: splitVisible, run: run)
                     }.disabled(layer != nil)
                     OneBackdrop(scene: backdrop, still: still).allowsHitTesting(false).accessibilityHidden(true)
@@ -454,6 +497,7 @@ private struct Desktop: View {
                 }
                 if let layer {
                     popup(layer, in: geometry.size)
+                        .transition(.opacity)
                 }
                 // Initialize the radial launcher while the workspace is idle so the first
                 // project click can display its dial without paying the view construction cost.
@@ -463,7 +507,7 @@ private struct Desktop: View {
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }.coordinateSpace(name: "oneDesktop")
-                .animation(.spring(response: 0.42, dampingFraction: 0.82), value: detail)
+                .animation(popupMotion, value: layer)
                 .oneUsageOverlay(enabled: layer == nil)
         }
         .background(WindowChrome()).ignoresSafeArea()
@@ -491,6 +535,9 @@ private struct Desktop: View {
         .alert("会话正在恢复，请稍后再试", isPresented: $restoringReference) {}
         .onChange(of: workspace.selectedID) { id in
             if referenceConnection?.id != id { referenceConnection = nil }
+            if let id, let slot = workspace.slots.first(where: { $0.id == id }) {
+                shelf.markCompletionSeen(slot, in: workspace)
+            }
         }
         .onChange(of: shelf.snapshot) { _ in shelf.save(enabled: restore) }
         .onChange(of: shelf.current.projectURL) { current in
@@ -541,6 +588,11 @@ private struct Desktop: View {
         return splitProjects.contains(project) && workspace.splitTerminal != nil && workspace.splitTerminalID != workspace.selectedID
     }
 
+    private var archiveLayerOpen: Bool {
+        if case .archive? = layer { return true }
+        return false
+    }
+
     private var workspaceColumn: some View {
         GeometryReader { space in
             VStack(spacing: 0) {
@@ -587,10 +639,17 @@ private struct Desktop: View {
         let scheduledFallback = CGRect(x: sidebar ? sidebarEdge : 6, y: 54,
                                        width: max(1, size.width - (sidebar ? sidebarEdge : 6) - 6),
                                        height: max(1, size.height - 54 - 39))
-        let panelFrame = scheduledTasks ? (workArea ?? scheduledFallback) : fallback
+        let panelFrame = workArea ?? (scheduledTasks ? scheduledFallback : fallback)
         let shape = RoundedRectangle(cornerRadius: scheduledTasks ? 13 : 16, style: .continuous)
         let originX = min(1, max(0, (detailOrigin.x - panelFrame.minX) / max(1, panelFrame.width)))
         let originY = min(1, max(0, (detailOrigin.y - panelFrame.minY) / max(1, panelFrame.height)))
+        let origin = UnitPoint(x: originX, y: originY)
+        let panelTransition: AnyTransition = reduceMotion
+            ? .opacity
+            : .asymmetric(
+                insertion: .scale(scale: 0.97, anchor: origin).combined(with: .opacity),
+                removal: .scale(scale: 0.985, anchor: origin).combined(with: .opacity)
+            )
         Color.black.opacity(scheduledTasks ? (OneStyle.isLight(theme) ? 0.08 : 0.12) : 0.22)
             .ignoresSafeArea()
             .contentShape(Rectangle())
@@ -621,7 +680,7 @@ private struct Desktop: View {
         .padding(.leading, panelFrame.minX)
         .padding(.trailing, max(0, size.width - panelFrame.maxX))
         .padding(.bottom, max(0, size.height - panelFrame.maxY))
-        .transition(.scale(scale: 0.08, anchor: UnitPoint(x: originX, y: originY)).combined(with: .opacity))
+        .transition(panelTransition)
     }
 
     @ViewBuilder private func popup(_ which: Layer, in size: CGSize) -> some View {
@@ -652,12 +711,9 @@ private struct Desktop: View {
                 .frame(width: min(385, size.width * 0.42))
             }.padding(9).padding(.top, 36)
         } else {
-            (which == .newProject ? Color.black.opacity(0.001) : OneStyle.background(theme).opacity(which == .settings ? 0.44 : 0.55))
+            (which == .newProject ? Color.black.opacity(0.001) : OneStyle.background(theme).opacity(0.55))
                 .onTapGesture { layer = nil }
             switch which {
-            case .settings:
-                OneSettings(onClose: { themeAppearance.previewTheme = nil; layer = nil })
-                    .preferredColorScheme(OneStyle.isLight(themeAppearance.previewTheme ?? savedTheme) ? .light : .dark)
             case .handoff:
                 if let id = workspace.selectedID {
                     HandoffSheet(owner: workspace, slotID: id, start: { tool, brief in
@@ -796,7 +852,8 @@ private struct Desktop: View {
             layer = .rename
         case .sessionID:
             switch target.entry {
-            case .live(let slot): if let id = slot.conversationID { copy(id) }
+            case .live(let slot):
+                if let current = owner.slots.first(where: { $0.id == slot.id }) { copy(current.contextMenuSessionID) }
             case .saved(let row): copy(row.id)
             }
         case .archive:
@@ -830,7 +887,9 @@ private struct Desktop: View {
         case .prompts, .handoff:
             shelf.activate(owner)
             switch target.entry {
-            case .live(let slot): owner.selectSlot(slot.id)
+            case .live(let slot):
+                shelf.markCompletionSeen(slot, in: owner)
+                owner.selectSlot(slot.id)
             case .saved(let row): owner.resumeThread(row.id)
             }
             navigate(.terminal)
@@ -889,7 +948,7 @@ private struct Desktop: View {
             closeDetail()
             filesOpen = true
         case .matrix, .dashboard, .scheduledTasks:
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+            withAnimation(detailOpenMotion) {
                 detailOrigin = CGPoint(x: 0, y: 82)
                 detail = target
             }
@@ -901,6 +960,7 @@ private struct Desktop: View {
         shelf.open(project)
         guard let owner = shelf.projects.first(where: { $0.projectURL == project }) else { return }
         if let slot = owner.slots.first(where: { $0.conversationID == run.conversationID }) {
+            shelf.markCompletionSeen(slot, in: owner)
             owner.selectSlot(slot.id)
             navigate(.terminal)
         } else if let id = run.conversationID {
@@ -933,10 +993,12 @@ private struct Desktop: View {
 
     private func toggleDetail(_ target: StationDestination, from point: CGPoint) {
         layer = nil
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
-            if detail == target {
+        if detail == target {
+            withAnimation(detailCloseMotion) {
                 detail = nil
-            } else {
+            }
+        } else {
+            withAnimation(detailOpenMotion) {
                 detailOrigin = point
                 detail = target
             }
@@ -945,7 +1007,7 @@ private struct Desktop: View {
 
     private func closeDetail() {
         guard detail != nil else { return }
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+        withAnimation(detailCloseMotion) {
             detail = nil
         }
     }
@@ -991,13 +1053,18 @@ private struct Desktop: View {
         navigate(.terminal)
     }
     private func select(_ id: UUID) {
+        if let slot = workspace.slots.first(where: { $0.id == id }) {
+            shelf.markCompletionSeen(slot, in: workspace)
+        }
         workspace.selectSlot(id)
         navigate(.terminal)
     }
     private func openOverviewSession(_ owner: Workspace, _ entry: SidebarEntry) {
         shelf.activate(owner)
         switch entry {
-        case .live(let slot): owner.selectSlot(slot.id)
+        case .live(let slot):
+            shelf.markCompletionSeen(slot, in: owner)
+            owner.selectSlot(slot.id)
         case .saved(let thread): owner.resumeThread(thread.id)
         }
         navigate(.terminal)
@@ -1133,6 +1200,8 @@ private struct Desktop: View {
             navigate(filesOpen ? .terminal : .files)
         case .dashboard: toggleDetail(.dashboard, from: CGPoint(x: 0, y: 82))
         case .matrix: toggleDetail(.matrix, from: CGPoint(x: 0, y: 82))
+        case .scheduledTasks: showScheduledTasks(nil)
+        case .archives: showArchives()
         case .terminal:
             closeDetail()
             navigate(.terminal)
@@ -1145,7 +1214,7 @@ private struct Desktop: View {
             layer = .wheel
         case .sidebar: sidebar.toggle()
         case .palette: break
-        case .settings: show(.settings)
+        case .settings: openWindow(id: WorkbenchApp.settingsWindowID)
         case .prompts: show(.prompts)
         }
     }
@@ -1167,6 +1236,8 @@ private extension Action {
         case .open: return "选择目录并查看该项目的会话历史"
         case .matrix: return "查看多个项目的会话与运行状态"
         case .dashboard: return "按项目、模型和时间查看用量"
+        case .scheduledTasks: return "查看和管理定时任务"
+        case .archives: return "恢复或移除已归档项目"
         case .quickFile: return "按名称快速定位项目文件"
         case .contentSearch: return "搜索项目内容并跳转到匹配行"
         case .files: return "查看项目文件、编辑文本与检查 Git 差异"
@@ -1177,7 +1248,7 @@ private extension Action {
         case .nextSession: return "切到当前项目下一个已打开的会话"
         case .prompts: return "查看当前会话的输入并填回草稿"
         case .sidebar: return "显示或隐藏项目侧栏"
-        case .settings: return "设置主题、字体、启动恢复与 Agents"
+        case .settings: return "打开工作台设置"
         case .palette: return ""
         }
     }
@@ -1193,7 +1264,7 @@ private struct Palette: View {
     @State private var hovered: Action?
     private let groups: [(name: String, actions: [Action])] = [
         ("快速启动", [.launcher, .new, .newClaude, .newShell, .codexCLI]),
-        ("项目与面板", [.open, .project, .files, .splitTerminal, .matrix, .dashboard]),
+        ("项目与面板", [.open, .project, .files, .splitTerminal, .matrix, .dashboard, .scheduledTasks, .archives]),
         ("会话", [.terminal, .previousSession, .nextSession, .prompts]),
         ("视图与设置", [.sidebar, .settings])
     ]
@@ -1406,6 +1477,7 @@ private struct ProjectLauncher: View {
     let choose: (ProjectStartOption?) -> Void
     let create: (String, URL, ProjectStartOption?) -> String?
     let close: () -> Void
+    @AppStorage(AgentDisplayPreferences.storageKey) private var visibleAgentIDs = AgentDisplayPreferences.defaultValue
     @AppStorage("oneProjectLocation") private var savedLocation = ""
     @FocusState private var focused: Bool
     @State private var name = ""
@@ -1413,6 +1485,13 @@ private struct ProjectLauncher: View {
     @State private var installed: Set<WorkbenchTool>?
     @State private var selected: ProjectStartOption?
     @State private var hovered: ProjectStartOption?
+
+    private var visibleOptions: [ProjectStartOption] {
+        ProjectStartOption.allCases.filter { option in
+            option == .codexWorkbench || option.tool == .shell
+                || AgentDisplayPreferences.isVisible(option.tool, in: visibleAgentIDs)
+        }
+    }
 
     private var location: URL {
         if !savedLocation.isEmpty {
@@ -1465,7 +1544,7 @@ private struct ProjectLauncher: View {
                 }
             }.font(.system(size: 11, weight: .medium)).foregroundColor(popMuted).padding(.top, 14)
             HStack(spacing: 6) {
-                ForEach(ProjectStartOption.allCases) { option in
+                ForEach(visibleOptions) { option in
                     let available = installed?.contains(option.tool) == true
                     let active = selected == option
                     Button {
@@ -1516,9 +1595,15 @@ private struct ProjectLauncher: View {
             guard !Task.isCancelled else { return }
             installed = Set(tools)
             if tools.contains(.codex) {
-                selected = .codexCLI
+                selected = AgentDisplayPreferences.isVisible(.codex, in: visibleAgentIDs) ? .codexCLI : .codexWorkbench
             } else if let firstInstalled = tools.first {
                 selected = ProjectStartOption.defaultOption(for: firstInstalled)
+            }
+        }
+        .onChange(of: visibleAgentIDs) { _ in
+            if let selected, !visibleOptions.contains(selected) {
+                self.selected = visibleOptions.first { installed?.contains($0.tool) == true }
+                    ?? visibleOptions.first
             }
         }
         .onChange(of: name) { _ in message = nil }

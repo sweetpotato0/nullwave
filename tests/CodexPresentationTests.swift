@@ -5,18 +5,35 @@ import WebKit
 @MainActor private struct PresentationWindow: View {
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var workspace: Workspace
+    @StateObject private var scheduledTasks: ScheduledTaskStore
     @StateObject private var changes = GitChanges()
     @StateObject private var inspector = StationInspectorState()
     @State private var draft = ""
     @State private var worktreeRoot: URL?
+    let onSessionMenu: (SidebarEntry) -> Void
+
+    private static let scheduledTaskDefaults = UserDefaults(suiteName: "CodexPresentationTests-\(UUID().uuidString)")!
+
+    init(shelf: ProjectShelf, workspace: Workspace, onSessionMenu: @escaping (SidebarEntry) -> Void) {
+        self.onSessionMenu = onSessionMenu
+        _shelf = ObservedObject(wrappedValue: shelf)
+        _workspace = ObservedObject(wrappedValue: workspace)
+        _scheduledTasks = StateObject(wrappedValue: ScheduledTaskStore(
+            shelf: shelf,
+            persistence: ScheduledTaskPersistence(defaults: Self.scheduledTaskDefaults,
+                                                   key: "codex-presentation-tasks")
+        ))
+    }
+
     var body: some View {
         HStack(spacing: 2) {
-            OneSidebar(shelf: shelf, workspace: workspace, filesOpen: false, overviewOpen: false, usageOpen: false,
+            OneSidebar(shelf: shelf, workspace: workspace, scheduledTasks: scheduledTasks, filesOpen: false,
+                       overviewOpen: false, usageOpen: false, scheduledTasksOpen: false, archivesOpen: false,
                        onOverview: { _ in }, onUsage: { _ in }, onFiles: {},
                        onWorktreeFiles: { _, root in worktreeRoot = root }, onOpen: {}, onNew: {},
                        onArchives: {},
                        onSelect: { workspace.selectSlot($0) }, onResume: { workspace.resumeThread($0) }, onStep: { _ in },
-                       onWheel: { _, _ in }, onSessionMenu: { _, _, _ in }).frame(width: 258)
+                       onWheel: { _, _ in }, onSessionMenu: { _, entry, _ in onSessionMenu(entry) }).frame(width: 258)
             if let worktreeRoot {
                 StationInspector(workspace: workspace, changes: changes, state: inspector, projectOverride: worktreeRoot,
                                  onClose: { self.worktreeRoot = nil }, onReference: { _ in }, onReferenceRange: { _, _, _ in })
@@ -48,13 +65,29 @@ import WebKit
             let children: [NSObject] = attribute("accessibilityChildren") ?? []
             return [self] + children.flatMap { Element(node: $0).tree }
         }
-        @MainActor func click(_ window: NSWindow) {
+        @MainActor func click(_ window: NSWindow, secondary: Bool = false) {
             let point = window.convertPoint(fromScreen: NSPoint(x: rect.midX, y: rect.midY))
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let down: NSEvent.EventType = secondary ? .rightMouseDown : .leftMouseDown
+            let up: NSEvent.EventType = secondary ? .rightMouseUp : .leftMouseUp
+            for type in [down, up] {
                 let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: type == up ? 0 : 1)!
+                NSApp.postEvent(event, atStart: false)
+            }
+        }
+        @MainActor func drag(_ window: NSWindow, to point: CGPoint) {
+            let start = window.convertPoint(fromScreen: CGPoint(x: rect.midX, y: rect.midY))
+            let end = window.convertPoint(fromScreen: point)
+            let time = ProcessInfo.processInfo.systemUptime
+            func post(_ type: NSEvent.EventType, _ fraction: CGFloat) {
+                let position = CGPoint(x: start.x + (end.x - start.x) * fraction, y: start.y + (end.y - start.y) * fraction)
+                let event = NSEvent.mouseEvent(with: type, location: position, modifierFlags: [], timestamp: time + fraction * 0.15,
                     windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
                 NSApp.postEvent(event, atStart: false)
             }
+            post(.leftMouseDown, 0)
+            for step in 1...6 { post(.leftMouseDragged, CGFloat(step) / 6) }
+            post(.leftMouseUp, 1)
         }
         @MainActor func press(_ window: NSWindow) {
             let action = NSSelectorFromString("accessibilityPerformPress")
@@ -97,7 +130,8 @@ import WebKit
         let shelf = ProjectShelf()
         shelf.open(project)
         let work = shelf.current
-        let host = NSHostingView(rootView: PresentationWindow(shelf: shelf, workspace: work))
+        var menuSessionID: String?
+        let host = NSHostingView(rootView: PresentationWindow(shelf: shelf, workspace: work) { menuSessionID = $0.id })
         let win = NSWindow(contentRect: NSRect(x: 40, y: 80, width: 1080, height: 620),
                            styleMask: [.borderless], backing: .buffered, defer: false)
         win.contentView = host
@@ -117,6 +151,14 @@ import WebKit
             host.displayIfNeeded()
             NSApp.updateWindows()
             return Element(node: host).tree
+        }
+        guard let overview = tree().first(where: { $0.identifier == "sidebar-insight-overview" }),
+              let usage = tree().first(where: { $0.identifier == "sidebar-insight-usage" }),
+              let signal = tree().first(where: { $0.identifier == "sidebar-execution-signal" }),
+              !signal.rect.isEmpty, !overview.rect.isEmpty, !usage.rect.isEmpty,
+              signal.rect.maxY < overview.rect.minY, signal.rect.maxY < usage.rect.minY,
+              !signal.rect.intersects(overview.rect), !signal.rect.intersects(usage.rect) else {
+            throw Failure(description: "The session execution indicator must remain visible beneath the separate overview and usage entrances")
         }
         let title = "同名验证"
         // SwiftUI virtualizes the project list. Hit-test the scroll area to retrieve each actual row button.
@@ -875,7 +917,36 @@ import WebKit
             throw Failure(description: "Same-title sidebar buttons must be independently clickable")
         }
         print("PASS same-title Codex rows: " + nativeRow.label + " | " + cliRow.label)
-        nativeRow.click(win)
+        guard let originalOrder = work.savedProject?.sidebarOrder,
+              let nativeSlot = work.slots.first(where: { $0.id == native }),
+              let threadID = nativeSlot.nativeID else { throw Failure(description: "Missing session order") }
+        let lowerHalf = cliRow.rect.midY - cliRow.rect.height / 4
+        nativeRow.drag(win, to: CGPoint(x: win.frame.midX, y: lowerHalf))
+        nativeRow.click(win, secondary: true)
+        try await wait("Right-click after dragging outside the sidebar must target the original session") {
+            menuSessionID == nativeSlot.sidebarID
+        }
+        guard work.savedProject?.sidebarOrder == originalOrder, work.selectedID == cli else {
+            throw Failure(description: "Dragging outside the list or opening the menu changed order or selection")
+        }
+        print("PASS dropping outside the sidebar cancels the drag and right-click still opens the session menu")
+        // AppKit screen coordinates increase upwards.
+        nativeRow.drag(win, to: CGPoint(x: cliRow.rect.midX, y: lowerHalf))
+        try await wait("Dragging the session body below the CLI must update the visible and saved order") {
+            guard let source = row("Codex 工作台"), let target = row("Codex CLI") else { return false }
+            return source.rect.midY < target.rect.midY && work.selectedID == cli
+                && work.savedProject?.sidebarOrder?.suffix(2).elementsEqual([cli.uuidString, threadID]) == true
+        }
+        guard let moved = row("Codex 工作台"), let target = row("Codex CLI") else {
+            throw Failure(description: "Reordering must keep both rows visible")
+        }
+        moved.drag(win, to: CGPoint(x: target.rect.midX, y: target.rect.midY + target.rect.height / 4))
+        try await wait("Dragging back above the CLI must restore order without changing selection") {
+            guard let source = row("Codex 工作台"), let target = row("Codex CLI") else { return false }
+            return source.rect.midY > target.rect.midY && work.savedProject?.sidebarOrder == originalOrder && work.selectedID == cli
+        }
+        print("PASS dragging session rows in both directions saves the order and preserves selection")
+        row("Codex 工作台")?.click(win)
         try await wait("Sidebar click did not restore the native transcript") {
             work.selectedID == native && nativeTranscriptFillsPane() && !bodyHasTitle()
         }

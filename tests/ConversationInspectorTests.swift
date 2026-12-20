@@ -245,10 +245,16 @@ enum ConversationInspectorTests {
         try await press("open-Beta")
         try await wait("Beta transcript") { marker("Beta") && !marker("Alpha") }
         try await press("open-First.swift#L2")
+        try await wait("First.swift preview") { find("conversation-file-preview-open") != nil }
+        try await press("conversation-file-preview-open")
         try await wait("First.swift line 2") { highlighted("First", line: 2) }
         try await press("open-Second.swift#L3")
+        try await wait("Second.swift preview") { find("conversation-file-preview-open") != nil }
+        try await press("conversation-file-preview-open")
         try await wait("Second.swift line 3") { highlighted("Second", line: 3) }
         try await press("open-First.swift#L8")
+        try await wait("First.swift line 8 preview") { find("conversation-file-preview-open") != nil }
+        try await press("conversation-file-preview-open")
         try await wait("First.swift line 8 in existing tab") { highlighted("First", line: 8) }
         try await press("open-Alpha")
         try await wait("Repeated child activates its existing tab") { marker("Alpha") }

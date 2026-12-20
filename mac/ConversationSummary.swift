@@ -464,9 +464,8 @@ private struct ConversationSourceRow: View {
     let source: ConversationSource
     let compact: Bool
     let openFile: (TranscriptFileLink) -> Void
-    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
     @ObservedObject private var themeAppearance = ThemeAppearance.shared
-    private var theme: String { themeAppearance.previewTheme ?? savedTheme }
+    private var theme: String { themeAppearance.effectiveTheme }
     @State private var loaded: LoadedTranscriptImage?
     @State private var previewImage: LoadedTranscriptImage?
     @State private var showingPreview = false

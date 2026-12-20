@@ -1,13 +1,21 @@
 #!/bin/bash
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ "${1:-}" == agent-launch ]]; then
+    exec /bin/bash "$repo/tests/run-agent-launch.sh"
+fi
 case "${1:-}" in
     antigravity-launch) exec /bin/bash "$repo/tests/run-antigravity-launch.sh" ;;
+    kimi-launch) exec /bin/bash "$repo/tests/run-kimi-launch.sh" ;;
     app-lifecycle) tests=("$repo/tests/AppLifecycleTests.swift") ;;
+    agent-management) tests=("$repo/tests/AgentManagementTests.swift") ;;
+    agent-permissions) tests=("$repo/tests/AgentPermissionsTests.swift") ;;
+    app-data-directory) tests=("$repo/tests/AppDataDirectoryTests.swift") ;;
     conversation-inspector) tests=("$repo/tests/ConversationInspectorTests.swift") ;;
     child-polling) tests=("$repo/tests/ChildPollingTests.swift") ;;
     overview-scroll) tests=("$repo/tests/OverviewScrollTests.swift") ;;
-    session-badge) tests=("$repo"/tests/*BadgeTests.swift) ;;
+    overview-filter) tests=("$repo/tests/MatrixFilterTests.swift") ;;
+    session-badge) tests=("$repo"/tests/*BadgeTests.swift "$repo/tests/SessionAnimationTests.swift") ;;
     session-input) tests=("$repo/tests/SessionInputTests.swift") ;;
     scheduled-tasks) tests=("$repo/tests/ScheduledTaskTests.swift") ;;
     transcript-images) tests=("$repo/tests/TranscriptImageTests.swift") ;;
@@ -19,7 +27,8 @@ case "${1:-}" in
     codex-tui-events) tests=("$repo/tests/CodexTUIEventPresentationTests.swift") ;;
     transcript-work) tests=("$repo/tests/TranscriptWorkTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
-    *) echo "Usage: $0 {antigravity-launch|app-lifecycle|conversation-inspector|child-polling|overview-scroll|session-badge|session-input|scheduled-tasks|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events|transcript-work} [arguments ...]" >&2; exit 2 ;;
+    wechat) tests=("$repo/tests/WeChatTests.swift") ;;
+    *) echo "Usage: $0 {agent-launch|antigravity-launch|kimi-launch|app-lifecycle|agent-management|agent-permissions|conversation-inspector|child-polling|overview-scroll|overview-filter|session-badge|session-input|scheduled-tasks|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events|transcript-work|wechat} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift
@@ -35,6 +44,7 @@ for file in "$repo"/mac/*.swift; do
     fi
 done
 executable="$stage/test"
+optimization="-O"
 if [[ "$suite" == app-lifecycle ]]; then
     contents="$stage/AppLifecycleTests.app/Contents"
     executable="$contents/MacOS/Nullwave"
@@ -106,7 +116,10 @@ if [[ "$suite" == sidebar-launch ]]; then
     export CODEX_HOME="$stage/codex" CLAUDE_CONFIG_DIR="$stage/claude"
     set -- "$stage" "$@"
 fi
-if [[ "$suite" == session-badge ]]; then
+if [[ "$suite" == agent-management ]]; then
+    set -- "$stage" "$@"
+fi
+if [[ "$suite" == session-badge || "$suite" == wechat ]]; then
     contents="$stage/SessionBadgeTests.app/Contents"
     executable="$contents/MacOS/Nullwave"
     mkdir -p "$contents/MacOS" "$stage/codex" "$stage/claude"
@@ -117,8 +130,18 @@ if [[ "$suite" == session-badge ]]; then
     xcrun clang -O2 "$repo/mac/pty-session.c" -o "$contents/MacOS/pty-session"
     ln -s Nullwave "$contents/MacOS/workbench-core"
     export CODEX_HOME="$stage/codex" CLAUDE_CONFIG_DIR="$stage/claude"
+    if [[ "$suite" == wechat ]]; then
+        optimization="-Onone"
+        /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.nullwave.tests.wechat' "$contents/Info.plist"
+        export WORKBENCH_SHELL_BIN=/bin/sh
+        mkdir -p "$stage/bin"
+        for tool in CODEX CLAUDE KIMI GROK ANTIGRAVITY CURSOR CODEBUDDY; do
+            install -m 755 "$repo/tests/fixtures/WeChatAgent.sh" "$stage/bin/$tool"
+            export "WORKBENCH_${tool}_BIN=$stage/bin/$tool"
+        done
+    fi
     set -- "$stage" "$@"
 fi
-xcrun swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
+xcrun swiftc "$optimization" -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
     "${sources[@]}" "${tests[@]}" -o "$executable"
 "$executable" "$@"

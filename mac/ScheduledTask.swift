@@ -287,17 +287,27 @@ struct ScheduledTaskPersistence {
     static let saveKey = "scheduledTasks.v1"
     private let defaults: UserDefaults
     private let key: String
+    private let usesAppDataDirectory: Bool
     static let maximumStoredBytes = 8 * 1_024 * 1_024
     static let maximumTasks = 100
     static let maximumRuns = 500
 
-    init(defaults: UserDefaults = .standard, key: String = saveKey) {
+    init(defaults: UserDefaults = .standard, key: String = saveKey, usesAppDataDirectory: Bool = false) {
         self.defaults = defaults
         self.key = key
+        self.usesAppDataDirectory = usesAppDataDirectory
     }
 
+    static var applicationData: Self { Self(usesAppDataDirectory: true) }
+
     func load() throws -> ScheduledTaskSnapshot {
-        guard let data = defaults.data(forKey: key) else { return ScheduledTaskSnapshot() }
+        let data: Data?
+        if usesAppDataDirectory {
+            data = try AppDataDirectory.readData(fileName: "scheduled-tasks.json", legacyKey: key, defaults: defaults)
+        } else {
+            data = defaults.data(forKey: key)
+        }
+        guard let data else { return ScheduledTaskSnapshot() }
         guard data.count <= Self.maximumStoredBytes else { throw ScheduledTaskStorageError.tooLarge }
         let snapshot = try JSONDecoder().decode(ScheduledTaskSnapshot.self, from: data)
         guard snapshot.version == 1 else { throw ScheduledTaskStorageError.unsupportedVersion }
@@ -309,7 +319,11 @@ struct ScheduledTaskPersistence {
         try Self.validate(snapshot)
         let data = try JSONEncoder().encode(snapshot)
         guard data.count <= Self.maximumStoredBytes else { throw ScheduledTaskStorageError.tooLarge }
-        defaults.set(data, forKey: key)
+        if usesAppDataDirectory {
+            try AppDataDirectory.writeData(data, fileName: "scheduled-tasks.json", legacyKey: key, defaults: defaults)
+        } else {
+            defaults.set(data, forKey: key)
+        }
     }
 
     private static func validate(_ snapshot: ScheduledTaskSnapshot) throws {

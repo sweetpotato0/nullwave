@@ -11,6 +11,11 @@ enum KimiTerminalReport: Equatable {
         return UUID(uuidString: tail)?.uuidString.lowercased() == tail.lowercased()
     }
 
+    static func normalizedID(_ value: String) -> String? {
+        if let id = UUID(uuidString: value) { return id.uuidString.lowercased() }
+        return validID(value) ? value : nil
+    }
+
     static func parse(_ value: String, token: String, pid: Int32, project: URL, now: Date = Date()) -> Self? {
         guard !token.isEmpty, value.utf8.count <= 2048,
               let split = value.range(of: ":mac=", options: .backwards) else { return nil }
@@ -29,7 +34,8 @@ enum KimiTerminalReport: Equatable {
               URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath().path == project.standardizedFileURL.resolvingSymlinksInPath().path,
               let args = fields["argv"]?.components(separatedBy: ","), args.count == 3,
               let command = decode(args[0]), ["kimi", "kimi-code", "kimi-cli"].contains((command as NSString).lastPathComponent),
-              ["-r", "-S", "--session"].contains(decode(args[1])), let id = decode(args[2]), validID(id) else { return nil }
+              let option = decode(args[1]), ["-r", "-S", "--session"].contains(option),
+              let id = decode(args[2]), validID(id) || option == "--session" && UUID(uuidString: id) != nil else { return nil }
         return .session(id)
     }
 

@@ -23,9 +23,8 @@ struct MatrixPreviewImage: View {
     var directory: URL? = nil
     @Environment(\.displayScale) private var scale
     @Environment(\.colorScheme) private var scheme
-    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
     @ObservedObject private var themeAppearance = ThemeAppearance.shared
-    private var theme: String { themeAppearance.previewTheme ?? savedTheme }
+    private var theme: String { themeAppearance.effectiveTheme }
     @State private var image: CGImage?
     @State private var lastRender: TimeInterval = 0
 

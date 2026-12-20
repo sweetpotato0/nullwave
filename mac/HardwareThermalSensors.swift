@@ -9,8 +9,9 @@ struct HardwareThermalReading: Sendable {
     let fans: [Double?]?
 }
 
-/// Open once per visible resource panel. All IOKit work belongs on its sampling task.
-final class HardwareThermalSensors {
+/// The shared sampler serializes reads and keeps IOKit work off the UI thread.
+/// Its sensor instance is touched by only one active sampling task.
+final class HardwareThermalSensors: @unchecked Sendable {
     private var connection: io_connect_t = 0
     private var cpuKeys: [Key] = []
     private var fanKeys: [Key?]?

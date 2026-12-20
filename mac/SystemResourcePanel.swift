@@ -184,13 +184,13 @@ struct SystemResourcePanel: View {
 private struct HardwareReadingsStrip: View {
     let reading: HardwareResourceReading?
 
-    private var missing: String { reading == nil ? "测量中…" : "未提供" }
+    private var missing: String { reading?.thermalResolved == true ? "未提供" : "测量中…" }
 
     var body: some View {
         HStack(spacing: 10) {
-            let temp = reading?.thermal.cpuCelsius.map { String(format: "%.1f °C", $0) } ?? missing
+            let temp = reading?.thermal?.cpuCelsius.map { String(format: "%.1f °C", $0) } ?? missing
             field("CPU 温度", value: temp, help: "可读取的 CPU 核心与裸片温度传感器的平均值", id: "temperature")
-            let fans = reading?.thermal.fans
+            let fans = reading?.thermal?.fans
             field("风扇转速", value: fanText(fans), help: fanDetails(fans), id: "fans")
             let disk = reading?.disk
             let title = disk.map { String(format: "启动盘占用 · %.0f%%", 100 * Double($0.used) / Double($0.total)) } ?? "启动盘占用"

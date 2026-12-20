@@ -2,14 +2,14 @@ import Foundation
 import SwiftUI
 
 private enum DashInk {
-    static let panel = NWInk.panel
-    static let line = NWInk.edge
-    static let quiet = NWInk.muted
-    static let ink = NWInk.text
-    static let blue = NWInk.green
-    static let mint = OneStyle.ink(0x80d7b8)
-    static let peach = NWInk.amber
-    static let violet = OneStyle.ink(0x92b4f0)
+    static var panel: Color { NWInk.panel }
+    static var line: Color { NWInk.edge }
+    static var quiet: Color { NWInk.muted }
+    static var ink: Color { NWInk.text }
+    static var blue: Color { NWInk.cyan }
+    static var mint: Color { NWInk.emerald }
+    static var peach: Color { NWInk.amber }
+    static var violet: Color { OneStyle.accent(0, theme: ThemeAppearance.shared.effectiveTheme) }
 }
 
 struct UsageSample {
@@ -85,16 +85,44 @@ struct LogSummary {
     var hasUsageGap = false
 }
 
-private struct LogCacheEntry {
-    let revision: UInt64
-    let identity: FileIdentity
-    let size: UInt64
-    let modified: Date
-    let scanner: RolloutScanner
-    let value: LogSummary
+private struct RustRolloutActivity: Decodable {
+    let date: Double
+    let model: String
+    let turn: String
 }
 
-private struct FileIdentity: Equatable {
+private struct RustRolloutUsage: Decodable {
+    let date: Double
+    let model: String
+    let total: Int
+    let input: Int?
+    let cached: Int?
+    let written: Int?
+    let output: Int?
+}
+
+private struct RustRolloutQuotaWindow: Decodable {
+    let name: String
+    let used: Double
+    let reset: Double?
+}
+
+private struct RustRolloutEntry: Decodable {
+    let id: String
+    let activity: [RustRolloutActivity]
+    let usage: [RustRolloutUsage]
+    let quotaStamp: Double?
+    let quota: [RustRolloutQuotaWindow]
+    let latestModel: String?
+    let latestEffort: String?
+    let latestTotal: Int?
+    let contextWindow: Int?
+    let lastUsage: RustRolloutUsage?
+    let totalUsage: RustRolloutUsage?
+    let hasGap: Bool
+}
+
+private struct RolloutFileIdentity: Equatable {
     let device: UInt64?
     let inode: UInt64?
 
@@ -106,225 +134,203 @@ private struct FileIdentity: Equatable {
     var isStable: Bool { device != nil && inode != nil }
 }
 
-private struct RolloutScanner {
-    private static let eventMarkers = ["token_count", "turn_context", "task_started", "session_meta"].map { Data($0.utf8) }
-    private(set) var offset: UInt64 = 0
-    private var currentModel = "未标记模型"
-    private var previous: SessionUsage?
-    private var previousTurn: String?
-    private var summary = LogSummary()
-    private var inOwnSegment: Bool
-    private var buffer = Data()
-    private var dropping = false
-    private(set) var tail = Data()
+private struct RolloutRevision: Equatable {
+    let identity: RolloutFileIdentity
+    let size: UInt64
+    let modified: Date
+    let path: String
+    let forked: Bool
+    let createdAt: Date?
 
-    init(thread: SessionThread) {
-        inOwnSegment = thread.forkedFromID == nil
-        if !inOwnSegment { summary.hasUsageGap = true }
-    }
-
-    mutating func append(_ chunk: Data, thread: SessionThread, precise: ISO8601DateFormatter,
-                         seconds: ISO8601DateFormatter, calendar: Calendar) {
-        if chunk.count >= 256 {
-            tail = Data(chunk.suffix(256))
-        } else {
-            tail = Data(tail.suffix(256 - chunk.count)) + chunk
-        }
-        var start = chunk.startIndex
-        while start < chunk.endIndex {
-            let end = chunk[start...].firstIndex(of: 10) ?? chunk.endIndex
-            if !dropping {
-                if buffer.count + end - start <= 2 * 1024 * 1024 {
-                    buffer.append(chunk[start..<end])
-                } else {
-                    buffer.removeAll(keepingCapacity: false)
-                    dropping = true
-                }
-            }
-            guard end != chunk.endIndex else { break }
-            if !dropping { process(buffer[...], thread: thread, precise: precise, seconds: seconds, calendar: calendar) }
-            buffer.removeAll(keepingCapacity: true)
-            dropping = false
-            start = chunk.index(after: end)
-        }
-        offset += UInt64(chunk.count)
-    }
-
-    mutating func discardScratchBuffer() {
-        if buffer.isEmpty { buffer = Data() }
-    }
-
-    func snapshot(thread: SessionThread, precise: ISO8601DateFormatter,
-                  seconds: ISO8601DateFormatter, calendar: Calendar) -> LogSummary {
-        guard !dropping, !buffer.isEmpty else { return summary }
-        var preview = self
-        preview.process(buffer[...], thread: thread, precise: precise, seconds: seconds, calendar: calendar)
-        return preview.summary
-    }
-
-    func matchesTail(in handle: FileHandle) throws -> Bool {
-        guard !tail.isEmpty else { return true }
-        try handle.seek(toOffset: offset - UInt64(tail.count))
-        return try handle.read(upToCount: tail.count) == tail
-    }
-
-    private mutating func process(_ row: Data.SubSequence, thread: SessionThread,
-                                  precise: ISO8601DateFormatter, seconds: ISO8601DateFormatter,
-                                  calendar: Calendar) {
-        guard Self.eventMarkers.contains(where: { row.range(of: $0) != nil }),
-              let obj = try? JSONSerialization.jsonObject(with: row) as? [String: Any],
-              let type = obj["type"] as? String, let payload = obj["payload"] as? [String: Any],
-              let time = obj["timestamp"] as? String else { return }
-        if type == "session_meta" {
-            if let sessionID = payload["id"] as? String { inOwnSegment = sessionID == thread.id }
-            if (payload["forked_from_id"] as? String) != nil || (payload["forked_from_thread_id"] as? String) != nil {
-                summary.hasUsageGap = true
-            }
-            return
-        }
-        let event = payload["type"] as? String
-        guard inOwnSegment, type == "turn_context" || (type == "event_msg" && (event == "task_started" || event == "token_count")),
-              let date = precise.date(from: time) ?? seconds.date(from: time),
-              thread.forkedFromID == nil || date >= (thread.createdAt ?? .distantPast) else { return }
-        let hour = calendar.dateInterval(of: .hour, for: date)?.start ?? date
-        if type == "turn_context" || (type == "event_msg" && payload["type"] as? String == "task_started") {
-            guard let turn = payload["turn_id"] as? String else { return }
-            previousTurn = turn
-            if let model = payload["model"] as? String {
-                summary.activity[DayKey(date: hour, model: "未标记模型")]?.remove(turn)
-                currentModel = model
-                summary.latestModel = model
-                summary.latestEffort = payload["effort"] as? String
-            } else if type != "turn_context" {
-                currentModel = "未标记模型"
-            }
-            summary.activity[DayKey(date: hour, model: currentModel), default: []].insert(turn)
-            return
-        }
-        guard type == "event_msg", payload["type"] as? String == "token_count" else { return }
-        if let limits = payload["rate_limits"] as? [String: Any] {
-            var windows: [QuotaWindow] = []
-            for name in ["primary", "secondary"] {
-                guard let window = limits[name] as? [String: Any], let percent = window["used_percent"] as? Double else { continue }
-                let mins = (window["window_minutes"] ?? window["window_duration_mins"]) as? Int
-                let period = mins.map { $0 % 1440 == 0 ? "\($0 / 1440) 天" : ($0 % 60 == 0 ? "\($0 / 60) 小时" : "\($0) 分钟") }
-                let reset = (window["resets_at"] as? Double).map { Date(timeIntervalSince1970: $0) }
-                windows.append(QuotaWindow(name: period ?? name, used: percent, reset: reset))
-            }
-            if !windows.isEmpty { summary.quota = AccountQuota(stamp: date, windows: windows) }
-        }
-        guard let info = payload["info"] as? [String: Any], let cumulative = info["total_token_usage"] as? [String: Any],
-              let total = SessionUsage(cumulative, nativeLog: true) else { return }
-        let last = (info["last_token_usage"] as? [String: Any]).flatMap { SessionUsage($0, nativeLog: true) }
-        summary.totalUsage = total
-        if let last { summary.lastUsage = last }
-        if let window = info["model_context_window"] as? Int, window > 0 { summary.contextWindow = window }
-        let initial = previous == nil
-        let delta = total.total - (previous?.total ?? 0)
-        guard delta != 0 else { return }
-        let base = previous
-        previous = total
-        summary.latestTotal = total.total
-        guard delta > 0 else { summary.hasUsageGap = true; return }
-        if initial && (last?.total != total.total || summary.hasUsageGap) {
-            summary.hasUsageGap = true
-            guard let last, last.total > 0 else { return }
-            let sample = UsageSample(date: date, model: currentModel, total: last.total, input: last.input,
-                                     cached: last.cachedInput, written: last.cacheWriteInput, output: last.output)
-            summary.usage[DayKey(date: hour, model: currentModel), default: Meter()].add(sample)
-        } else {
-            func difference(_ value: Int?, _ old: Int?) -> Int? {
-                guard let value, let old = initial ? 0 : old, value >= old else { return nil }
-                return value - old
-            }
-            let sample = UsageSample(date: date, model: currentModel, total: delta,
-                                     input: difference(total.input, base?.input),
-                                     cached: difference(total.cachedInput, base?.cachedInput),
-                                     written: difference(total.cacheWriteInput, base?.cacheWriteInput),
-                                     output: difference(total.output, base?.output))
-            summary.usage[DayKey(date: hour, model: currentModel), default: Meter()].add(sample)
-        }
-        if let turn = previousTurn { summary.activity[DayKey(date: hour, model: currentModel), default: []].insert(turn) }
+    init?(_ thread: SessionThread) {
+        guard let path = thread.rolloutPath,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.uint64Value,
+              let modified = attrs[.modificationDate] as? Date else { return nil }
+        identity = RolloutFileIdentity(attrs)
+        self.size = size
+        self.modified = modified
+        self.path = path
+        forked = thread.forkedFromID != nil
+        createdAt = forked ? thread.createdAt : nil
     }
 }
 
-// The app-server supplies the rollout path after applying the project filter.
-// Only metadata and token-count events enter this in-memory cache.
+private struct RolloutCacheEntry {
+    let revision: RolloutRevision
+    let value: LogSummary
+}
+
+// Rollout JSONL is scanned by workbench-core. Swift only receives compact,
+// already aggregated activity and token samples for presentation.
 actor DashboardIndex {
-    static let shared = DashboardIndex()
-    private var cache: [String: LogCacheEntry] = [:]
-    private var nextRevision: UInt64 = 0
+    static let shared = DashboardIndex(scanRollouts: invoke)
+    private let scanRollouts: ([SessionThread]) async throws -> Data
+    private typealias Request = (thread: SessionThread, revision: RolloutRevision)
+    private var cache: [String: RolloutCacheEntry] = [:]
+    private var currentScan: (requests: [String: Request], task: Task<[String: LogSummary], Never>)?
+
+    init(scanRollouts: @escaping ([SessionThread]) async throws -> Data) {
+        self.scanRollouts = scanRollouts
+    }
 
     func read(_ threads: [SessionThread]) async -> [String: LogSummary] {
-        if threads.count > 1, cache.count > max(256, threads.count * 2) {
-            let wanted = Set(threads.map(\.id))
-            cache = cache.filter { wanted.contains($0.key) }
-        }
+        guard !threads.isEmpty, !Task.isCancelled else { return [:] }
         var result: [String: LogSummary] = [:]
+        var pending: [String: Request] = [:]
         for thread in threads {
-            if Task.isCancelled { return [:] }
-            await Task.yield()
-            guard let path = thread.rolloutPath, let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-                  attrs[.type] as? FileAttributeType == .typeRegular,
-                  let size = (attrs[.size] as? NSNumber)?.uint64Value, let modified = attrs[.modificationDate] as? Date else { continue }
-            let identity = FileIdentity(attrs)
-            if let old = cache[thread.id], old.identity == identity, old.size == size, old.modified == modified {
+            guard !Task.isCancelled else { return [:] }
+            guard let revision = RolloutRevision(thread) else { continue }
+            if let old = cache[thread.id], old.revision == revision {
                 result[thread.id] = old.value
-                continue
+            } else {
+                pending[thread.id] = (thread, revision)
             }
-            let prior = cache[thread.id].flatMap { old in
-                old.identity == identity && identity.isStable && size > old.size ? old.scanner : nil
+        }
+        // Readers of the same revision share success and failure. The scanning
+        // task clears its slot before waking them: awaiting a completed task
+        // can otherwise retry synchronously and starve the cache writer.
+        while !pending.isEmpty, let active = currentScan {
+            let scanned = await active.task.value
+            guard !Task.isCancelled else { return [:] }
+            for (id, item) in pending where active.requests[id]?.revision == item.revision {
+                result[id] = scanned[id]
+                pending.removeValue(forKey: id)
             }
-            // Revisions order observed file versions, including truncations and replacements.
-            // Another caller can index this thread while scan yields to the actor.
-            nextRevision += 1
-            let revision = nextRevision
-            if let entry = await scan(URL(fileURLWithPath: path), thread: thread, identity: identity,
-                                      size: size, modified: modified, revision: revision, from: prior) {
-                if let current = cache[thread.id], current.revision > revision {
-                    result[thread.id] = current.value
-                } else {
-                    cache[thread.id] = entry
-                    result[thread.id] = entry.value
+        }
+        guard !pending.isEmpty, !Task.isCancelled else { return result }
+        let task = Task { [pending] in
+            defer { currentScan = nil }
+            return await scan(pending)
+        }
+        currentScan = (pending, task)
+        let scanned = await task.value
+        guard !Task.isCancelled else { return [:] }
+        result.merge(scanned) { _, new in new }
+        return result
+    }
+
+    private func scan(_ pending: [String: Request]) async -> [String: LogSummary] {
+        guard let data = try? await scanRollouts(pending.values.map(\.thread)),
+              let entries = try? JSONDecoder().decode([RustRolloutEntry].self, from: data) else { return [:] }
+        var result: [String: LogSummary] = [:]
+        for entry in entries {
+            guard let item = pending[entry.id], let current = RolloutRevision(item.thread),
+                  current.identity == item.revision.identity,
+                  current == item.revision || current.size > item.revision.size else { continue }
+            let value = Self.logSummary(from: entry)
+            // A running session may append while Rust reads. Return the snapshot,
+            // but only cache an unchanged file so the next read sees new tokens.
+            if current.identity.isStable && current == item.revision {
+                if cache.count >= 256, cache[entry.id] == nil, let evicted = cache.keys.first {
+                    cache.removeValue(forKey: evicted)
                 }
+                cache[entry.id] = RolloutCacheEntry(revision: current, value: value)
             }
+            result[entry.id] = value
         }
         return result
     }
 
-    private func scan(_ file: URL, thread: SessionThread, identity: FileIdentity,
-                      size: UInt64, modified: Date, revision: UInt64,
-                      from previous: RolloutScanner?) async -> LogCacheEntry? {
-        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
-        defer { try? handle.close() }
-        let precise = ISO8601DateFormatter()
-        precise.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let seconds = ISO8601DateFormatter()
-        let calendar = Calendar.current
-        var scanner = previous ?? RolloutScanner(thread: thread)
-        if previous != nil, scanner.offset > 0 {
-            do {
-                if try !scanner.matchesTail(in: handle) { scanner = RolloutScanner(thread: thread) }
-                try handle.seek(toOffset: scanner.offset)
-            } catch { return nil }
+    private static func encodeField(_ value: Data, into output: inout Data) {
+        output.append(Data("\(value.count):".utf8))
+        output.append(value)
+    }
+
+    // Match the byte-count-prefixed fields and limits in src/rollout.rs.
+    private static func encode(_ threads: [SessionThread]) throws -> Data {
+        var data = Data()
+        for thread in threads {
+            encodeField(Data(thread.id.utf8), into: &data)
+            encodeField(Data((thread.rolloutPath ?? "").utf8), into: &data)
+            encodeField(Data((thread.forkedFromID == nil ? "0" : "1").utf8), into: &data)
+            let created = thread.createdAt.map { String($0.timeIntervalSince1970) } ?? ""
+            encodeField(Data(created.utf8), into: &data)
+            guard data.count <= 2 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
         }
-        var bytesSinceYield = 0
-        do {
-            while scanner.offset < size {
-                let remaining = Int(min(64 * 1024, size - scanner.offset))
-                guard !Task.isCancelled, let chunk = try handle.read(upToCount: remaining),
-                      !chunk.isEmpty else { return nil }
-                scanner.append(chunk, thread: thread, precise: precise, seconds: seconds, calendar: calendar)
-                bytesSinceYield += chunk.count
-                if bytesSinceYield >= 256 * 1024 {
-                    bytesSinceYield = 0
-                    await Task.yield()
-                }
+        return data
+    }
+
+    private nonisolated static func invoke(_ threads: [SessionThread]) async throws -> Data {
+        try await Task.detached(priority: .utility) {
+            guard let binary = Bundle.main.executableURL?.deletingLastPathComponent()
+                .appendingPathComponent("workbench-core") else {
+                throw CocoaError(.fileNoSuchFile)
             }
-        } catch { return nil }
-        scanner.discardScratchBuffer()
-        let value = scanner.snapshot(thread: thread, precise: precise, seconds: seconds, calendar: calendar)
-        return LogCacheEntry(revision: revision, identity: identity, size: scanner.offset, modified: modified, scanner: scanner, value: value)
+            let request = try encode(threads)
+            let process = Process()
+            process.executableURL = binary
+            process.arguments = ["rollout-usage", "--project", NSHomeDirectory()]
+            let output = Pipe()
+            let input = Pipe()
+            process.standardOutput = output
+            process.standardError = output
+            process.standardInput = input
+            try process.run()
+            let writer = input.fileHandleForWriting
+            let reader = output.fileHandleForReading
+            defer {
+                try? writer.close()
+                try? reader.close()
+                if process.isRunning { process.terminate() }
+                process.waitUntilExit()
+            }
+            // rollout-usage consumes the entire bounded request before emitting JSON.
+            try writer.write(contentsOf: request)
+            try writer.close()
+            var data = Data()
+            while let chunk = try reader.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                guard data.count + chunk.count <= 8 * 1024 * 1024 + 1 else { throw CocoaError(.fileReadTooLarge) }
+                data.append(chunk)
+            }
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { throw CocoaError(.fileReadUnknown) }
+            return data
+        }.value
+    }
+
+    private static func sessionUsage(_ value: RustRolloutUsage?) -> SessionUsage? {
+        guard let value else { return nil }
+        var fields: [String: Any] = ["total_tokens": value.total]
+        if let input = value.input { fields["input_tokens"] = input }
+        if let cached = value.cached { fields["cached_input_tokens"] = cached }
+        if let written = value.written { fields["cache_write_input_tokens"] = written }
+        if let output = value.output { fields["output_tokens"] = output }
+        return SessionUsage(fields, nativeLog: true)
+    }
+
+    private static func logSummary(from entry: RustRolloutEntry) -> LogSummary {
+        var summary = LogSummary()
+        let calendar = Calendar.current
+        for activity in entry.activity {
+            let date = Date(timeIntervalSince1970: activity.date)
+            let hour = calendar.dateInterval(of: .hour, for: date)?.start ?? date
+            summary.activity[DayKey(date: hour, model: activity.model), default: []].insert(activity.turn)
+        }
+        for sample in entry.usage {
+            let date = Date(timeIntervalSince1970: sample.date)
+            let value = UsageSample(date: date, model: sample.model, total: sample.total,
+                                    input: sample.input, cached: sample.cached,
+                                    written: sample.written, output: sample.output)
+            summary.usage[DayKey(date: calendar.dateInterval(of: .hour, for: date)?.start ?? date,
+                                 model: sample.model), default: Meter()].add(value)
+        }
+        if let stamp = entry.quotaStamp {
+            let windows = entry.quota.map {
+                QuotaWindow(name: $0.name, used: $0.used,
+                            reset: $0.reset.map { Date(timeIntervalSince1970: $0) })
+            }
+            summary.quota = AccountQuota(stamp: Date(timeIntervalSince1970: stamp), windows: windows)
+        }
+        summary.totalUsage = sessionUsage(entry.totalUsage)
+        summary.lastUsage = sessionUsage(entry.lastUsage)
+        summary.contextWindow = entry.contextWindow
+        summary.latestEffort = entry.latestEffort
+        summary.latestModel = entry.latestModel
+        summary.latestTotal = entry.latestTotal
+        summary.hasUsageGap = entry.hasGap
+        return summary
     }
 }
 
@@ -347,8 +353,6 @@ private enum DashPeriod: String, CaseIterable {
 
 private struct DashboardTotals {
     var byBucket: [Date: Meter] = [:]
-    var cost = UsageCost()
-    var bucketCost: [Date: UsageCost] = [:]
     var sessions: [Date: Set<String>] = [:]
     var byModel: [String: Meter] = [:]
     var byProject: [String: Meter] = [:]
@@ -368,31 +372,28 @@ private final class DashboardTotalsCache {
 }
 
 private enum DashMeasure: String, CaseIterable {
-    case tokens = "Tokens", cost = "成本", sessions = "活跃会话"
+    case requests = "请求数", tokens = "Tokens", sessions = "活跃会话"
 }
-private enum DashGroup: String, CaseIterable { case agent = "按 Agent", model = "按模型", project = "按项目" }
+private enum DashGroup: String, CaseIterable { case model = "按模型", project = "按项目" }
 
 @MainActor
 struct OneDashboard: View {
     @ObservedObject var shelf: ProjectShelf
     @ObservedObject var workspace: Workspace
     @State private var period: DashPeriod = .overview
-    @State private var measure: DashMeasure = .tokens
-    @State private var group: DashGroup = .agent
+    @State private var measure: DashMeasure = .requests
+    @State private var group: DashGroup = .model
     @State private var filterModel: String?
     @State private var filterProject: URL?
     @State private var selectedBucket: Date?
-    @State private var detailModels = false
     @State private var showComposition = false
-    @State private var detailsGroup: DashGroup = .agent
-    @State private var search = ""
+    @State private var showingAllGroups = false
     @State private var loading = false
     @State private var refresh = 0
     @State private var indexedOnce = false
     @State private var logs: [String: LogSummary] = [:]
     @State private var logsRevision = 0
     @State private var totalsCache = DashboardTotalsCache()
-    @AppStorage(OnePricing.preferenceKey) private var customPricing = Data()
 
     private var calendar: Calendar { .current }
     private var range: DateInterval {
@@ -465,18 +466,11 @@ struct OneDashboard: View {
         keyHasher.combine(calendar.timeZone.identifier)
         keyHasher.combine(filterModel)
         keyHasher.combine(filterProject)
-        keyHasher.combine(customPricing)
         let key = keyHasher.finalize()
         if totalsCache.key == key, let cached = totalsCache.value { return cached }
 
         let bounds = range, cal = calendar
         var values = DashboardTotals()
-        let pricing = OnePricing(custom: customPricing)
-        func addCost(_ meter: Meter, model: String, date: Date) {
-            let estimate = pricing.estimate(meter, model: model)
-            values.cost.add(estimate)
-            values.bucketCost[date, default: UsageCost()].add(estimate)
-        }
         var projectsByThread: [String: String] = [:]
         for owner in visibleProjects {
             if let path = owner.projectURL?.path {
@@ -512,7 +506,6 @@ struct OneDashboard: View {
             }
             for (key, data) in log?.usage ?? [:] where matches(key.date, key.model) {
                 values.total.merge(data)
-                addCost(data, model: key.model, date: bucket(key.date))
                 values.byBucket[bucket(key.date), default: Meter()].merge(data)
                 values.byModel[key.model, default: Meter()].merge(data)
                 if let path = projectsByThread[row.id] { values.byProject[path, default: Meter()].merge(data) }
@@ -528,7 +521,6 @@ struct OneDashboard: View {
                                        written: sample.usage.cacheWriteInput, output: sample.usage.output)
                 var meter = Meter()
                 meter.add(part)
-                addCost(meter, model: part.model, date: bucket(part.date))
                 values.total.add(part)
                 values.byBucket[bucket(part.date), default: Meter()].add(part)
                 values.byModel[part.model, default: Meter()].add(part)
@@ -554,11 +546,13 @@ struct OneDashboard: View {
                 VStack(alignment: .leading, spacing: 20) {
                     header
                     filters
-                    HStack {
-                        Text("\(period == .overview ? "All" : dateText(range.start)) – \(dateText(range.end.addingTimeInterval(-1))) · \(calendar.timeZone.identifier)")
+                    HStack(spacing: 8) {
+                        Circle().fill(stats.partial ? DashInk.peach : DashInk.mint).frame(width: 5, height: 5)
+                        Text("\(period == .overview ? "All" : dateText(range.start)) – \(dateText(range.end.addingTimeInterval(-1)))")
+                        if stats.partial { Text("部分记录") }
                         Spacer()
                         if loading { ProgressView().controlSize(.small) }
-                        Text((stats.partial ? "部分记录 · " : "") + "用量覆盖 \(stats.knownUsage.count)/\(stats.allSessions.count) 个会话")
+                        Text("\(stats.knownUsage.count) / \(stats.allSessions.count) 个会话已计入")
                     }
                     .font(.system(size: 10)).foregroundColor(DashInk.quiet).padding(.top, 3)
                     kpis(stats, compact: contentWidth < 650).padding(.top, 4)
@@ -575,7 +569,6 @@ struct OneDashboard: View {
                         } else { composition(stats); quota(stats) }
                     }
                     if period == .overview { heatmap(stats) }
-                    details(stats)
                 }
                 .frame(width: contentWidth)
                 .padding(.vertical, 29)
@@ -607,9 +600,8 @@ struct OneDashboard: View {
             Text("用量分析").font(.system(size: 30, weight: .bold)).tracking(-1.2)
             HStack(spacing: 5) {
                 Circle().fill(sourceRows.isEmpty ? DashInk.quiet : DashInk.mint).frame(width: 6, height: 6)
-                Text("\(sourceRows.count) 个会话 · Codex").font(.system(size: 11))
-            }.padding(.horizontal, 8).padding(.vertical, 4)
-                .foregroundColor(DashInk.quiet)
+                Text("\(sourceRows.count) 个会话").font(.system(size: 11))
+            }.padding(.horizontal, 8).padding(.vertical, 4).foregroundColor(DashInk.quiet)
             Spacer()
             Button { for owner in visibleProjects { owner.refreshHistory() }; refresh += 1 } label: {
                 Label("刷新", systemImage: "arrow.clockwise").font(.system(size: 11))
@@ -641,7 +633,6 @@ struct OneDashboard: View {
 
     private var menus: some View {
         HStack(spacing: 6) {
-            HStack(spacing: 6) { OneToolGlyph(tool: .codex, size: 14); Text("Codex") }.dashControl()
             Menu {
                 Button("全部项目") { filterProject = nil }
                 ForEach(shelf.projects, id: \.projectURL) { owner in
@@ -662,27 +653,38 @@ struct OneDashboard: View {
     private func kpis(_ stats: DashboardTotals, compact: Bool) -> some View {
         let meter = stats.total
         let hit = meter.fullInput && meter.fullCache && meter.input > 0 ? String(format: "%.1f%%", 100 * Double(meter.cached) / Double(meter.input)) : "—"
-        let cols = Array(repeating: GridItem(.flexible(), spacing: 1, alignment: .leading), count: compact ? 2 : 4)
-        return LazyVGrid(columns: cols, alignment: .leading, spacing: 1) {
-            kpi("sparkles", "累计 Token", meter.count > 0 ? abbreviated(meter.total) : "—", "已记录的模型用量", DashInk.blue)
-            kpi("dollarsign.circle", "API 等值估算", stats.cost.label, stats.cost.detail, DashInk.peach)
-            kpi("square.3.layers.3d", "活跃会话", "\(stats.allSessions.count)", "\(stats.days.count) 个有记录的自然日", DashInk.mint)
-            kpi("gauge.medium", "输入缓存命中率", hit, "缓存读取 / 输入总量", DashInk.mint)
-        }.background(DashInk.line)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(DashInk.line))
+        let cols = Array(repeating: GridItem(.flexible(), spacing: 9, alignment: .leading), count: compact ? 2 : 4)
+        return LazyVGrid(columns: cols, alignment: .leading, spacing: 9) {
+            kpi("arrow.up.right.circle.fill", "请求次数", meter.count.formatted(), "本周期已记录请求", DashInk.blue)
+            kpi("circle.hexagongrid.fill", "累计 Token", meter.count > 0 ? abbreviated(meter.total) : "—", "输入、缓存与输出总量", DashInk.violet)
+            kpi("square.3.layers.3d.fill", "活跃会话", "\(stats.allSessions.count)", "\(stats.days.count) 个活跃日期", DashInk.mint)
+            kpi("gauge.with.dots.needle.67percent", "缓存命中率", hit, "缓存读取 / 输入 Token", DashInk.peach)
+        }
     }
 
     private func kpi(_ icon: String, _ title: String, _ value: String, _ note: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Label { Text(title).foregroundStyle(DashInk.quiet) } icon: { Image(systemName: icon).foregroundStyle(color) }
-                .font(.system(size: 12, weight: .medium))
-            Text(value).font(.system(size: 28, weight: .semibold, design: .monospaced))
-                .tracking(-1.4).foregroundStyle(color).lineLimit(1).minimumScaleFactor(0.72)
-            Text(note).font(.system(size: 10)).foregroundStyle(DashInk.quiet).lineLimit(2)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: icon).font(.system(size: 12, weight: .semibold)).foregroundStyle(color)
+                    .frame(width: 27, height: 27)
+                    .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(DashInk.quiet)
+                Spacer(minLength: 0)
+                Circle().fill(color.opacity(0.72)).frame(width: 4, height: 4)
+            }
+            Text(verbatim: value).font(.system(size: 25, weight: .semibold, design: .rounded))
+                .monospacedDigit().tracking(-0.8).foregroundStyle(DashInk.ink).lineLimit(1).minimumScaleFactor(0.72)
+            Text(note).font(.system(size: 9.5)).foregroundStyle(DashInk.quiet).lineLimit(1)
         }
-        .padding(.horizontal, 15).padding(.vertical, 13).frame(minHeight: 104)
-        .frame(maxWidth: .infinity, alignment: .leading).background(DashInk.panel)
+        .padding(13).frame(minHeight: 104, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            LinearGradient(colors: [color.opacity(0.075), DashInk.panel.opacity(0.96), DashInk.panel],
+                           startPoint: .topLeading, endPoint: .bottomTrailing),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(color.opacity(0.13), lineWidth: 0.8))
     }
 
     private func heatmap(_ stats: DashboardTotals) -> some View {
@@ -691,14 +693,14 @@ struct OneDashboard: View {
         let days = calendar.dateComponents([.day], from: start, to: heatRange.end).day ?? 365
         let weeks = Int(ceil(Double(days) / 7))
         let today = calendar.startOfDay(for: Date())
-        let counts = stats.sessions.mapValues(\.count)
+        let counts = stats.byBucket.mapValues(\.count)
         let peak = max(1, counts.values.max() ?? 1)
         let selection = selectedBucket
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 HStack(spacing: 10) {
-                    Text("每一天，都有记录。").dashTitle()
-                    Text("按本地自然日记录会话活动").dashSub()
+                    Text("每日请求活动").dashTitle()
+                    Text("按本地自然日查看请求量").dashSub()
                 }
                 Spacer()
                 Text("少").dashSub()
@@ -759,9 +761,9 @@ struct OneDashboard: View {
         let dates = (0..<count).compactMap { calendar.date(byAdding: step, value: $0, to: interval.start) }
         let vals = dates.map { date -> Double in
             switch measure {
+            case .requests: return Double(stats.byBucket[date]?.count ?? 0)
             case .tokens: return Double(stats.byBucket[date]?.total ?? 0)
             case .sessions: return Double(stats.sessions[date]?.count ?? 0)
-            case .cost: return stats.bucketCost[date]?.usd ?? 0
             }
         }
         let maximum = vals.max() ?? 0
@@ -772,7 +774,7 @@ struct OneDashboard: View {
             }
             HStack(alignment: .top, spacing: 6) {
                 VStack(alignment: .trailing) {
-                    Text(maximum == 0 ? "—" : (measure == .cost ? OnePricing.money(maximum) : abbreviated(Int(maximum))))
+                    Text(maximum == 0 ? "—" : (measure == .tokens ? abbreviated(Int(maximum)) : Int(maximum).formatted()))
                     Spacer(); Text("0")
                 }.font(.system(size: 9, design: .monospaced)).foregroundColor(DashInk.quiet)
                 GeometryReader { geo in
@@ -800,7 +802,8 @@ struct OneDashboard: View {
                                     context.fill(Path(CGRect(x: rect.minX, y: bottom, width: rect.width, height: height)), with: .color(color))
                                 }
                             } else {
-                                context.fill(Path(roundedRect: rect, cornerRadius: min(2, width / 2)), with: .color(measure == .tokens ? DashInk.blue : DashInk.mint))
+                                let color = measure == .tokens ? DashInk.blue : (measure == .requests ? DashInk.mint : DashInk.violet)
+                                context.fill(Path(roundedRect: rect, cornerRadius: min(2, width / 2)), with: .color(color))
                             }
                         }
                         if let selectedBucket, let i = dates.firstIndex(of: selectedBucket) {
@@ -809,7 +812,7 @@ struct OneDashboard: View {
                             context.stroke(p, with: .color(DashInk.mint), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
                         }
                     }
-                    .overlay { if maximum == 0 { Text(measure == .cost ? (stats.cost.priced == 0 ? "此周期暂无可估算的用量" : "本期估算为零") : "此周期暂无记录").dashSub().allowsHitTesting(false) } }
+                    .overlay { if maximum == 0 { Text(measure == .requests ? "此周期暂无请求记录" : "此周期暂无记录").dashSub().allowsHitTesting(false) } }
                     .contentShape(Rectangle()).gesture(SpatialTapGesture().onEnded { value in
                         guard !dates.isEmpty && geo.size.width > 0 else { return }
                         let i = min(dates.count - 1, max(0, Int(value.location.x / geo.size.width * CGFloat(dates.count))))
@@ -824,7 +827,8 @@ struct OneDashboard: View {
             }
             if let day = selectedBucket {
                 let n = stats.byBucket[day].map { abbreviated($0.total) } ?? "—"
-                Text("\(bucketLabel(day))  ·  \(stats.sessions[day]?.count ?? 0) 个会话  ·  \(n) Tokens").dashSub()
+                let requests = stats.byBucket[day]?.count ?? 0
+                Text("\(bucketLabel(day))  ·  \(requests.formatted()) 次请求  ·  \(stats.sessions[day]?.count ?? 0) 个会话  ·  \(n) Tokens").dashSub()
             }
         }.frame(minHeight: tall ? 322 : 205, alignment: .topLeading).dashPanel()
     }
@@ -842,25 +846,23 @@ struct OneDashboard: View {
                 }
             }
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(DashInk.line))
-            Button(showComposition ? "按 Agent" : "Token 构成") {
+            Button(showComposition ? "单色显示" : "Token 构成") {
                 showComposition.toggle()
-                measure = .tokens
+                if showComposition { measure = .tokens }
             }.buttonStyle(.plain).dashControl()
         }
     }
     private func distribution(_ stats: DashboardTotals, tall: Bool) -> some View {
         let rows: [(String, Meter, Int)]
         switch group {
-        case .agent:
-            rows = stats.allSessions.isEmpty ? [] : [("Codex", stats.total, stats.allSessions.count)]
         case .project:
             rows = stats.projectSessions.keys.map {
                 (projectLabel($0), stats.byProject[$0] ?? Meter(), stats.projectSessions[$0]?.count ?? 0)
-            }.sorted { $0.1.total == $1.1.total ? $0.0 < $1.0 : $0.1.total > $1.1.total }
+            }.sorted { $0.1.count == $1.1.count ? $0.1.total > $1.1.total : $0.1.count > $1.1.count }
         case .model:
             rows = Set(stats.byModel.keys).union(stats.modelSessions.keys).map {
                 ($0, stats.byModel[$0] ?? Meter(), stats.modelSessions[$0]?.count ?? 0)
-            }.sorted { $0.1.total == $1.1.total ? $0.0 < $1.0 : $0.1.total > $1.1.total }
+            }.sorted { $0.1.count == $1.1.count ? $0.1.total > $1.1.total : $0.1.count > $1.1.count }
         }
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 2) {
@@ -868,29 +870,38 @@ struct OneDashboard: View {
                     Button(g.rawValue) { group = g }.buttonStyle(.plain).dashSegment(group == g)
                 }
                 Spacer()
-                Button(detailModels && group == .model ? "收起明细" : "查看模型明细 →") {
-                    if group == .model { detailModels.toggle() } else { group = .model; detailModels = true }
-                }.buttonStyle(.plain).font(.system(size: 10)).foregroundColor(DashInk.blue)
+                Button(showingAllGroups ? "收起" : "查看全部") { showingAllGroups.toggle() }
+                    .buttonStyle(.plain).font(.system(size: 10)).foregroundColor(DashInk.blue)
             }
             if rows.isEmpty { Text("当前筛选暂无记录").dashSub() }
-            ForEach(Array(rows.prefix(detailModels ? rows.count : 3).enumerated()), id: \.element.0) { _, row in
-                VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(rows.prefix(showingAllGroups ? rows.count : 4).enumerated()), id: \.element.0) { _, row in
+                VStack(alignment: .leading, spacing: 7) {
                     HStack {
-                        Label(row.0, systemImage: group == .project ? "folder" : (group == .model ? "sparkles" : "terminal")).lineLimit(1)
+                        Label(row.0, systemImage: group == .project ? "folder" : "sparkles").lineLimit(1)
                         Spacer()
-                        Text((row.1.count > 0 ? abbreviated(row.1.total) + " tokens · " : "") + "\(row.2) 个会话").foregroundColor(DashInk.quiet)
+                        Text("\(row.1.count.formatted()) 次请求")
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .monospacedDigit().foregroundStyle(DashInk.ink)
                     }.font(.system(size: 11))
+                    HStack(spacing: 5) {
+                        Text("\(abbreviated(row.1.total)) Tokens")
+                        Text("·")
+                        Text("\(row.2) 个会话")
+                        Spacer(minLength: 0)
+                    }
+                    .font(.system(size: 9)).foregroundStyle(DashInk.quiet)
                     GeometryReader { geom in
                         Capsule().fill(DashInk.line).overlay(alignment: .leading) {
-                            if let maxVal = rows.map({ $0.1.total }).max(), maxVal > 0 {
-                                Capsule().fill(DashInk.blue).frame(width: geom.size.width * CGFloat(row.1.total) / CGFloat(maxVal))
+                            if let maxVal = rows.map({ $0.1.count }).max(), maxVal > 0 {
+                                Capsule().fill(LinearGradient(colors: [DashInk.blue, DashInk.mint], startPoint: .leading, endPoint: .trailing))
+                                    .frame(width: geom.size.width * CGFloat(row.1.count) / CGFloat(maxVal))
                             }
                         }
                     }.frame(height: 4)
                 }
             }
             Spacer(minLength: 0)
-        }.frame(minHeight: tall ? 322 : 140, alignment: .topLeading).dashPanel()
+        }.frame(minHeight: tall ? 300 : 180, alignment: .topLeading).dashPanel()
     }
     private func composition(_ stats: DashboardTotals) -> some View {
         let m = stats.total
@@ -904,13 +915,18 @@ struct OneDashboard: View {
         return VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text("Token 构成").dashTitle(); Spacer()
+                Text("\(m.count.formatted()) 次请求")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .monospacedDigit().foregroundStyle(DashInk.blue)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(DashInk.blue.opacity(0.1), in: Capsule())
                 if m.fullCache && m.fullInput && m.input > 0 {
                     Text(String(format: "缓存 %.1f%%", 100 * Double(m.cached) / Double(m.input)))
                         .font(.system(size: 10, weight: .medium)).foregroundColor(DashInk.mint)
-                        .padding(.horizontal, 7).padding(.vertical, 4).background(RoundedRectangle(cornerRadius: 2).fill(DashInk.mint.opacity(0.09)))
+                        .padding(.horizontal, 8).padding(.vertical, 4).background(DashInk.mint.opacity(0.09), in: Capsule())
                 }
             }
-            Text("输入、缓存与输出的消耗分布").dashSub()
+            Text("输入、缓存与输出的 Token 分布").dashSub()
             GeometryReader { geo in
                 HStack(spacing: 0) { ForEach(parts, id: \.0) { row in
                     if let value = row.1, value > 0, m.total > 0 {
@@ -947,39 +963,6 @@ struct OneDashboard: View {
             }
             Spacer(minLength: 0)
         }.frame(minHeight: 238, alignment: .topLeading).dashPanel()
-    }
-
-    private func details(_ stats: DashboardTotals) -> some View {
-        let rows = sourceRows.filter { stats.allSessions.contains($0.id) && (search.isEmpty || $0.title.localizedCaseInsensitiveContains(search)) }
-            .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                ForEach(DashGroup.allCases, id: \.rawValue) { type in
-                    let title = type == .agent ? "会话" : type == .model ? "模型" : "按日"
-                    let n = type == .agent ? stats.allSessions.count : type == .model ? stats.modelSessions.count : stats.days.count
-                    Button(title + "  " + String(n)) { detailsGroup = type }.buttonStyle(.plain).dashSegment(detailsGroup == type)
-                }
-                Spacer()
-                if detailsGroup == .agent {
-                    TextField("搜索会话", text: $search).textFieldStyle(.roundedBorder).frame(maxWidth: 190)
-                }
-            }
-            if detailsGroup == .agent {
-                ForEach(rows.prefix(30)) { row in
-                    HStack { Text(row.title).lineLimit(1); Spacer(); Text(row.updatedAt.map(dateText) ?? "—").foregroundColor(DashInk.quiet) }
-                        .font(.system(size: 11))
-                }
-            } else if detailsGroup == .model {
-                ForEach(stats.modelSessions.keys.sorted(), id: \.self) { model in
-                    HStack { Text(model); Spacer(); Text(stats.byModel[model].map { abbreviated($0.total) } ?? "—") }.font(.system(size: 11))
-                }
-            } else {
-                ForEach(stats.days.sorted(by: >).prefix(30), id: \.self) { day in
-                    let meters = stats.byBucket.filter { calendar.isDate($0.key, inSameDayAs: day) }.values
-                    HStack { Text(dateText(day)); Spacer(); Text(meters.isEmpty ? "—" : abbreviated(meters.reduce(0) { $0 + $1.total })) }.font(.system(size: 11))
-                }
-            }
-        }.dashPanel()
     }
 
     private func projectLabel(_ path: String) -> String {

@@ -35,13 +35,13 @@ final class ScheduledTaskStore: ObservableObject {
     private var shuttingDown = false
     private let maximumConcurrentRuns = 2
 
-    init(shelf: ProjectShelf, persistence: ScheduledTaskPersistence = ScheduledTaskPersistence(), now: Date = Date()) {
+    init(shelf: ProjectShelf, persistence: ScheduledTaskPersistence? = nil, now: Date = Date()) {
         self.shelf = shelf
-        self.persistence = persistence
+        self.persistence = persistence ?? .applicationData
         lastCheckedAt = now
         lastSavedAt = now
         do {
-            let snapshot = try persistence.load()
+            let snapshot = try self.persistence.load()
             tasks = snapshot.tasks
             runs = snapshot.runs
             lastCheckedAt = snapshot.lastCheckedAt ?? now

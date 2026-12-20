@@ -5,6 +5,33 @@ import CryptoKit
 enum TerminalBadgeTests {
     struct Failure: Error { let message: String }
 
+    @MainActor private static func checkTerminalConversationIDs(in project: URL) throws {
+        let id = "01234567-89ab-7cde-8fab-abcdef123456"
+        let claudeID = UUID(uuidString: id)!
+        let kimiID = "session_" + id
+        let claude = ToolTerminal(tool: .claude, projectURL: project, id: claudeID)
+        let codex = ToolTerminal(tool: .codex, projectURL: project, codexSessionID: id)
+        let kimi = ToolTerminal(tool: .kimi, projectURL: project, id: claudeID, kimiSessionID: kimiID)
+        let antigravity = ToolTerminal(tool: .antigravity, projectURL: project, antigravitySessionID: id)
+
+        precondition(claude.conversationID == id, "Claude CLI must expose the UUID it launches with")
+        precondition(codex.conversationID == id, "Codex CLI must expose its resolved conversation ID")
+        precondition(kimi.conversationID == kimiID, "Kimi must expose its native resumable session ID")
+        precondition(ToolTerminal(tool: .kimi, projectURL: project).conversationID == nil,
+                     "Kimi must not expose the workspace UUID as a CLI session ID")
+        precondition(antigravity.conversationID == id, "Antigravity must expose its conversation ID")
+        precondition(ToolTerminal(tool: .grok, projectURL: project).conversationID == nil,
+                     "Tools without a native session identity must not invent one")
+
+        let saved = SavedTerminal(id: claudeID, tool: .kimi, name: nil, kimiSessionID: kimiID)
+        let restored = try JSONDecoder().decode(SavedTerminal.self, from: JSONEncoder().encode(saved))
+        precondition(restored.kimiSessionID == kimiID, "Kimi must retain its CLI session ID in workspace snapshots")
+        let legacy = try JSONDecoder().decode(SavedTerminal.self, from: Data(
+            #"{"id":"01234567-89ab-7cde-8fab-abcdef123456","tool":"kimi","name":null}"#.utf8))
+        precondition(legacy.kimiSessionID == nil, "Older workspace snapshots without a Kimi ID must still decode")
+        print("PASS CLI conversation IDs for Claude, Codex, Kimi and Antigravity")
+    }
+
     private static func git(_ directory: URL, _ arguments: String...) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
@@ -121,6 +148,43 @@ enum TerminalBadgeTests {
         print("PASS Codex terminal restores its saved CLI session ID")
     }
 
+    @MainActor private static func checkKimiResumeLaunch(in project: URL) async throws {
+        let sessionID = "session_01234567-89ab-7cde-8fab-abcdef123456"
+        let terminalID = UUID()
+        let capture = project.appendingPathComponent("kimi-resume-arguments")
+        setenv("TERMINAL_CAPTURE_ARGS", capture.path, 1)
+        defer { unsetenv("TERMINAL_CAPTURE_ARGS") }
+
+        let savedTerminal = SavedTerminal(id: terminalID, tool: .kimi, name: nil, kimiSessionID: sessionID)
+        let savedProject = SavedProject(path: project.path, threads: [], selectedThread: nil,
+                                        terminals: [savedTerminal], selectedTerminal: terminalID)
+        let restored = try JSONDecoder().decode(SavedProject.self, from: JSONEncoder().encode(savedProject))
+        let workspace = Workspace()
+        workspace.openProject(project)
+        workspace.prepareRestoration(restored, stamp: nil)
+        defer { workspace.browser.close(force: true) }
+        guard let slot = workspace.slots.first(where: { $0.id == terminalID }),
+              let terminal = slot.terminal else {
+            throw Failure(message: "Saved Kimi terminal did not restore into the workspace")
+        }
+        defer { terminal.close() }
+        precondition(slot.conversationID == sessionID,
+                     "A restored Kimi row must expose its native session ID to the context menu")
+        precondition(workspace.savedProject?.terminals?.first?.kimiSessionID == sessionID,
+                     "Workspace snapshots must retain the Kimi conversation ID")
+        let deadline = ProcessInfo.processInfo.systemUptime + 8
+        while !FileManager.default.fileExists(atPath: capture.path) {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                throw Failure(message: "Kimi terminal did not launch its saved session")
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let arguments = try String(contentsOf: capture, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
+        precondition(arguments.contains("-r") && arguments.contains(sessionID),
+                     "Kimi Code 2 must resume its saved native session ID")
+        print("PASS Kimi Code 2 terminal restores its saved CLI session ID")
+    }
+
     @MainActor private static func checkAntigravityRestore(in project: URL) async throws {
         let sessionID = "01234567-89ab-7cde-8fab-abcdef123456"
         let terminalID = UUID()
@@ -144,10 +208,12 @@ enum TerminalBadgeTests {
             throw Failure(message: "Saved Antigravity terminal did not restore into the workspace")
         }
         defer { terminal.close() }
-        precondition(slot.conversationID == sessionID,
-                     "The live Antigravity session row must expose its ID to the context menu")
-        precondition(workspace.savedProject?.terminals?.first?.antigravitySessionID == sessionID,
-                     "Workspace snapshots must retain the Antigravity conversation ID")
+        guard slot.conversationID == sessionID else {
+            throw Failure(message: "The restored Antigravity session row lost its conversation ID")
+        }
+        guard workspace.savedProject?.terminals?.first?.antigravitySessionID == sessionID else {
+            throw Failure(message: "The workspace snapshot lost the Antigravity conversation ID")
+        }
 
         let deadline = ProcessInfo.processInfo.systemUptime + 8
         while !FileManager.default.fileExists(atPath: capture.path) || terminal.isRunning {
@@ -157,8 +223,9 @@ enum TerminalBadgeTests {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         let arguments = try String(contentsOf: capture, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
-        precondition(arguments.contains("--conversation") && arguments.contains(sessionID),
-                     "A restored Antigravity terminal must resume its saved conversation")
+        guard arguments.contains("--conversation") && arguments.contains(sessionID) else {
+            throw Failure(message: "Restored Antigravity arguments did not include the saved conversation ID: \(arguments)")
+        }
 
         try FileManager.default.removeItem(at: capture)
         terminal.restart()
@@ -171,8 +238,9 @@ enum TerminalBadgeTests {
         }
         let restartedArguments = try String(contentsOf: capture, encoding: .utf8)
             .split(whereSeparator: \.isNewline).map(String.init)
-        precondition(restartedArguments.contains("--conversation") && restartedArguments.contains(sessionID),
-                     "Restart must preserve and resume the same Antigravity conversation")
+        guard restartedArguments.contains("--conversation") && restartedArguments.contains(sessionID) else {
+            throw Failure(message: "Restarted Antigravity arguments did not include the saved conversation ID: \(restartedArguments)")
+        }
         print("PASS Antigravity ID persistence, context-menu identity, app restoration and terminal restart")
     }
 
@@ -197,9 +265,11 @@ enum TerminalBadgeTests {
         try fm.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: home) }
         let root = home.standardizedFileURL.resolvingSymlinksInPath()
+        try await checkTerminalConversationIDs(in: root)
         try await checkAntigravityRestore(in: root)
-        try await checkLiveActivity(in: root)
         try await checkCodexResumeLaunch(in: root)
+        try await checkKimiResumeLaunch(in: root)
+        try await checkLiveActivity(in: root)
         let codex = home.appendingPathComponent(".codex")
         try fm.createDirectory(at: codex, withIntermediateDirectories: true)
         var db: OpaquePointer?
@@ -331,6 +401,13 @@ enum TerminalBadgeTests {
         let command = ["kimi","-r",codeID].map(b64).joined(separator: ",")
         let payload = framed("pid=1234:time=1800000000:argv=" + command + ":cwd=" + b64(root.path))
         precondition(KimiTerminalReport.parse(payload, token: secret, pid: 1234, project: root, now: clock) == .session(codeID))
+        let legacyCommand = ["kimi", "--session", first].map(b64).joined(separator: ",")
+        let legacyPayload = framed("pid=1234:time=1800000000:argv=" + legacyCommand + ":cwd=" + b64(root.path))
+        precondition(KimiTerminalReport.parse(legacyPayload, token: secret, pid: 1234, project: root, now: clock) == .session(first),
+                     "Legacy Kimi session UUIDs must be accepted only with the --session launch argument")
+        let invalidLegacyCommand = ["kimi", "-r", first].map(b64).joined(separator: ",")
+        let invalidLegacyPayload = framed("pid=1234:time=1800000000:argv=" + invalidLegacyCommand + ":cwd=" + b64(root.path))
+        precondition(KimiTerminalReport.parse(invalidLegacyPayload, token: secret, pid: 1234, project: root, now: clock) == nil)
         precondition(KimiTerminalReport.parse(payload, token: "foreign", pid: 1234, project: root, now: clock) == nil)
         precondition(KimiTerminalReport.parse(payload, token: secret, pid: 1235, project: root, now: clock) == nil)
         precondition(KimiTerminalReport.parse(payload, token: secret, pid: 1234, project: root, now: clock.addingTimeInterval(120)) == nil)

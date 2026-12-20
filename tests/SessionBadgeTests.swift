@@ -158,6 +158,7 @@ import SwiftUI
         workspace.session.send("Fixture input")
         try await wait("Codex usage did not update while details were open") {
             workspace.session.canSend && badge()?.text.contains("765") == true && badge()?.text.contains("77%") == true
+                && badge()?.text.contains("会话 Tokens 765") == true
                 && card()?.tree.contains { $0.text.contains("77%") } == true
         }
         workspace.session.send("After compaction")
@@ -243,7 +244,8 @@ import SwiftUI
         try await wait("Toolbar Codex fixture did not connect") { workspace.session.canSend }
         workspace.session.send("Populate the centered usage badge")
         let top = OneTopBar(shelf: shelf, workspace: workspace, sidebar: true, overviewOpen: false,
-                            usageOpen: false, onPrompts: {}, onHandoff: {}, onDashboard: {}, run: { _ in })
+                            usageOpen: false,
+                            onPrompts: {}, onHandoff: {}, onDashboard: {}, run: { _ in })
         let host = NSHostingView(rootView: VStack(spacing: 0) { top; Color.black }
             .oneUsageOverlay(enabled: true).environment(\.accessibilityEnabled, true))
         let window = NSWindow(contentRect: .init(x: 30, y: 40, width: 800, height: 510),
@@ -387,6 +389,8 @@ import SwiftUI
             do {
                 let stage = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
                 try TerminalBadgeTests.isolateLaunchers(in: stage)
+                try await DashboardIndexBadgeTests.run(in: stage)
+                try await SessionAnimationTests.run()
                 try await NativeTurnBadgeTests.run()
                 try await ClaudeBadgeTests.run()
                 try AntigravityBadgeTests.run()

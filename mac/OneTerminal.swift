@@ -1385,9 +1385,8 @@ private struct AgentActivityRow: View {
     let targets: [AgentThreadTarget]
     @Environment(\.openChildThread) private var openChild
     @Environment(\.nativeTerminalType) private var typography
-    @AppStorage("oneTheme") private var savedTheme = "Phosphor"
     @ObservedObject private var themeAppearance = ThemeAppearance.shared
-    private var theme: String { themeAppearance.previewTheme ?? savedTheme }
+    private var theme: String { themeAppearance.effectiveTheme }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1759,6 +1758,39 @@ struct MatrixProject: Identifiable {
         }
         guard count > 0 else { return nil }
     }
+
+    @MainActor init(owner: Workspace, slots: [WorkspaceSlot], history: [SessionThread]) {
+        self.owner = owner
+        self.slots = slots
+        self.history = history
+    }
+}
+
+enum MatrixStatusFilter: String, CaseIterable, Identifiable {
+    case all
+    case running
+    case waiting
+    case done
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: return "全部"
+        case .running: return "运行中"
+        case .waiting: return "待处理"
+        case .done: return "已完成"
+        }
+    }
+
+    func includes(isRunning: Bool, isWaiting: Bool, isCompleted: Bool) -> Bool {
+        switch self {
+        case .all: return true
+        case .running: return isRunning
+        case .waiting: return isWaiting
+        case .done: return isCompleted
+        }
+    }
 }
 
 struct OneMatrix: View {
@@ -1766,22 +1798,31 @@ struct OneMatrix: View {
     @ObservedObject var workspace: Workspace
     let onSelect: (Workspace, SidebarEntry) -> Void
     let onNew: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var statusFilter = MatrixStatusFilter.all
 
     var body: some View {
-        let groups = shelf.projects.compactMap(MatrixProject.init)
-        let count = groups.reduce(0) { $0 + $1.count }
+        let allGroups = shelf.projects.compactMap(MatrixProject.init)
+        let groups = allGroups.compactMap(filteredGroup)
+        let count = allGroups.reduce(0) { $0 + $1.count }
+        let slots = allGroups.flatMap(\.slots)
+        let runningCount = slots.filter { $0.phase == .running }.count
+        let approvalCount = slots.filter { $0.attention == .approval }.count
+        let responseCount = slots.filter { $0.attention == .response || ($0.phase == .waiting && $0.attention == nil) }.count
+        let waitingCount = approvalCount + responseCount
+        let doneCount = allGroups.reduce(0) { total, group in
+            total + group.history.count + group.slots.filter(\.isCompleted).count
+        }
         GeometryReader { viewport in
-            let columnCount = viewport.size.width >= 760 ? 2 : 1
+            let columnCount = min(4, max(1, Int(viewport.size.width / 420)))
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("会话总览").font(.system(size: 30, weight: .bold)).tracking(-1.2)
-                        Text(String(count)).font(.system(size: 22, design: .monospaced)).foregroundStyle(TerminalInk.green)
-                        Spacer()
-                    }
+                VStack(alignment: .leading, spacing: 18) {
+                    header(count: count, runningCount: runningCount, waitingCount: waitingCount,
+                           approvalCount: approvalCount, responseCount: responseCount, doneCount: doneCount)
                     if groups.isEmpty {
                         SignalDisplay(animate: false).frame(height: 120)
-                        Text("暂无已打开的会话").font(.system(size: 15)).foregroundStyle(TerminalInk.subtle)
+                        Text(statusFilter == .all ? "暂无已打开的会话" : "当前状态下没有会话")
+                            .font(.system(size: 14)).foregroundStyle(TerminalInk.subtle)
                     }
                     ForEach(groups) { group in
                         let owner = group.owner
@@ -1793,9 +1834,9 @@ struct OneMatrix: View {
                                     Text(branch).font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(TerminalInk.subtle)
                                 }
-                            }.font(.system(size: 14, weight: .semibold)).padding(.bottom, 12)
+                            }.font(.system(size: 13, weight: .semibold)).padding(.bottom, 9)
                             Rectangle().fill(TerminalInk.line).frame(height: 1)
-                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 30), count: columnCount), spacing: 32) {
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: columnCount), spacing: 18) {
                                 ForEach(group.slots) { slot in
                                     MatrixChannel(slot: slot, ownerID: group.id, selected: owner === workspace && slot.id == workspace.selectedID) {
                                         onSelect(owner, .live(slot))
@@ -1806,7 +1847,7 @@ struct OneMatrix: View {
                                         onSelect(owner, .saved(thread))
                                     }.equatable()
                                 }
-                            }.padding(.top, 26)
+                            }.padding(.top, 16)
                         }
                     }
                     Button(action: onNew) {
@@ -1819,9 +1860,115 @@ struct OneMatrix: View {
                     .buttonStyle(SignalLaunchStyle())
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 26).padding(.vertical, 24)
+                .padding(.horizontal, 22).padding(.vertical, 20)
             }.foregroundStyle(TerminalInk.text)
         }
+    }
+
+    @ViewBuilder
+    private func header(count: Int, runningCount: Int, waitingCount: Int,
+                        approvalCount: Int, responseCount: Int, doneCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            title(count: count)
+            filters(totalCount: count, runningCount: runningCount, waitingCount: waitingCount,
+                    approvalCount: approvalCount, responseCount: responseCount, doneCount: doneCount)
+        }
+    }
+
+    private func title(count: Int) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Text("会话总览").font(.system(size: 28, weight: .bold)).tracking(-1.1)
+            Text(String(count)).font(.system(size: 17, weight: .medium, design: .monospaced))
+                .foregroundStyle(NWInk.cyan).monospacedDigit()
+        }
+    }
+
+    private func filters(totalCount: Int, runningCount: Int, waitingCount: Int, approvalCount: Int,
+                         responseCount: Int, doneCount: Int) -> some View {
+        ViewThatFits(in: .horizontal) {
+            filterCards(totalCount: totalCount, runningCount: runningCount, waitingCount: waitingCount,
+                        approvalCount: approvalCount, responseCount: responseCount, doneCount: doneCount)
+            ScrollView(.horizontal) {
+                filterCards(totalCount: totalCount, runningCount: runningCount, waitingCount: waitingCount,
+                            approvalCount: approvalCount, responseCount: responseCount, doneCount: doneCount)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("按状态筛选会话")
+    }
+
+    private func filterCards(totalCount: Int, runningCount: Int, waitingCount: Int, approvalCount: Int,
+                             responseCount: Int, doneCount: Int) -> some View {
+        HStack(spacing: 10) {
+            filterCard(.all, count: totalCount,
+                       detail: "全部会话与历史", symbol: "square.grid.2x2", tint: NWInk.cyan)
+            filterCard(.running, count: runningCount, detail: "实时执行中",
+                       symbol: "waveform.path", tint: NWInk.emerald)
+            filterCard(.waiting, count: waitingCount,
+                       detail: "待确认 \(approvalCount)  ·  待回答 \(responseCount)",
+                       symbol: "hand.raised", tint: NWInk.amber)
+            filterCard(.done, count: doneCount, detail: "已完成与历史会话",
+                       symbol: "checkmark.circle", tint: NWInk.muted)
+        }
+    }
+
+    private func filterCard(_ filter: MatrixStatusFilter, count: Int, detail: String,
+                            symbol: String, tint: Color) -> some View {
+        let selected = filter == statusFilter
+        let shape = UnevenRoundedRectangle(
+            cornerRadii: RectangleCornerRadii(topLeading: 15, bottomLeading: 10,
+                                              bottomTrailing: 17, topTrailing: 12),
+            style: .continuous
+        )
+        return Button {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                statusFilter = filter
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 7) {
+                    Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(tint)
+                    Text(filter.title).font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(NWInk.muted)
+                    Spacer(minLength: 2)
+                    Text(String(count)).font(.system(size: 18, weight: .semibold, design: .rounded))
+                        .monospacedDigit().foregroundStyle(selected ? tint : NWInk.text)
+                }
+                Text(detail).font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(selected ? NWInk.text.opacity(0.82) : NWInk.muted)
+                    .lineLimit(1).minimumScaleFactor(0.84)
+            }
+            .padding(.horizontal, 11).padding(.top, 10).padding(.bottom, 12)
+            .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
+            .background(selected ? tint.opacity(0.09) : NWInk.panel.opacity(0.76),
+                        in: shape)
+            .overlay(shape.strokeBorder(selected ? tint.opacity(0.48) : NWInk.edge.opacity(0.8),
+                                        lineWidth: selected ? 1 : 0.75))
+            .overlay(alignment: .bottomLeading) {
+                Capsule().fill(tint.opacity(selected ? 0.9 : 0.42))
+                    .frame(width: selected ? 24 : 12, height: 2)
+                    .padding(.leading, 11).padding(.bottom, 5)
+            }
+            .contentShape(shape)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)
+        }
+        .buttonStyle(StationInteraction(tint: tint, radius: 15))
+        .accessibilityLabel("\(filter.title)，\(count) 个。\(detail)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("overview-filter-\(filter.rawValue)")
+        .frame(minWidth: 132)
+    }
+
+    private func filteredGroup(_ group: MatrixProject) -> MatrixProject? {
+        let slots = group.slots.filter { slot in
+            statusFilter.includes(isRunning: slot.phase == .running,
+                                  isWaiting: slot.attention != nil || slot.phase == .waiting,
+                                  isCompleted: slot.isCompleted)
+        }
+        let history = statusFilter == .all || statusFilter == .done ? group.history : []
+        guard !slots.isEmpty || !history.isEmpty else { return nil }
+        return MatrixProject(owner: group.owner, slots: slots, history: history)
     }
 }
 
@@ -1844,6 +1991,7 @@ private struct MatrixHistoryChannel: View, Equatable {
     let open: () -> Void
     @State private var hovered = false
     @State private var isVisible = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.thread.id == rhs.thread.id
@@ -1851,11 +1999,6 @@ private struct MatrixHistoryChannel: View, Equatable {
             && lhs.ownerID == rhs.ownerID
             && lhs.thread.updatedAt == rhs.thread.updatedAt
             && lhs.thread.model == rhs.thread.model
-    }
-
-    private var tilt: Double {
-        let value = abs(thread.id.hashValue % 5) - 2
-        return Double(value) * 0.65
     }
 
     var body: some View {
@@ -1883,15 +2026,29 @@ private struct MatrixHistoryChannel: View, Equatable {
                 }
             }
             .padding(16)
-            .frame(minHeight: 340, alignment: .topLeading)
-            .background(TerminalInk.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(MatrixOrbit(tint: TerminalInk.subtle, phase: hovered ? 0.8 : 0.28, isVisible: isVisible)
-                .padding(-5).allowsHitTesting(false))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(hovered ? TerminalInk.text.opacity(0.65) : TerminalInk.line, lineWidth: hovered ? 1.1 : 0.8))
-            .shadow(color: hovered ? TerminalInk.subtle.opacity(0.22) : .black.opacity(0.22), radius: hovered ? 18 : 8, y: 7)
-            .rotationEffect(.degrees(hovered ? 0 : tilt))
-            .scaleEffect(hovered ? 1.015 : 1)
+            .frame(minHeight: 284, alignment: .topLeading)
+            .background(TerminalInk.panel, in: UnevenRoundedRectangle(
+                cornerRadii: RectangleCornerRadii(topLeading: 19, bottomLeading: 13,
+                                                  bottomTrailing: 22, topTrailing: 16),
+                style: .continuous))
+            .overlay {
+                if hovered {
+                    MatrixOrbit(tint: TerminalInk.subtle, phase: 0.8, isVisible: isVisible)
+                        .padding(-5).allowsHitTesting(false)
+                }
+            }
+            .overlay(UnevenRoundedRectangle(cornerRadii: RectangleCornerRadii(topLeading: 19, bottomLeading: 13,
+                                                                               bottomTrailing: 22, topTrailing: 16),
+                                            style: .continuous)
+                .strokeBorder(hovered ? TerminalInk.text.opacity(0.62) : TerminalInk.line, lineWidth: hovered ? 1.0 : 0.85))
+            .overlay(UnevenRoundedRectangle(cornerRadii: RectangleCornerRadii(topLeading: 18, bottomLeading: 12,
+                                                                               bottomTrailing: 21, topTrailing: 15),
+                                            style: .continuous)
+                .inset(by: 0.9).strokeBorder(NWInk.specular, lineWidth: 0.6).allowsHitTesting(false))
+            .shadow(color: hovered ? TerminalInk.subtle.opacity(0.18) : .black.opacity(0.18), radius: hovered ? 14 : 6, y: 5)
+            .scaleEffect(hovered && !reduceMotion ? 1.014 : 1)
+            .offset(y: hovered && !reduceMotion ? -1.2 : 0)
+            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.8), value: hovered)
             .contentShape(Rectangle())
         }
         .buttonStyle(StationInteraction(tint: TerminalInk.subtle, radius: 14))
@@ -1910,6 +2067,7 @@ private struct MatrixChannel: View, Equatable {
     private let renderKey: MatrixChannelKey
     @State private var hovered = false
     @State private var isVisible = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @MainActor init(slot: WorkspaceSlot, ownerID: ObjectIdentifier, selected: Bool, open: @escaping () -> Void) {
         self.slot = slot
@@ -1921,11 +2079,6 @@ private struct MatrixChannel: View, Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.renderKey == rhs.renderKey
-    }
-
-    private var tilt: Double {
-        let value = abs(slot.id.uuidString.hashValue % 5) - 2
-        return Double(value) * 0.65
     }
 
     private var state: String {
@@ -1961,23 +2114,36 @@ private struct MatrixChannel: View, Equatable {
                 }
             }
             .padding(16)
-            .frame(minHeight: 340, alignment: .topLeading)
-            .background(TerminalInk.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(MatrixOrbit(tint: tint, phase: selected ? 1 : hovered ? 0.72 : 0.2, isVisible: isVisible)
-                .padding(-5).allowsHitTesting(false))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(selected ? tint.opacity(0.9) : hovered ? tint.opacity(0.65) : TerminalInk.line,
-                              lineWidth: selected || hovered ? 1.2 : 0.8))
-            .shadow(color: tint.opacity(hovered ? 0.24 : selected ? 0.14 : 0.04), radius: hovered ? 18 : 8, y: 7)
-            .rotationEffect(.degrees(hovered ? 0 : tilt))
-            .scaleEffect(hovered ? 1.015 : 1)
+            .frame(minHeight: 284, alignment: .topLeading)
+            .background(TerminalInk.panel, in: UnevenRoundedRectangle(
+                cornerRadii: RectangleCornerRadii(topLeading: 19, bottomLeading: 13,
+                                                  bottomTrailing: 22, topTrailing: 16),
+                style: .continuous))
+            .overlay {
+                if renderKey.phase == .running || selected || hovered {
+                    MatrixOrbit(tint: tint, phase: selected ? 1 : hovered ? 0.72 : 0.45, isVisible: isVisible)
+                        .padding(-5).allowsHitTesting(false)
+                }
+            }
+            .overlay(UnevenRoundedRectangle(cornerRadii: RectangleCornerRadii(topLeading: 19, bottomLeading: 13,
+                                                                               bottomTrailing: 22, topTrailing: 16),
+                                            style: .continuous)
+                .strokeBorder(selected ? tint.opacity(0.9) : hovered ? tint.opacity(0.62) : TerminalInk.line,
+                              lineWidth: selected || hovered ? 1.15 : 0.85))
+            .overlay(UnevenRoundedRectangle(cornerRadii: RectangleCornerRadii(topLeading: 18, bottomLeading: 12,
+                                                                               bottomTrailing: 21, topTrailing: 15),
+                                            style: .continuous)
+                .inset(by: 0.9).strokeBorder(NWInk.specular, lineWidth: 0.6).allowsHitTesting(false))
+            .shadow(color: tint.opacity(hovered ? 0.2 : selected ? 0.12 : 0.04), radius: hovered ? 14 : 7, y: 5)
+            .scaleEffect(hovered && !reduceMotion ? 1.014 : 1)
+            .offset(y: hovered && !reduceMotion ? -1.2 : 0)
+            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.8), value: hovered)
             .contentShape(Rectangle())
         }
         .buttonStyle(StationInteraction(tint: tint, radius: 14))
         .accessibilityLabel((presentation.map { "打开 " + $0.label + " 会话 " } ?? "打开会话 ") + slot.title)
         .accessibilityIdentifier("overview-session-" + slot.id.uuidString)
         .accessibilityValue(state)
-        .onAppear { slot.session.loadRestoredPreview() }
         .onHover { hovered = $0 }
         .onAppear { isVisible = true }
         .onDisappear { isVisible = false }
@@ -2165,8 +2331,8 @@ private struct MatrixTranscriptPreview: View {
             if !transcriptMessages.isEmpty {
                 GeometryReader { box in
                     MatrixPreviewImage(messages: transcriptMessages.map(MatrixPreviewImage.excerpt), width: box.size.width,
-                                       height: 224, typography: previewTypography, directory: slot?.claude?.projectURL ?? slot?.session.projectURL)
-                }.frame(height: 224)
+                                       height: 168, typography: previewTypography, directory: slot?.claude?.projectURL ?? slot?.session.projectURL)
+                }.frame(height: 168)
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     if !terminalLines.isEmpty {
@@ -2199,7 +2365,7 @@ private struct MatrixTranscriptPreview: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: 224, alignment: .topLeading)
+                .frame(height: 168, alignment: .topLeading)
                 .clipped()
             }
         }

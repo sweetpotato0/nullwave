@@ -67,6 +67,7 @@ final class ClaudeSession: ObservableObject {
     private var process: Process?
     private var input: FileHandle?
     private var token = UUID()
+    var submissionID: UUID { token }
     private var canceled = false
     private var closed = false
     private var hadResult = false
@@ -79,6 +80,14 @@ final class ClaudeSession: ObservableObject {
     private var restoreBuffer: ClaudeRestoreBuffer?
     private var restoreTimestamp: Date?
     private var expectedSessionID: String?
+
+    static func permissionModeArgument(_ mode: AgentPermissionMode) -> String {
+        switch mode {
+        case .toolDefault: return "default"
+        case .workspace: return "acceptEdits"
+        case .unrestricted: return "bypassPermissions"
+        }
+    }
 
     private func message(at index: Int) -> SessionMessage? {
         if let restoreBuffer { return restoreBuffer.messages[index] }
@@ -189,7 +198,7 @@ final class ClaudeSession: ObservableObject {
         child.executableURL = bin
         child.arguments = [
             "--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
-            "--include-partial-messages", "--permission-mode", AgentPermissions.allowAll ? "bypassPermissions" : "default", "--permission-prompt-tool", "stdio",
+            "--include-partial-messages", "--permission-mode", Self.permissionModeArgument(AgentPermissions.currentMode), "--permission-prompt-tool", "stdio",
             sessionID == nil ? "--session-id" : "--resume", proposed,
         ]
         if let requestedModel, !requestedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

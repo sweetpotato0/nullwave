@@ -5,9 +5,11 @@ enum NWInk {
     private static var theme: String { ThemeAppearance.shared.effectiveTheme }
     static var base: Color { OneStyle.background(theme) }
     static var panel: Color { OneStyle.sidebar(theme) }
-    static var raised: Color { OneStyle.ink(OneStyle.isLight(theme) ? 0xdce4dd : 0x1a231b) }
-    static var edge: Color { OneStyle.ink(OneStyle.isLight(theme) ? 0xc2ccc4 : 0x2b372e) }
-    static var green: Color { OneStyle.accent(2, theme: theme) }
+    static var raised: Color { OneStyle.raisedSurface(theme) }
+    static var edge: Color { OneStyle.edgeStroke(theme) }
+    static var specular: Color { OneStyle.specularHighlight(theme) }
+    static var green: Color { OneStyle.accent(theme == "Obsidian" ? 1 : 2, theme: theme) }
+    static var emerald: Color { OneStyle.accent(2, theme: theme) }
     static var text: Color { OneStyle.text(theme) }
     static var muted: Color { OneStyle.mutedText(theme) }
     static var cyan: Color { OneStyle.accent(1, theme: theme) }
@@ -82,6 +84,8 @@ struct StationStatus: View {
     @ObservedObject var shelf: ProjectShelf
     @StateObject private var telemetry = OneTelemetry()
     let showsChart: Bool
+    let compact: Bool
+    var onSessionStatus: ((Workspace, WorkspaceSlot) -> Void)? = nil
 
     @State private var showingDetails = false
     @State private var windowVisible = false
@@ -102,11 +106,15 @@ struct StationStatus: View {
 
             if shelf.sessionStatusCounts.needsAttention > 0 {
                 sessionCountButton(shelf.sessionStatusCounts.needsAttention, symbol: "hand.raised.fill",
-                                   label: "待处理", tint: NWInk.amber, attention: true)
+                                   label: "待处理", tint: NWInk.amber, kind: .attention)
             }
-            if shelf.sessionStatusCounts.completed > 0 {
-                sessionCountButton(shelf.sessionStatusCounts.completed, symbol: "checkmark.circle.fill",
-                                   label: "已完成", tint: NWInk.green, attention: false)
+            if shelf.sessionStatusCounts.failed > 0 {
+                sessionCountButton(shelf.sessionStatusCounts.failed, symbol: "exclamationmark.triangle.fill",
+                                   label: "出错", tint: NWInk.amber, kind: .failed)
+            }
+            if shelf.sessionStatusCounts.unreadCompleted > 0 {
+                sessionCountButton(shelf.sessionStatusCounts.unreadCompleted, symbol: "checkmark.circle.fill",
+                                   label: "新完成", tint: NWInk.emerald, kind: .completed)
             }
         }
         .background {
@@ -123,25 +131,38 @@ struct StationStatus: View {
         }
     }
 
+    private enum SessionStatusKind: String { case attention, failed, completed }
+
     private func sessionCountButton(_ count: Int, symbol: String, label: String, tint: Color,
-                                    attention: Bool) -> some View {
+                                    kind: SessionStatusKind) -> some View {
         Button {
             for owner in shelf.projects {
-                guard let slot = owner.slots.first(where: { attention ? $0.attention != nil : $0.isCompleted }) else { continue }
-                shelf.activate(owner)
-                owner.selectSlot(slot.id)
-                return
+                guard let slot = owner.slots.first(where: { slot in
+                    switch kind {
+                    case .attention: return slot.attention != nil
+                    case .failed: return slot.phase == .failed
+                    case .completed: return shelf.isCompletionUnread(slot, in: owner)
+                    }
+                }) else { continue }
+                if let onSessionStatus { onSessionStatus(owner, slot) }
+                else {
+                    shelf.activate(owner)
+                    owner.selectSlot(slot.id)
+                    shelf.markCompletionSeen(slot, in: owner)
+                }
+                break
             }
         } label: {
             Label(String(count), systemImage: symbol)
-                .font(NWInk.mono(10, .semibold))
+                .font(NWInk.mono(10, .semibold)).monospacedDigit()
                 .foregroundStyle(tint)
                 .padding(.horizontal, 7).frame(height: 27)
-                .background(tint.opacity(0.1), in: Capsule())
+                .background(tint.opacity(0.11), in: Capsule())
+                .overlay(Capsule().strokeBorder(tint.opacity(0.32), lineWidth: 0.75))
                 .contentShape(Capsule())
         }
         .buttonStyle(StationInteraction(tint: tint, radius: 13))
-        .accessibilityIdentifier(attention ? "session-attention-count" : "session-completed-count")
+        .accessibilityIdentifier("session-\(kind.rawValue)-count")
         .accessibilityLabel("\(count) 个\(label)会话")
         .help("选择一个\(label)会话")
     }
@@ -156,36 +177,46 @@ struct StationStatus: View {
     }
 
     private var statusLabel: some View {
-        HStack(spacing: showsChart ? 7 : 5) {
-            Text(verbatim: "\(shelf.sessionStatusCounts.total) 会话")
-            separator
-            if showsChart {
-                cpuLabel
-                Canvas { context, size in
-                    for (index, sample) in telemetry.samples.suffix(19).enumerated() {
-                        let height = max(2, sample * size.height)
-                        let rect = CGRect(x: CGFloat(index) * 2, y: size.height - height, width: 1.2, height: height)
-                        context.fill(Path(roundedRect: rect, cornerRadius: 0.6), with: .color(NWInk.green))
-                    }
-                }.frame(width: 38, height: 13).accessibilityHidden(true)
-                separator
-                memoryLabel
-            } else {
+        Group {
+            if compact {
                 VStack(alignment: .leading, spacing: 0) {
-                    cpuLabel
-                    memoryLabel
+                    networkRow("arrow.up", rate: upload)
+                    networkRow("arrow.down", rate: download)
+                }
+            } else {
+                HStack(spacing: showsChart ? 7 : 5) {
+                    Text(verbatim: "\(shelf.sessionStatusCounts.total) 会话")
+                    separator
+                    if showsChart {
+                        cpuLabel
+                        Canvas { context, size in
+                            for (index, sample) in telemetry.samples.suffix(19).enumerated() {
+                                let height = max(2, sample * size.height)
+                                let rect = CGRect(x: CGFloat(index) * 2, y: size.height - height, width: 1.2, height: height)
+                                context.fill(Path(roundedRect: rect, cornerRadius: 0.6), with: .color(NWInk.green))
+                            }
+                        }.frame(width: 38, height: 13).accessibilityHidden(true)
+                        separator
+                        memoryLabel
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            cpuLabel
+                            memoryLabel
+                        }
+                    }
+                    separator
+                    VStack(alignment: .leading, spacing: 0) {
+                        networkRow("arrow.up", rate: upload)
+                        networkRow("arrow.down", rate: download)
+                    }.font(NWInk.mono(10, .semibold)).foregroundStyle(NWInk.text)
                 }
             }
-            separator
-            VStack(alignment: .leading, spacing: 0) {
-                networkRow("arrow.up", rate: upload)
-                networkRow("arrow.down", rate: download)
-            }.font(NWInk.mono(10, .semibold)).foregroundStyle(NWInk.text)
         }
-        .font(NWInk.mono(showsChart ? 11 : 10)).foregroundStyle(NWInk.muted).lineLimit(1)
-        .padding(.horizontal, showsChart ? 9 : 7).frame(height: 30)
-        .background(NWInk.base.opacity(0.56), in: Capsule())
-        .overlay(Capsule().strokeBorder(showingDetails ? NWInk.cyan.opacity(0.7) : .clear))
+        .font(NWInk.mono(showsChart ? 11 : 10)).monospacedDigit().foregroundStyle(NWInk.muted).lineLimit(1)
+        .padding(.horizontal, compact ? 7 : (showsChart ? 9 : 7)).frame(height: 30)
+        .background(NWInk.base.opacity(0.76), in: Capsule())
+        .overlay(Capsule().strokeBorder(showingDetails ? NWInk.cyan.opacity(0.75) : NWInk.edge.opacity(0.85), lineWidth: 0.85))
+        .overlay(Capsule().inset(by: 0.8).strokeBorder(NWInk.specular, lineWidth: 0.6))
         .contentShape(Capsule())
     }
 
@@ -212,10 +243,10 @@ struct StationStatus: View {
     }
 }
 
-/// Pointer feedback runs only while interacting. Reduced motion keeps the border feedback.
+/// Compositor-friendly pointer feedback with zero 60fps TimelineView click timers.
 struct StationInteraction: ButtonStyle {
     var tint = NWInk.green
-    var radius: CGFloat = 4
+    var radius: CGFloat = 6
     func makeBody(configuration: Configuration) -> some View {
         Surface(label: configuration.label, pressed: configuration.isPressed, tint: tint, radius: radius)
     }
@@ -225,41 +256,25 @@ struct StationInteraction: ButtonStyle {
         let tint: Color
         let radius: CGFloat
         @State private var hover = false
-        @State private var pulseStart: Date?
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         var body: some View {
-            let shape = RoundedRectangle(cornerRadius: radius)
+            let shape = UnevenRoundedRectangle(
+                cornerRadii: RectangleCornerRadii(topLeading: radius,
+                                                  bottomLeading: radius * 0.76,
+                                                  bottomTrailing: radius,
+                                                  topTrailing: radius * 0.7),
+                style: .continuous
+            )
             label
-                .background(LinearGradient(colors: [tint.opacity(pressed ? 0.23 : hover ? 0.14 : 0), .clear],
-                                           startPoint: .leading, endPoint: .trailing), in: shape)
-                .overlay { shape.strokeBorder(tint.opacity(pressed ? 0.75 : hover ? 0.47 : 0), lineWidth: 1).allowsHitTesting(false) }
-                .overlay {
-                    if let start = pulseStart, !reduceMotion {
-                        TimelineView(.animation(minimumInterval: 1 / 60)) { frame in
-                            let t = min(1, max(0, frame.date.timeIntervalSince(start) / 0.36))
-                            ZStack {
-                                shape.inset(by: -CGFloat(8 * t)).strokeBorder(tint.opacity(0.75 * (1 - t)), lineWidth: 1)
-                                shape.trim(from: 0, to: 0.35 + 0.65 * t)
-                                    .stroke(AngularGradient(colors: [.clear, tint, .white, tint], center: .center,
-                                                            angle: .degrees(240 * t)), lineWidth: 2)
-                                    .opacity(1 - t)
-                            }
-                        }.allowsHitTesting(false).accessibilityHidden(true)
-                    }
-                }
-                .shadow(color: tint.opacity(hover ? 0.18 : 0), radius: pressed ? 4 : 2)
-                .scaleEffect(pressed && !reduceMotion ? 0.98 : 1)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: hover)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: pressed)
+                .background(LinearGradient(colors: [tint.opacity(pressed ? 0.22 : hover ? 0.12 : 0), .clear],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing), in: shape)
+                .overlay { shape.strokeBorder(tint.opacity(pressed ? 0.72 : hover ? 0.42 : 0), lineWidth: 0.9).allowsHitTesting(false) }
+                .shadow(color: tint.opacity(pressed ? 0.22 : hover ? 0.14 : 0), radius: pressed ? 5 : 2.5)
+                .scaleEffect(pressed && !reduceMotion ? 0.985 : hover && !reduceMotion ? 1.012 : 1)
+                .offset(y: hover && !pressed && !reduceMotion ? -0.8 : 0)
+                .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.8), value: hover)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: pressed)
                 .onHover { hover = $0 }
-                .onChange(of: pressed) { down in
-                    if down && !reduceMotion { pulseStart = Date() }
-                }
-                .task(id: pulseStart) {
-                    guard pulseStart != nil else { return }
-                    do { try await Task.sleep(nanoseconds: 360_000_000) } catch { return }
-                    pulseStart = nil
-                }
         }
     }
 }

@@ -4,6 +4,8 @@ import Darwin
 enum WorkbenchTool: String, CaseIterable, Identifiable, Codable {
     case codex, shell, claude, kimi, grok, antigravity, cursor, codebuddy
 
+    static var agentTools: [WorkbenchTool] { allCases.filter { $0 != .shell } }
+
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -30,6 +32,7 @@ enum WorkbenchTool: String, CaseIterable, Identifiable, Codable {
     }
 
     var configurationVariable: String { "WORKBENCH_" + rawValue.uppercased() + "_BIN" }
+    var pathPreferenceKey: String { "nullwave.agent.path." + rawValue }
 
     private static let searchDirectories: [URL] = {
         let env = ProcessInfo.processInfo.environment
@@ -50,7 +53,11 @@ enum WorkbenchTool: String, CaseIterable, Identifiable, Codable {
     var executableURL: URL? {
         let env = ProcessInfo.processInfo.environment
         let candidates: [URL]
-        if let configured = env[configurationVariable], !configured.isEmpty {
+        if let configuredPath = UserDefaults.standard.string(forKey: pathPreferenceKey) {
+            let path = (configuredPath as NSString).expandingTildeInPath
+            guard path.hasPrefix("/") else { return nil }
+            candidates = [URL(fileURLWithPath: path)]
+        } else if let configured = env[configurationVariable], !configured.isEmpty {
             let path = (configured as NSString).expandingTildeInPath
             guard path.hasPrefix("/") else { return nil }
             candidates = [URL(fileURLWithPath: path)]
@@ -58,22 +65,45 @@ enum WorkbenchTool: String, CaseIterable, Identifiable, Codable {
             let login = getpwuid(getuid()).flatMap { $0.pointee.pw_shell }.map { String(cString: $0) }
             candidates = [env["SHELL"], login, "/bin/zsh"].compactMap { $0 }.filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0) }
         } else {
-            var urls = Self.searchDirectories.flatMap { directory in commandNames.map { directory.appendingPathComponent($0) } }
-            if self == .codex {
-                let folders = [URL(fileURLWithPath: "/Applications"), FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
-                for folder in folders {
-                    urls += ["Codex.app/Contents/Resources/codex", "ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"].map { folder.appendingPathComponent($0) }
-                }
-            }
-            candidates = urls
+            candidates = discoveredExecutableURLs
         }
-        return candidates.first { url in
-            var directory: ObjCBool = false
-            return FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) && !directory.boolValue && FileManager.default.isExecutableFile(atPath: url.path)
+        return candidates.first { Self.isExecutable($0) }
+    }
+
+    var discoveredExecutableURLs: [URL] {
+        guard self != .shell else { return [] }
+        var urls = Self.searchDirectories.flatMap { directory in commandNames.map { directory.appendingPathComponent($0) } }
+        if self == .codex {
+            let folders = [URL(fileURLWithPath: "/Applications"), FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
+            for folder in folders {
+                urls += ["Codex.app/Contents/Resources/codex", "ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"].map { folder.appendingPathComponent($0) }
+            }
+        }
+        var seen = Set<String>()
+        return urls.filter { url in
+            guard Self.isExecutable(url) else { return false }
+            let identity = url.resolvingSymlinksInPath().standardizedFileURL.path
+            return seen.insert(identity).inserted
         }
     }
 
+    private static func isExecutable(_ url: URL) -> Bool {
+            var directory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) && !directory.boolValue && FileManager.default.isExecutableFile(atPath: url.path)
+    }
+
     var isAvailable: Bool { executableURL != nil }
+
+    static func executable(named name: String) -> URL? {
+        searchDirectories
+            .map { $0.appendingPathComponent(name) }
+            .first { url in
+                var directory: ObjCBool = false
+                return FileManager.default.fileExists(atPath: url.path, isDirectory: &directory)
+                    && !directory.boolValue
+                    && FileManager.default.isExecutableFile(atPath: url.path)
+            }
+    }
 
     static func path(for executable: URL) -> String {
         ([executable.deletingLastPathComponent()] + searchDirectories).map(\.path).joined(separator: ":")

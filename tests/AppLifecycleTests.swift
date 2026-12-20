@@ -297,11 +297,16 @@ enum AppLifecycleTests {
         let defaults = UserDefaults.standard
         let previousRestore = defaults.object(forKey: "oneRestore")
         let previousTasks = defaults.object(forKey: ScheduledTaskPersistence.saveKey)
+        let previousDataDirectory = defaults.object(forKey: AppDataDirectory.preferenceKey)
+        let testDataDirectory = root.appendingPathComponent("application-data", isDirectory: true)
+        defaults.set(testDataDirectory.path, forKey: AppDataDirectory.preferenceKey)
         defaults.set(false, forKey: "oneRestore")
         defaults.removeObject(forKey: ScheduledTaskPersistence.saveKey)
         defer {
             defaults.set(previousRestore, forKey: "oneRestore")
             defaults.set(previousTasks, forKey: ScheduledTaskPersistence.saveKey)
+            defaults.set(previousDataDirectory, forKey: AppDataDirectory.preferenceKey)
+            try? fm.removeItem(at: testDataDirectory)
         }
         let shared = SharedWorkbenchState()
         defer {
@@ -329,19 +334,40 @@ enum AppLifecycleTests {
         try require(claude.phase == .running && first.hasExecutingSessions && shared.hasActiveWork,
                     "Running conversations must count across all projects")
         try await wait("The lifecycle fixture did not request approval") { claude.phase == .waiting }
+        try require(shared.shelf.sessionStatusCounts.needsAttention == 1
+                    && shared.shelf.sessionStatusCounts.actionable == 1,
+                    "A conversation waiting for approval must produce an actionable session indicator")
         try require(shared.shelf.current === second && first.hasExecutingSessions && shared.hasActiveWork,
                     "An inactive project's approval wait must prevent silent quitting")
         let delegate = AppDelegate()
         delegate.hasActiveWork = { shared.hasActiveWork }
+        delegate.sessionStatusProvider = { shared.shelf.sessionStatusCounts }
         try require(try requestQuit(delegate, action: .continueRunning) == .terminateCancel,
                     "A real background conversation must show the quit confirmation")
         claude.respondToApproval(allow: true, id: "lifecycle-approval")
         try require(claude.phase == .running && shared.hasActiveWork,
                     "Resolving approval must keep the executing conversation active")
+        try require(shared.shelf.sessionStatusCounts.needsAttention == 0,
+                    "Resolving approval must clear the pending-action indicator")
         try Data().write(to: firstProject.appendingPathComponent("finish"))
         try await wait("The lifecycle fixture did not finish its turn") { claude.phase == .ready }
         try require(claude.isRunning && !first.hasExecutingSessions && !shared.hasActiveWork,
                     "A finished turn with a live process must permit direct quitting")
+        try require(shared.shelf.sessionStatusCounts.unreadCompleted == 1
+                    && shared.shelf.sessionStatusCounts.actionable == 1,
+                    "A newly completed background session must raise one actionable badge")
+        delegate.refreshSessionStatus()
+        try await wait("The Dock badge did not show the new completed session") {
+            NSApp.dockTile.badgeLabel == "1"
+        }
+        shared.shelf.markCompletionSeen(slot, in: first)
+        try require(shared.shelf.sessionStatusCounts.unreadCompleted == 0
+                    && shared.shelf.sessionStatusCounts.actionable == 0,
+                    "Opening the completed session must clear its unread badge")
+        delegate.refreshSessionStatus()
+        try await wait("The Dock badge remained after the completed session was opened") {
+            NSApp.dockTile.badgeLabel == nil
+        }
         try require(delegate.applicationShouldTerminate(NSApp) == .terminateNow,
                     "Completed background work must remove the quit confirmation")
         try Data().write(to: firstProject.appendingPathComponent("exit"))

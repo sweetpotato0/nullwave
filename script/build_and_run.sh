@@ -34,10 +34,19 @@ codesign --verify --strict --deep "$stage/Nullwave.app"
 
 # Stop only this project's previous binary, after a successful build.
 if [[ "$mode" != "--build" ]]; then
+  expected="$bundle/Contents/MacOS/Nullwave"
   for pid in $(/usr/bin/pgrep -x Nullwave || true); do
-    path=$(/bin/ps -p "$pid" -o comm= || true)
-    if [[ "$path" == "$bundle/Contents/MacOS/Nullwave" ]]; then
+    executable=$(/bin/ps -p "$pid" -o command= || true)
+    if [[ "$executable" == "$expected" || "$executable" == "$expected "* ]]; then
       kill -TERM "$pid"
+      for attempt in {1..40}; do
+        /bin/kill -0 "$pid" 2>/dev/null || break
+        sleep 0.25
+      done
+      if /bin/kill -0 "$pid" 2>/dev/null; then
+        echo "The previous Nullwave process is still running: $expected" >&2
+        exit 1
+      fi
     fi
   done
 fi
@@ -58,7 +67,21 @@ if [[ "$mode" != "--build" ]]; then
     /usr/bin/open -n "$bundle"
   fi
   if [[ "$mode" == "--verify" ]]; then
-    sleep 1
-    /usr/bin/pgrep -x Nullwave >/dev/null
+    launched=false
+    for attempt in {1..40}; do
+      for pid in $(/usr/bin/pgrep -x Nullwave || true); do
+        executable=$(/bin/ps -p "$pid" -o command= || true)
+        if [[ "$executable" == "$expected" || "$executable" == "$expected "* ]]; then
+          launched=true
+          break
+        fi
+      done
+      [[ "$launched" == true ]] && break
+      sleep 0.25
+    done
+    if [[ "$launched" != true ]]; then
+      echo "Nullwave did not start from the freshly built bundle: $expected" >&2
+      exit 1
+    fi
   fi
 fi

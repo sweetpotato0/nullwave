@@ -4,8 +4,17 @@ import Combine
 struct ChangedFile: Identifiable, Hashable {
     let nameBytes: Data
     let status: String
+    let additions: Int?
+    let deletions: Int?
     var id: String { nameBytes.base64EncodedString() }
     var path: String { String(decoding: nameBytes, as: UTF8.self) }
+
+    init(nameBytes: Data, status: String, additions: Int? = nil, deletions: Int? = nil) {
+        self.nameBytes = nameBytes
+        self.status = status
+        self.additions = additions
+        self.deletions = deletions
+    }
 }
 
 struct GitChangeSummary: Equatable {
@@ -125,18 +134,24 @@ final class GitChanges: ObservableObject {
 
     private func loadStatus(_ project: URL, selectFirst: Bool, preferredID: ChangedFile.ID?) async {
         do {
-            let data = try await Self.invoke("status", project: project)
+            let data = try await Self.invoke("git-status", project: project)
             guard currentProject == project, pendingRefresh == nil else { return }
+            let fields = Self.fields(data)
+            guard fields.count.isMultiple(of: 4) else { throw CocoaError(.fileReadCorruptFile) }
             var updated: [ChangedFile] = []
             var positions: [Data: Int] = [:]
-            for row in data.split(separator: 0) where row.count > 3 {
-                let name = Data(row.dropFirst(3))
-                let state = String(decoding: row.prefix(2), as: UTF8.self)
+            for index in stride(from: 0, to: fields.count, by: 4) {
+                let name = fields[index + 1]
+                let state = String(decoding: fields[index], as: UTF8.self)
+                let additions = Int(String(decoding: fields[index + 2], as: UTF8.self))
+                let deletions = Int(String(decoding: fields[index + 3], as: UTF8.self))
                 if let i = positions[name] {
-                    updated[i] = ChangedFile(nameBytes: name, status: updated[i].status + "/" + state)
+                    updated[i] = ChangedFile(nameBytes: name, status: updated[i].status + "/" + state,
+                                             additions: updated[i].additions, deletions: updated[i].deletions)
                 } else {
                     positions[name] = updated.count
-                    updated.append(ChangedFile(nameBytes: name, status: state))
+                    updated.append(ChangedFile(nameBytes: name, status: state,
+                                               additions: additions, deletions: deletions))
                 }
             }
             files = updated

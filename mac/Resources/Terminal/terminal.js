@@ -34,6 +34,19 @@ screen.addEventListener('beforeinput', event => {
   }
 }, true);
 terminal.onData(data => report('input', data));
+// A local edit invalidates any pending remote submission or response capture.
+let localRevision = 0, hasDraft = false, observeEdit = false;
+function localEdit(draft) {
+  hasDraft = draft;
+  localRevision++;
+  if (observeEdit) report('local-edit', localRevision);
+  observeEdit = false;
+}
+terminal.onKey(({key}) => localEdit(key !== '\r' && key !== '\x03'));
+screen.addEventListener('beforeinput', event => {
+  if (event.data) localEdit(true);
+}, true);
+screen.addEventListener('paste', () => localEdit(true), true);
 terminal.onTitleChange(title => report('title', title.slice(0, title.startsWith('NW-AGY:') ? 4096 : 240)));
 terminal.parser.registerOscHandler(7577, value => {
   if (value.length <= 2048) report('kimi-resume', value);
@@ -93,10 +106,29 @@ window.setTypography = (family, size, spacing) => {
   terminal.options.lineHeight = spacing;
   requestAnimationFrame(fit);
 };
-window.stageText = (value, submitted) => {
+function pasteText(value, submitted) {
   const text = terminal.modes.bracketedPasteMode ? value : value.replace(/[\r\n\t]+/g, ' ');
   terminal.paste(text);
   if (submitted) report('input','\r');
+}
+window.stageText = (value, submitted) => {
+  localEdit(!submitted);
+  pasteText(value, submitted);
+};
+window.agentFrame = () => {
+  observeEdit = true;
+  const buffer = terminal.buffer.active, lines = [];
+  const end = buffer.baseY + terminal.rows;
+  for (let i = Math.max(0, end - 120); i < end; i++) {
+    const text = buffer.getLine(i)?.translateToString(true).trim();
+    if (text) lines.push(text.slice(0, 512));
+  }
+  return { lines, hasDraft, localRevision };
+};
+window.submitAgentText = (value, revision) => {
+  if (hasDraft || localRevision !== revision) return false;
+  pasteText(value, true);
+  return true;
 };
 new ResizeObserver(fit).observe(screen);
 requestAnimationFrame(fit);

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Image references supplied by Codex. The original bytes are only loaded when a tile becomes visible.
 enum TranscriptImage: Equatable, Hashable {
@@ -78,10 +79,34 @@ enum TranscriptImage: Equatable, Hashable {
             case "image", "inputImage", "input_image":
                 if let uri = (part["url"] ?? part["imageUrl"] ?? part["image_url"]) as? String { return .url(uri) }
                 if let data = part["data"] as? String, let mime = part["mimeType"] as? String,
-                   mime.lowercased().hasPrefix("image/") { return .url("data:" + mime + ";base64," + data) }
+                   mime.lowercased().hasPrefix("image/"),
+                   let embedded = embeddedImage(data: data, mime: mime) { return embedded }
                 return ((part["fileId"] ?? part["file_id"]) as? String).map(Self.fileID)
             default: return nil
             }
+        }
+    }
+
+    /// Keep base64 image payloads out of every retained transcript message.
+    /// The image view already loads local files lazily, so materialize the
+    /// payload once in a temporary cache and retain only its URL.
+    private static func embeddedImage(data: String, mime: String) -> Self? {
+        let maximumBytes = 32 * 1024 * 1024
+        guard let bytes = Data(base64Encoded: data), bytes.count <= maximumBytes else { return nil }
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let subtype = mime.split(separator: "/", maxSplits: 1).last.map(String.init) ?? "png"
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nullwave-transcript-images", isDirectory: true)
+        let url = directory.appendingPathComponent(digest + "." + subtype, isDirectory: false)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try bytes.write(to: url, options: .atomic)
+            }
+            return .local(url: url)
+        } catch {
+            return nil
         }
     }
 
