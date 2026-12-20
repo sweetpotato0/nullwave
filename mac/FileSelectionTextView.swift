@@ -127,6 +127,7 @@ final class FileSelectionTextView: NSTextView {
             let left = origin.x + container.lineFragmentPadding
             let right = max(left, bounds.width - left)
             let source = storage.string as NSString
+            let muted = gutterAttributes[.foregroundColor] as? NSColor ?? .secondaryLabelColor
             layout.enumerateLineFragments(forGlyphRange: glyphs) { fragment, used, _, glyphs, _ in
                 let chars = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
                 guard chars.length > 0, NSMaxRange(chars) <= source.length,
@@ -134,14 +135,17 @@ final class FileSelectionTextView: NSTextView {
                 let y = origin.y + fragment.minY
                 switch block {
                 case "code":
-                    NSColor.white.withAlphaComponent(0.055).setFill()
+                    muted.withAlphaComponent(0.10).setFill()
                     NSRect(x: left, y: y, width: right - left, height: fragment.height).fill()
                 case "quote":
-                    (self.gutterAttributes[.foregroundColor] as? NSColor)?.setFill()
+                    muted.setFill()
                     NSRect(x: left, y: y, width: 2, height: used.height).fill()
+                case "rule":
+                    muted.withAlphaComponent(0.55).setFill()
+                    NSRect(x: left, y: floor(origin.y + used.midY), width: right - left, height: 1).fill()
                 default:
                     if NSMaxRange(chars) == source.length || source.character(at: NSMaxRange(chars) - 1) == 10 {
-                        NSColor.separatorColor.setFill()
+                        muted.withAlphaComponent(0.35).setFill()
                         NSRect(x: left, y: origin.y + used.maxY + 1, width: right - left, height: 1).fill()
                     }
                 }

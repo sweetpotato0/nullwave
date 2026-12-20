@@ -162,6 +162,7 @@ struct FileDocumentView: NSViewRepresentable {
         var highlightedLink: NSRange?
         var highlightedFind: NSRange?
         var renderedText: String?
+        var markdownTask: Task<Void, Never>?
         init(_ owner: FileDocumentView) { self.owner = owner }
 
         func textViewDidChangeSelection(_ notification: Notification) {
@@ -219,17 +220,35 @@ struct FileDocumentView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ host: FileDocumentContainer, coordinator: Coordinator) {
+        coordinator.markdownTask?.cancel()
         guard let view = host.scroll.documentView as? FileSelectionTextView, let last = coordinator.last, !last.text.isEmpty else { return }
         last.position?.bookmark = .init(path: last.path, mode: last.mode, linkID: last.linkFocus?.id,
                                         range: view.selectedRange(), origin: host.scroll.contentView.bounds.origin)
     }
 
     func updateNSView(_ host: FileDocumentContainer, context: Context) {
+        let coordinator = context.coordinator
+        if coordinator.markdownTask != nil && (!isTabActive || !sameContent(as: coordinator.owner)) {
+            coordinator.markdownTask?.cancel()
+            coordinator.markdownTask = nil
+        }
+        coordinator.owner = self
+        update(host, coordinator: coordinator)
+    }
+
+    private func sameContent(as other: Self?) -> Bool {
+        guard let other else { return false }
+        return other.path == path && other.mode == mode && other.text == text && other.theme == theme
+            && other.size == size && other.typography == typography && other.tabSize == tabSize
+            && other.lineAnnotations == lineAnnotations
+            && (mode != .markdown || (other.wrap == wrap && other.position === position))
+    }
+
+    private func update(_ host: FileDocumentContainer, coordinator: Coordinator,
+                        markdown: (NSAttributedString, FileDocumentLines)? = nil) {
         let scroll = host.scroll
         guard let view = scroll.documentView as? FileSelectionTextView else { return }
-        let coordinator = context.coordinator
         let last = coordinator.last
-        coordinator.owner = self
         view.onBlameClick = { [weak host] line in host?.showBlame(line) }
         view.onFind = onFind
         if !isTabActive {
@@ -242,7 +261,30 @@ struct FileDocumentView: NSViewRepresentable {
             return
         }
         guard !view.hasMarkedText() else { return }
+        let needsContent = !sameContent(as: last)
+        // Keep small previews synchronous. A short, sparse table can still expand to many cells.
+        if mode == .markdown, needsContent, markdown == nil,
+           text.utf8.count > 1024 || (lines?.count ?? 0) > 64 {
+            guard coordinator.markdownTask == nil else { return }
+            // Preserve the previous layout while restyling, but never expose another document's selection.
+            if last?.mode != .markdown || last?.path != path || last?.text != text || last?.position !== position {
+                scroll.isHidden = true
+                view.isEditable = false
+                view.isSelectable = false
+                view.updateSelectionAction()
+            }
+            let renderer = FileMarkdown(typography: typography, size: size, palette: FileSyntaxPalette(theme), wrap: wrap)
+            coordinator.markdownTask = Task { @MainActor [weak coordinator, weak host, text, lines] in
+                let result = await FileMarkdownWorker.shared.render(text, cached: lines, using: renderer)
+                guard !Task.isCancelled, let coordinator, let host, coordinator.owner.isTabActive else { return }
+                coordinator.markdownTask = nil
+                // Find and selection callbacks may have changed while the document was being prepared.
+                coordinator.owner.update(host, coordinator: coordinator, markdown: result)
+            }
+            return
+        }
         coordinator.last = self
+        scroll.isHidden = false
         view.isSelectable = true
         view.isEditable = editable
         view.isRichText = false
@@ -261,9 +303,7 @@ struct FileDocumentView: NSViewRepresentable {
                 view.setFrameSize(NSSize(width: scroll.contentSize.width, height: max(view.frame.height, scroll.contentSize.height)))
             } else { view.textContainer?.containerSize = view.maxSize }
         }
-        if last?.text != text || last?.path != path || last?.mode != mode || last?.theme != theme
-            || last?.size != size || last?.typography != typography || last?.tabSize != tabSize
-            || last?.lineAnnotations != lineAnnotations {
+        if needsContent {
             let palette = FileSyntaxPalette(theme)
             let font = typography.nsFont(size: size)
             let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor(palette.text),
@@ -271,8 +311,8 @@ struct FileDocumentView: NSViewRepresentable {
             let content: NSAttributedString
             let lineIndex: FileDocumentLines
             if mode == .markdown {
-                (content, lineIndex) = FileDocumentRendering.markdown(text, typography: typography, size: size,
-                                                                      palette: palette, cached: lines)
+                (content, lineIndex) = markdown ?? FileDocumentRendering.markdown(
+                    text, typography: typography, size: size, palette: palette, cached: lines, wrap: wrap)
             } else {
                 (content, lineIndex) = FileDocumentRendering.source(text, path: path, mode: mode, cached: lines,
                                                                      base: base, palette: palette)
@@ -370,8 +410,9 @@ struct FileDocumentView: NSViewRepresentable {
             coordinator.renderedText = view.string
             let rendered = view.string
             DispatchQueue.main.async { [weak coordinator] in
-                guard let coordinator, coordinator.owner.path == path,
-                      coordinator.owner.mode == mode, coordinator.renderedText == rendered else { return }
+                guard let coordinator, coordinator.owner.path == path, coordinator.owner.position === position,
+                      coordinator.owner.mode == mode, coordinator.owner.text == text,
+                      coordinator.renderedText == rendered else { return }
                 coordinator.owner.onRenderedText?(rendered)
             }
         }
@@ -399,7 +440,7 @@ struct FileDocumentView: NSViewRepresentable {
 }
 
 enum FileDocumentRendering {
-    private struct SyntaxStyle {
+    struct SyntaxStyle {
         let palette: FileSyntaxPalette
         let italic: NSFont?
         var tints: [FileSyntaxRole: NSColor] = [:]
@@ -469,84 +510,4 @@ enum FileDocumentRendering {
     }
 
     static let blockDecoration = NSAttributedString.Key("Nullwave.FileMarkdownBlock")
-
-    static func markdown(_ text: String, typography: TerminalTypography, size: CGFloat,
-                         palette: FileSyntaxPalette, cached: [FileCodeLine]? = nil) -> (NSAttributedString, FileDocumentLines) {
-        let output = NSMutableAttributedString()
-        var numbers: [Int?] = []
-        let tokens = cached ?? FileSourceSyntax.markdownLines(text)
-        var syntax = SyntaxStyle(palette: palette, font: typography.nsFont(size: size))
-        var styles: [Int: [NSAttributedString.Key: Any]] = [:]
-        let inlineMarkup = CharacterSet(charactersIn: "`*_[]<>~!&\\")
-        for (index, entry) in tokens.enumerated() {
-            if entry.markdownKind == .fence { continue }
-            let code = entry.markdownKind == .code
-            let line = entry.spans.map(\.text).joined()
-            if !code && line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
-            var content = line[...]
-            let hashes = content.prefix(while: { $0 == "#" }).count
-            let heading = !code && (1...6).contains(hashes) && content.dropFirst(hashes).first == " " ? hashes : 0
-            let quoted = !code && line.hasPrefix("> ")
-            if heading > 0 { content = content.dropFirst(heading + 1) }
-            else if quoted { content = content.dropFirst(2) }
-            else if !code && (line.hasPrefix("- ") || line.hasPrefix("* ")) { content = ("•   " + content.dropFirst(2))[...] }
-
-            // These styles recur on almost every line of a README. Font and tab-stop resolution
-            // should happen once per style, especially when a long file opens on the main thread.
-            let key = code ? 7 : quoted ? 8 : heading
-            let base: [NSAttributedString.Key: Any]
-            if let cached = styles[key] { base = cached }
-            else {
-                let points = size * (heading == 1 ? 1.86 : heading == 2 ? 1.4 : heading > 0 ? 1.13 : 1)
-                let font = typography.nsFont(size: points)
-                let paragraph = typography.paragraphStyle(size: points).mutableCopy() as! NSMutableParagraphStyle
-                paragraph.paragraphSpacing = code ? 0 : size * 0.3 + (heading == 1 ? 8 : 0)
-                if quoted || code { paragraph.headIndent = 10; paragraph.firstLineHeadIndent = 10 }
-                var attributes: [NSAttributedString.Key: Any] = [
-                    .font: heading > 0 ? NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) : font,
-                    .foregroundColor: NSColor(quoted ? palette.muted : palette.text),
-                    .kern: typography.tracking, .paragraphStyle: paragraph
-                ]
-                if code { attributes[blockDecoration] = "code" }
-                else if quoted { attributes[blockDecoration] = "quote" }
-                else if heading == 1 { attributes[blockDecoration] = "title" }
-                base = attributes
-                styles[key] = base
-            }
-            if !numbers.isEmpty {
-                var separator = output.length > 0 ? output.attributes(at: output.length - 1, effectiveRange: nil) : base
-                separator.removeValue(forKey: .link)
-                output.append(NSAttributedString(string: "\n", attributes: separator))
-            }
-            numbers.append(index + 1)
-            if code {
-                let start = output.length
-                output.append(NSAttributedString(string: line, attributes: base))
-                syntax.apply(entry, to: output, at: start)
-                continue
-            }
-            let value = String(content)
-            guard value.rangeOfCharacter(from: inlineMarkup) != nil, let parsed = try? AttributedString(markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else {
-                output.append(NSAttributedString(string: value, attributes: base))
-                continue
-            }
-            for run in parsed.runs {
-                var attributes = base
-                var traits: NSFontTraitMask = heading > 0 ? [.boldFontMask] : []
-                if let intent = run.inlinePresentationIntent {
-                    if intent.contains(.emphasized) { traits.insert(.italicFontMask) }
-                    if intent.contains(.stronglyEmphasized) { traits.insert(.boldFontMask) }
-                    if intent.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-                    if intent.contains(.code) {
-                        attributes[.foregroundColor] = NSColor(palette.green)
-                        attributes[.backgroundColor] = NSColor.white.withAlphaComponent(0.08)
-                    }
-                }
-                if !traits.isEmpty, let font = base[.font] as? NSFont { attributes[.font] = NSFontManager.shared.convert(font, toHaveTrait: traits) }
-                if let link = run.link { attributes[.link] = link; attributes[.foregroundColor] = NSColor(palette.blue) }
-                output.append(NSAttributedString(string: String(parsed.characters[run.range]), attributes: attributes))
-            }
-        }
-        return (output, FileDocumentLines(output.string as NSString, sourceNumbers: numbers))
-    }
 }
