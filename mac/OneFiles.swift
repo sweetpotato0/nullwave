@@ -984,6 +984,8 @@ struct OneFiles: View {
                                 else if browser.rows.isEmpty { Text("目录为空").font(.system(size: 11)).foregroundStyle(fileMuted).padding(12) }
                             }.font(typography.font(size: treeSize))
                         }
+                        // Rows show focus. Keep the tree keyboard-navigable without a ring around the scroll area.
+                        .contentShape(.focusEffect, Rectangle().size(.zero))
                         .focusable()
                         .onMoveCommand(perform: moveFileCursor)
                     }
@@ -1543,6 +1545,8 @@ struct OneFiles: View {
                 }.padding(.leading, 10 + CGFloat(min(depth, 8)) * 10 * treeScale).frame(height: treeHeight)
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(FilePressStyle(tint: palette.blue)).help(row.path).accessibilityLabel(row.name)
+                .contentShape(.focusEffect, Rectangle().size(.zero))
+                .focusable()
                 .focused($focusedFilePath, equals: row.path)
             if !row.directory {
                 if !readOnly {
