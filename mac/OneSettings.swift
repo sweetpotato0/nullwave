@@ -777,7 +777,9 @@ private struct AgentToolRow: View {
             Menu {
                 Button("添加指定路径…", action: addPath)
                 if record.executablePath != nil {
-                    Button("检查版本更新") { manager.checkForUpdates(tool) }
+                    if manager.supportsVersionUpdate(tool) {
+                        Button("检查版本更新") { manager.checkForUpdates(tool) }
+                    }
                     if UserDefaults.standard.string(forKey: tool.pathPreferenceKey) != nil {
                         Button("自动检测安装") {
                             UserDefaults.standard.removeObject(forKey: tool.pathPreferenceKey)

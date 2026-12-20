@@ -304,7 +304,8 @@ fn read_input() -> Vec<u8> {
 
 fn source(tool: ToolInfo, path: &Path) -> &'static str {
     if let Some(package) = tool.npm_package {
-        if path
+        let resolved_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if resolved_path
             .to_string_lossy()
             .contains(&format!("/node_modules/{package}/"))
         {

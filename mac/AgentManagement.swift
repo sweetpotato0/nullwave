@@ -240,7 +240,8 @@ final class AgentToolManager: ObservableObject {
                 self.records[tool]?.operation = .idle
             }
             for tool in WorkbenchTool.agentTools where self.operationIDs[tool] == nil
-                && inspected[tool]?.npmManaged == true {
+                && inspected[tool]?.executablePath != nil
+                && AgentLifecycleService.supportsVersionUpdate(tool, selectedPath: inspected[tool]?.executablePath) {
                 self.checkLatestVersion(for: tool)
             }
             let checkedAt = Date()
@@ -250,6 +251,7 @@ final class AgentToolManager: ObservableObject {
     }
 
     func checkForUpdates(_ tool: WorkbenchTool) {
+        guard AgentLifecycleService.supportsVersionUpdate(tool, selectedPath: record(for: tool).executablePath) else { return }
         checkLatestVersion(for: tool)
     }
 
@@ -257,15 +259,14 @@ final class AgentToolManager: ObservableObject {
         let current = record(for: tool)
         beginOperation(for: tool, operation: .checking) {
             var updated = current
-            updated.latestVersion = try AgentLifecycleService.latestVersion(for: tool)
+            updated.latestVersion = try AgentLifecycleService.latestVersion(for: tool, selectedPath: current.executablePath)
             return updated
         }
     }
 
     func install(_ tool: WorkbenchTool) {
         beginOperation(for: tool, operation: .installing) {
-            _ = try AgentLifecycleService.installOrUpdate(tool)
-            return AgentLifecycleService.inspect(tool, checkLatest: true)
+            try AgentLifecycleService.installOrUpdate(tool)
         }
     }
 
@@ -275,10 +276,10 @@ final class AgentToolManager: ObservableObject {
     }
 
     func update(_ tool: WorkbenchTool) {
-        guard record(for: tool).npmManaged else { return }
+        let current = record(for: tool)
+        guard current.npmManaged else { return }
         beginOperation(for: tool, operation: .updating) {
-            _ = try AgentLifecycleService.installOrUpdate(tool)
-            return AgentLifecycleService.inspect(tool, checkLatest: true)
+            try AgentLifecycleService.installOrUpdate(tool, selectedPath: current.executablePath)
         }
     }
 
@@ -359,8 +360,16 @@ final class AgentToolManager: ObservableObject {
     private func finishOperation(_ tool: WorkbenchTool, id: UUID, record: AgentToolRecord,
                                  operation: AgentToolRecord.Operation) {
         guard operationIDs[tool] == id else { return }
+        if operation == .installing || operation == .updating, let selectedPath = record.selectedPath {
+            UserDefaults.standard.set(selectedPath, forKey: tool.pathPreferenceKey)
+        }
         records[tool] = record
-        let completion = operation == .installing ? "安装完成" : operation == .updating ? "升级完成" : "检查完成"
+        let userScoped = AgentLifecycleService.isUserScopedPackagePath(record.executablePath)
+        let completion = operation == .installing
+            ? (userScoped ? "安装完成（用户目录）" : "安装完成")
+            : operation == .updating
+                ? (userScoped ? "升级完成（用户目录）" : "升级完成")
+                : "检查完成"
         records[tool]?.operation = .complete(completion)
         operations[tool] = nil
         operationIDs[tool] = nil
@@ -450,8 +459,10 @@ private enum AgentLifecycleService {
                 group.addTask { (nextTool, nextInstallation.path, inspectInstallation(nextTool, nextInstallation)) }
             }
             if checkLatest {
-                for tool in WorkbenchTool.agentTools where result[tool]?.npmManaged == true {
-                    result[tool]?.latestVersion = try? latestVersion(for: tool)
+                for tool in WorkbenchTool.agentTools {
+                    guard let selectedPath = result[tool]?.executablePath,
+                          supportsVersionUpdate(tool, selectedPath: selectedPath) else { continue }
+                    result[tool]?.latestVersion = try? latestVersion(for: tool, selectedPath: selectedPath)
                 }
             }
             return result
@@ -502,13 +513,30 @@ private enum AgentLifecycleService {
             && FileManager.default.isExecutableFile(atPath: url.path)
     }
 
-    private static func inspect(_ located: AgentToolRecord, checkLatest: Bool) -> AgentToolRecord {
+    private static func inspect(_ located: AgentToolRecord, checkLatest: Bool,
+                                preferredPath: URL? = nil) -> AgentToolRecord {
         var record = located
+        if let preferredPath {
+            let preferred = preferredPath.standardizedFileURL.path
+            if let index = record.installations.firstIndex(where: { $0.path == preferred }) {
+                record.selectedPath = record.installations[index].path
+            } else if isExecutable(preferredPath) {
+                let resolvedPath = preferredPath.resolvingSymlinksInPath().path
+                let npmManaged = info[record.tool]?.installer.map {
+                    resolvedPath.contains("/node_modules/\($0.npmPackagePath)/")
+                } ?? false
+                if record.installations.count == 8 {
+                    record.installations.removeLast()
+                }
+                record.installations.insert(.init(path: preferred, npmManaged: npmManaged), at: 0)
+                record.selectedPath = preferred
+            }
+        }
         for index in record.installations.indices where record.installations[index].version == nil {
             record.installations[index].version = inspectInstallation(record.tool, record.installations[index])
         }
-        if checkLatest, record.npmManaged {
-            record.latestVersion = try? latestVersion(for: record.tool)
+        if checkLatest, supportsVersionUpdate(record.tool, selectedPath: record.executablePath) {
+            record.latestVersion = try? latestVersion(for: record.tool, selectedPath: record.executablePath)
         }
         return record
     }
@@ -521,30 +549,151 @@ private enum AgentLifecycleService {
         return version(from: output)
     }
 
-    static func latestVersion(for tool: WorkbenchTool) throws -> String? {
+    static func latestVersion(for tool: WorkbenchTool, selectedPath: String? = nil) throws -> String? {
         guard let installer = info[tool]?.installer,
-              let npm = WorkbenchTool.executable(named: "npm") else {
+              let npm = npmExecutable(for: selectedPath) else {
             throw AgentLifecycleError.installerUnavailable
         }
-        let output = try AgentProcessRunner.run(npm, arguments: ["view", installer.package, "version"],
+        let cache = try prepareNpmCache()
+        let output = try AgentProcessRunner.run(npm, arguments: ["view", installer.package, "version", "--cache", cache.path],
                                                 timeout: 20, outputLimit: 4_096)
         return Self.version(from: output)
     }
 
-    static func installOrUpdate(_ tool: WorkbenchTool) throws -> AgentToolRecord {
+    static func installOrUpdate(_ tool: WorkbenchTool, selectedPath: String? = nil) throws -> AgentToolRecord {
         guard let installer = info[tool]?.installer,
-              let npm = WorkbenchTool.executable(named: "npm") else {
+              let npm = npmExecutable(for: selectedPath) else {
             throw AgentLifecycleError.installerUnavailable
         }
-        _ = try AgentProcessRunner.run(npm, arguments: ["install", "--global", "\(installer.package)@latest"],
-                                       timeout: 600, outputLimit: 65_536)
-        let record = inspect(tool, checkLatest: true)
-        guard record.executablePath != nil else { throw AgentLifecycleError.executableNotFound }
+        let cache = try prepareNpmCache()
+        let globalPrefix = try configuredGlobalPrefix(using: npm, cache: cache)
+        let installPrefix: URL
+        if canWriteGlobalInstall(at: globalPrefix) {
+            do {
+                try runInstall(npm, package: installer.package, prefix: nil, cache: cache)
+                installPrefix = globalPrefix
+            } catch {
+                guard isPermissionFailure(error) else { throw error }
+                installPrefix = try installInUserPrefix(npm, package: installer.package, cache: cache)
+            }
+        } else {
+            installPrefix = try installInUserPrefix(npm, package: installer.package, cache: cache)
+        }
+
+        guard let command = tool.commandNames.first else { throw AgentLifecycleError.executableNotFound }
+        let preferredPath = installPrefix.appendingPathComponent("bin", isDirectory: true)
+            .appendingPathComponent(command, isDirectory: false)
+        guard isExecutable(preferredPath) else { throw AgentLifecycleError.executableNotFound }
+        let located = locate(tool, configured: savedPaths(for: tool))
+        let record = inspect(located, checkLatest: true, preferredPath: preferredPath)
+        guard record.executablePath == preferredPath.standardizedFileURL.path else {
+            throw AgentLifecycleError.executableNotFound
+        }
         return record
+    }
+
+    static func isUserScopedPackagePath(_ path: String?) -> Bool {
+        guard let path else { return false }
+        let prefix = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".npm-global/bin", isDirectory: true).standardizedFileURL.path
+        return URL(fileURLWithPath: path).standardizedFileURL.path.hasPrefix(prefix + "/")
+    }
+
+    private static func npmExecutable(for selectedPath: String?) -> URL? {
+        if let selectedPath {
+            let adjacent = URL(fileURLWithPath: selectedPath).deletingLastPathComponent()
+                .appendingPathComponent("npm", isDirectory: false)
+            if isExecutable(adjacent) { return adjacent }
+
+            var directory = URL(fileURLWithPath: selectedPath).resolvingSymlinksInPath()
+                .deletingLastPathComponent()
+            while directory.path != "/" {
+                if directory.lastPathComponent == "node_modules" {
+                    let library = directory.deletingLastPathComponent()
+                    if library.lastPathComponent == "lib" {
+                        let prefix = library.deletingLastPathComponent()
+                        let packageManager = prefix.appendingPathComponent("bin/npm", isDirectory: false)
+                        if isExecutable(packageManager) { return packageManager }
+                    }
+                }
+                directory = directory.deletingLastPathComponent()
+            }
+        }
+        return WorkbenchTool.executable(named: "npm")
+    }
+
+    private static func prepareNpmCache() throws -> URL {
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("Nullwave/npm", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+            return cache
+        } catch {
+            throw AgentLifecycleError.npmCacheUnavailable(error.localizedDescription)
+        }
+    }
+
+    private static func configuredGlobalPrefix(using npm: URL, cache: URL) throws -> URL {
+        let output = try AgentProcessRunner.run(npm, arguments: ["config", "get", "prefix", "--cache", cache.path],
+                                                timeout: 15, outputLimit: 4_096)
+        guard let value = output.split(whereSeparator: \.isNewline).first.map(String.init),
+              value.hasPrefix("/") else {
+            throw AgentLifecycleError.installerUnavailable
+        }
+        return URL(fileURLWithPath: value, isDirectory: true).standardizedFileURL
+    }
+
+    private static func canWriteGlobalInstall(at prefix: URL) -> Bool {
+        canWriteOrCreateDirectory(prefix.appendingPathComponent("lib/node_modules", isDirectory: true))
+            && canWriteOrCreateDirectory(prefix.appendingPathComponent("bin", isDirectory: true))
+    }
+
+    private static func canWriteOrCreateDirectory(_ directory: URL) -> Bool {
+        let fileManager = FileManager.default
+        var existing = directory
+        while !fileManager.fileExists(atPath: existing.path) {
+            let parent = existing.deletingLastPathComponent()
+            guard parent.path != existing.path else { return false }
+            existing = parent
+        }
+        var isDirectory: ObjCBool = false
+        return fileManager.fileExists(atPath: existing.path, isDirectory: &isDirectory)
+            && isDirectory.boolValue
+            && fileManager.isWritableFile(atPath: existing.path)
+    }
+
+    private static func installInUserPrefix(_ npm: URL, package: String, cache: URL) throws -> URL {
+        let prefix = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".npm-global", isDirectory: true).standardizedFileURL
+        do {
+            try runInstall(npm, package: package, prefix: prefix, cache: cache)
+            return prefix
+        } catch {
+            throw AgentLifecycleError.userScopedInstallFailed(error.localizedDescription)
+        }
+    }
+
+    private static func runInstall(_ npm: URL, package: String, prefix: URL?, cache: URL) throws {
+        var arguments = ["install", "--global"]
+        if let prefix {
+            arguments += ["--prefix", prefix.path]
+        }
+        arguments += ["\(package)@latest", "--cache", cache.path]
+        _ = try AgentProcessRunner.run(npm, arguments: arguments, timeout: 600, outputLimit: 65_536)
+    }
+
+    private static func isPermissionFailure(_ error: Error) -> Bool {
+        let message = error.localizedDescription.lowercased()
+        return message.contains("eacces") || message.contains("permission denied")
+            || message.contains("operation not permitted")
     }
 
     static func officialURL(for tool: WorkbenchTool) -> URL? { info[tool]?.officialURL }
     static func packageName(for tool: WorkbenchTool) -> String? { info[tool]?.installer?.package }
+
+    static func supportsVersionUpdate(_ tool: WorkbenchTool, selectedPath: String? = nil) -> Bool {
+        packageName(for: tool) != nil && npmExecutable(for: selectedPath) != nil
+    }
 
     private static func version(from output: String) -> String? {
         let expression = try? NSRegularExpression(pattern: "[0-9]+(?:\\.[0-9]+){1,3}(?:[-+][0-9A-Za-z.-]+)?")
@@ -558,11 +707,16 @@ private enum AgentLifecycleService {
 private enum AgentLifecycleError: LocalizedError {
     case installerUnavailable
     case executableNotFound
+    case npmCacheUnavailable(String)
+    case userScopedInstallFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .installerUnavailable: return "未找到 npm 或该工具没有受支持的自动安装来源。"
         case .executableNotFound: return "安装器已完成，但当前可执行文件路径仍未找到工具。请检查已设置的路径，或恢复自动检测。"
+        case .npmCacheUnavailable(let reason): return "无法准备 Nullwave 的 npm 缓存目录。\(reason)"
+        case .userScopedInstallFailed(let reason):
+            return "全局安装目录不可写，用户目录安装也失败。没有请求管理员权限。\(reason)"
         }
     }
 }
@@ -698,7 +852,7 @@ extension AgentToolManager {
     }
 
     func supportsVersionUpdate(_ tool: WorkbenchTool) -> Bool {
-        AgentLifecycleService.packageName(for: tool) != nil && WorkbenchTool.executable(named: "npm") != nil
+        AgentLifecycleService.supportsVersionUpdate(tool, selectedPath: record(for: tool).executablePath)
     }
 
     func automaticPackageName(for tool: WorkbenchTool) -> String? {
