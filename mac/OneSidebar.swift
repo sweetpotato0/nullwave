@@ -864,6 +864,8 @@ struct SessionExecutionSignal: View {
 }
 
 private struct SidebarFooterButton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
     let symbol: String
     let title: String
     let compactTitle: String
@@ -883,12 +885,17 @@ private struct SidebarFooterButton: View {
                 label(compactTitle, showCount: false)
             }
             .frame(maxWidth: .infinity, minHeight: 40)
-            .background(LinearGradient(colors: [tint.opacity(active ? 0.2 : 0.085), NWInk.raised],
+            .background(LinearGradient(colors: [tint.opacity(active ? 0.2 : hovered ? 0.13 : 0.085), NWInk.raised],
                                        startPoint: .topLeading, endPoint: .bottomTrailing), in: Capsule())
-            .overlay(Capsule().strokeBorder(tint.opacity(active ? 0.7 : 0.25), lineWidth: 0.8))
+            .overlay(Capsule().strokeBorder(tint.opacity(active ? 0.7 : hovered ? 0.44 : 0.25),
+                                            lineWidth: hovered ? 1 : 0.8))
             .contentShape(Capsule())
         }
-        .buttonStyle(StationInteraction(tint: tint, radius: 20))
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .scaleEffect(hovered && !reduceMotion ? 1.012 : 1)
+        .offset(y: hovered && !reduceMotion ? -0.8 : 0)
+        .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.8), value: hovered)
         .accessibilityLabel(title + "，" + shortcut)
         .accessibilityValue("\(count) 个\(countLabel)" + (attentionCount > 0 ? "，\(attentionCount) 个需要处理" : ""))
         .accessibilityAddTraits(active ? .isSelected : [])
