@@ -48,8 +48,8 @@ final class WeChatClawBotController: ObservableObject {
     private var context: String?
     private var outbox: [(text: String, context: String, completion: ((Bool) -> Void)?)] = []
 
-    init(shelf: ProjectShelf, channel: WeChatChannel = .live) {
-        router = WeChatAgentRouter(shelf: shelf)
+    init(shelf: ProjectShelf, collaboration: CollaborationState? = nil, channel: WeChatChannel = .live) {
+        router = WeChatAgentRouter(shelf: shelf, collaboration: collaboration)
         self.channel = channel
         setEnabled(UserDefaults.standard.bool(forKey: Self.preference))
     }
@@ -224,7 +224,8 @@ final class WeChatClawBotController: ObservableObject {
             enqueue("仅支持私聊文字。发送 /h 查看指令和示例。", context: letter.context)
             return
         }
-        let result = router.handle(text) { [weak self] reply in
+        let result = router.handle(text, messageID: letter.messageID, receivedAt: letter.receivedAt,
+                                  senderID: letter.senderID) { [weak self] reply in
             guard let self, self.generation == id else { return }
             self.enqueue(reply, context: letter.context)
         }

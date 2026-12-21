@@ -11,6 +11,10 @@ enum WeChatCommand: String, CaseIterable {
     case status = "i"
     case last = "r"
     case stop = "x"
+    case inbox = "q"
+    case approve = "ok"
+    case reject = "no"
+    case information = "more"
     case help = "h"
 
     struct Section {
@@ -21,7 +25,7 @@ enum WeChatCommand: String, CaseIterable {
     static let sections: [Section] = [
         Section(title: "新建会话", commands: [.new, .agents]),
         Section(title: "切换会话和项目", commands: [.current, .sessions, .projects]),
-        Section(title: "发送和管理任务", commands: [.send, .status, .last, .stop, .help])
+        Section(title: "发送和管理任务", commands: [.send, .status, .last, .stop, .inbox, .approve, .reject, .information, .help])
     ]
 
     var token: String { "/" + rawValue }
@@ -41,6 +45,10 @@ enum WeChatCommand: String, CaseIterable {
         case .status: return "查看当前会话的进度和权限"
         case .last: return "重发当前会话上次微信任务的结果"
         case .stop: return "停止当前会话的微信任务"
+        case .inbox: return "查看当前项目的协作审批"
+        case .approve: return "批准审批，例如 /ok 1"
+        case .reject: return "拒绝审批，例如 /no 1"
+        case .information: return "补充审批信息，例如 /more 1 说明"
         case .help: return "查看全部指令"
         }
     }

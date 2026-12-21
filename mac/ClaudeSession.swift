@@ -173,20 +173,29 @@ final class ClaudeSession: ObservableObject {
         return ([], ClaudeUsageLedger())
     }
 
-    func send(_ text: String, model requestedModel: String? = nil, effort: String? = nil) {
+    func send(_ text: String, model requestedModel: String? = nil, effort: String? = nil,
+              completion: @escaping (String?) -> Void = { _ in }) {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !closed, !prompt.isEmpty else { return }
+        guard !closed, !prompt.isEmpty else { completion("当前会话无法发送消息。") ; return }
         if loading {
-            if pendingPrompt == nil {
-                pendingPrompt = prompt
-                pendingModel = requestedModel
+            guard pendingPrompt == nil else { completion("已有 Agent 任务正在等待会话恢复。") ; return }
+            pendingPrompt = prompt
+            pendingModel = requestedModel
+            let generation = token
+            Task { @MainActor [weak self] in
+                while let self, self.token == generation, self.loading, !self.closed {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                guard let self, self.token == generation else { return }
+                completion(self.closed || self.status == .failed ? (self.messages.last(where: { $0.role == "notice" })?.text ?? "Claude 会话恢复失败。") : nil)
             }
             return
         }
-        guard canSend else { return }
+        guard canSend else { completion("当前会话无法发送消息。") ; return }
         guard let bin = WorkbenchTool.claude.executableURL else {
             notice("找不到 Claude Code CLI。请安装 claude，或设置 WORKBENCH_CLAUDE_BIN。")
             status = .missing
+            completion("找不到 Claude Code CLI。")
             return
         }
         lastUpdatedAt = Date()
@@ -214,6 +223,7 @@ final class ClaudeSession: ObservableObject {
         do { try child.run() } catch {
             notice("启动 Claude Code 失败：" + error.localizedDescription)
             status = .launchFailed
+            completion(error.localizedDescription)
             return
         }
         try? stdin.fileHandleForReading.close()
@@ -236,6 +246,7 @@ final class ClaudeSession: ObservableObject {
         isRunning = true
         status = .working
         let generation = token
+        let submissionCompletion = completion
         let user = UUID().uuidString.lowercased()
         put(SessionMessage(id: user, role: "user", text: prompt))
         let tail = ClaudeDiagnostic()
@@ -261,6 +272,7 @@ final class ClaudeSession: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.token == generation, !self.closed else { return }
                 self.finished(child.terminationStatus, diagnostic: tail.text)
+                submissionCompletion(self.status == .failed ? (self.messages.last(where: { $0.role == "notice" })?.text ?? "Claude Code 执行失败。") : nil)
             }
         }
         let data: Packet = [

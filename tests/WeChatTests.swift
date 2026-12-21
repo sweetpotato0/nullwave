@@ -36,7 +36,8 @@ import SwiftUI
             try check(inbox.accept(try message(rejected), for: account, now: now) == nil, "Accepted \(rejected)")
         }
         let letter = inbox.accept(try message([:]), for: account, now: now)
-        try check(letter?.text == "中文" && letter?.context == "fixture-context", "Valid private text missing")
+        try check(letter?.text == "中文" && letter?.context == "fixture-context"
+                  && letter?.receivedAt == now, "Valid private text or source timestamp missing")
         try check(inbox.accept(try message(["message_id": String(UInt64.max)]), for: account, now: now) == nil, "Duplicate")
         let request = try WeChatClawBotAPI.messageRequest("答复", context: "fixture-context", account: account)
         let payload = try JSONSerialization.jsonObject(with: request.httpBody!) as! Packet
@@ -266,7 +267,8 @@ import SwiftUI
         let guide = WeChatCommand.sections.flatMap(\.commands)
         try check(guide.count == WeChatCommand.allCases.count && Set(guide) == Set(WeChatCommand.allCases)
                   && guide.allSatisfy { help.contains($0.example) && help.contains($0.detail) }
-                  && Set(guide.map(\.token)) == ["/n", "/a", "/c", "/s", "/p", "/m", "/i", "/r", "/x", "/h"],
+                  && Set(guide.map(\.token)) == ["/n", "/a", "/c", "/s", "/p", "/m", "/i", "/r", "/x",
+                                                 "/q", "/ok", "/no", "/more", "/h"],
                   "Incomplete guide")
         let retired = ["/帮助", "/当前", "/项目 1", "/工具", "/会话", "/切换 2", "/发送 内容", "/新建 kimi",
                        "/停止", "/最近", "/状态", "/start", "/tools", "/N", "/nclaude", "/s1", "/p1",

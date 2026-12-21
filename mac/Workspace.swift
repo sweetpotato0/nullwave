@@ -549,16 +549,42 @@ final class Workspace: ObservableObject {
     }
 
     /// Open an independent conversation without changing the desktop's selection.
-    func openBackgroundAgent(_ tool: WorkbenchTool, cli: Bool) -> WorkspaceSlot? {
-        guard let projectURL, tool != .shell else { return nil }
+    func openBackgroundAgent(_ tool: WorkbenchTool, cli: Bool,
+                             projectOverride: URL? = nil,
+                             collaborationWorkspaceMode: String? = nil,
+                             collaborationFileWriteMode: String? = nil,
+                             collaborationContext: (workspaceID: String, taskID: String,
+                                                    agentID: String, runID: String)? = nil,
+                             resumeThreadID: String? = nil) -> WorkspaceSlot? {
+        guard projectURL != nil, tool != .shell else { return nil }
         if cli {
             guard let id = openTerminal(tool, select: false) else { return nil }
             return slots.first { $0.id == id }
         }
         switch tool {
         case .codex:
-            return openSlot(target: nil, select: false)
+            guard let projectURL else { return nil }
+            let workingDirectory = projectOverride?.standardizedFileURL.resolvingSymlinksInPath() ?? projectURL
+            if let resumeThreadID,
+               let existing = slots.first(where: {
+                   $0.nativeID == resumeThreadID && $0.terminal == nil && $0.claude == nil
+               }),
+               existing.workingDirectory?.standardizedFileURL.resolvingSymlinksInPath() == workingDirectory {
+                existing.session.collaborationWorkspaceMode = collaborationWorkspaceMode
+                existing.session.collaborationFileWriteMode = collaborationFileWriteMode
+                existing.session.collaborationContext = collaborationContext
+                return existing
+            }
+            let session = Session()
+            session.collaborationWorkspaceMode = collaborationWorkspaceMode
+            session.collaborationFileWriteMode = collaborationFileWriteMode
+            session.collaborationContext = collaborationContext
+            let target = resumeThreadID.map {
+                SessionThread(id: $0, title: "任务协作室 Agent", updatedAt: nil, cwd: workingDirectory.path)
+            }
+            return openSlot(target: target, using: session, select: false, projectOverride: workingDirectory)
         case .claude:
+            guard let projectURL else { return nil }
             let session = ClaudeSession(projectURL: projectURL)
             sequence += 1
             let slot = WorkspaceSlot(id: UUID(), session: Session(), target: nil, sequence: sequence, claude: session)
@@ -1089,8 +1115,13 @@ final class Workspace: ObservableObject {
     }
 
     @discardableResult
-    private func openSlot(target: SessionThread?, using client: Session, select: Bool = true) -> WorkspaceSlot? {
+    private func openSlot(target: SessionThread?, using client: Session, select: Bool = true,
+                          projectOverride: URL? = nil) -> WorkspaceSlot? {
         guard let projectURL else { return nil }
+        let workingProject = projectOverride?.standardizedFileURL.resolvingSymlinksInPath() ?? projectURL
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: workingProject.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return nil }
         sequence += 1
         let slot = WorkspaceSlot(id: UUID(), session: client, target: target, sequence: sequence)
         addSlot(slot)
@@ -1121,7 +1152,7 @@ final class Workspace: ObservableObject {
             if select { selectSlot(slot.id) }
         } else {
             if select { selectSlot(slot.id) }
-            client.openProject(projectURL, destination: target.map(SessionDestination.resume) ?? .newThread)
+            client.openProject(workingProject, destination: target.map(SessionDestination.resume) ?? .newThread)
         }
         return slot
     }

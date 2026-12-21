@@ -18,7 +18,8 @@ enum AppDataDirectoryTests {
         let expected = [
             "workspaces.json": Data("workspaces".utf8),
             "archived-projects.json": Data("archives".utf8),
-            "scheduled-tasks.json": Data("tasks".utf8)
+            "scheduled-tasks.json": Data("tasks".utf8),
+            "collaboration.sqlite3": Data("collaboration".utf8)
         ]
         for file in AppDataDirectory.managedFiles {
             defaults.set(expected[file.name], forKey: file.preferenceKey)

@@ -304,10 +304,10 @@ final class ScheduledTaskStore: ObservableObject {
         execution.sent = true
         if let claude = slot.claude { claude.send(execution.task.prompt, model: execution.task.model, effort: execution.task.effort) }
         else {
-            slot.session.send(execution.task.prompt) { [weak self, weak execution] error in
+            slot.session.send(execution.task.prompt, completion: { [weak self, weak execution] error in
                 guard let self, let execution, self.executions[execution.task.id] === execution else { return }
                 if let error { self.finish(execution.task.id, status: .failed, error: error) }
-            }
+            })
         }
         evaluate(execution.task.id)
     }

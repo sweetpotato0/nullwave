@@ -9,6 +9,7 @@ case "${1:-}" in
     kimi-launch) exec /bin/bash "$repo/tests/run-kimi-launch.sh" ;;
     app-lifecycle) tests=("$repo/tests/AppLifecycleTests.swift") ;;
     agent-management) tests=("$repo/tests/AgentManagementTests.swift") ;;
+    collaboration-agent-adapters) tests=("$repo/tests/CollaborationAgentAdapterTests.swift") ;;
     agent-permissions) tests=("$repo/tests/AgentPermissionsTests.swift") ;;
     app-data-directory) tests=("$repo/tests/AppDataDirectoryTests.swift") ;;
     conversation-inspector) tests=("$repo/tests/ConversationInspectorTests.swift") ;;
@@ -28,7 +29,7 @@ case "${1:-}" in
     transcript-work) tests=("$repo/tests/TranscriptWorkTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
     wechat) tests=("$repo/tests/WeChatTests.swift") ;;
-    *) echo "Usage: $0 {agent-launch|antigravity-launch|kimi-launch|app-lifecycle|agent-management|agent-permissions|conversation-inspector|child-polling|overview-scroll|overview-filter|session-badge|session-input|scheduled-tasks|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events|transcript-work|wechat} [arguments ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {agent-launch|antigravity-launch|kimi-launch|app-lifecycle|agent-management|collaboration-agent-adapters|agent-permissions|conversation-inspector|child-polling|overview-scroll|overview-filter|session-badge|session-input|scheduled-tasks|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events|transcript-work|wechat} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift

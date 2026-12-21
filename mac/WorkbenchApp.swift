@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
-private enum StationDestination: Equatable { case terminal, matrix, dashboard, files, scheduledTasks }
+private enum StationDestination: Equatable { case terminal, matrix, dashboard, files, scheduledTasks, collaboration }
 private enum Layer { case palette, newProject, prompts, wheel, sessionMenu, rename, handoff, archive }
 
 private struct StationWorkAreaBounds: PreferenceKey {
@@ -88,7 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 enum Action: String, CaseIterable {
     case open, project, new, newClaude, newShell, codexCLI, files, matrix, dashboard, terminal
-    case scheduledTasks, archives
+    case scheduledTasks, archives, collaboration
     case quickFile, contentSearch
     case previousSession, nextSession, splitTerminal, launcher, sidebar, palette, settings, prompts
 
@@ -107,6 +107,7 @@ enum Action: String, CaseIterable {
         case .dashboard: return "打开用量面板"
         case .scheduledTasks: return "打开定时任务"
         case .archives: return "打开归档项目"
+        case .collaboration: return "打开任务协作室"
         case .terminal: return "聚焦当前会话"
         case .launcher: return "新会话启动轮盘"
         case .splitTerminal: return "分屏终端"
@@ -134,6 +135,7 @@ enum Action: String, CaseIterable {
         case .dashboard: return "square.grid.2x2"
         case .scheduledTasks: return "calendar.badge.clock"
         case .archives: return "archivebox"
+        case .collaboration: return "point.3.connected.trianglepath.dotted"
         case .terminal: return "scope"
         case .launcher: return "plus.circle"
         case .splitTerminal: return "rectangle.split.1x2"
@@ -158,6 +160,7 @@ enum Action: String, CaseIterable {
         case .dashboard: return "u"
         case .scheduledTasks: return "r"
         case .archives: return "a"
+        case .collaboration: return "w"
         case .launcher: return "p"
         case .splitTerminal: return "j"
         case .terminal: return "1"
@@ -173,7 +176,7 @@ enum Action: String, CaseIterable {
     var modifiers: EventModifiers {
         switch self {
         case .contentSearch, .project, .newClaude, .codexCLI, .open, .matrix, .dashboard,
-             .scheduledTasks, .archives, .splitTerminal, .launcher: return [.shift, .command]
+             .scheduledTasks, .archives, .collaboration, .splitTerminal, .launcher: return [.shift, .command]
         case .previousSession, .nextSession: return [.option, .command]
         default: return .command
         }
@@ -248,6 +251,7 @@ struct WorkbenchApp: App {
                 item(.dashboard)
                 item(.scheduledTasks)
                 item(.archives)
+                item(.collaboration)
                 item(.sidebar)
                 item(.prompts)
             }
@@ -263,7 +267,7 @@ struct WorkbenchApp: App {
             }
         }
         Window("Nullwave 设置", id: Self.settingsWindowID) {
-            OneSettings(weChatClawBot: shared.weChatClawBot)
+            OneSettings(weChatClawBot: shared.weChatClawBot, collaboration: shared.collaboration)
         }
         .defaultSize(width: 1080, height: 760)
         .windowResizability(.contentMinSize)
@@ -282,6 +286,7 @@ final class SharedWorkbenchState: ObservableObject {
     let shelf: ProjectShelf
     let weChatClawBot: WeChatClawBotController
     let scheduledTasks: ScheduledTaskStore
+    let collaboration: CollaborationState
     let changes = GitChanges()
     let inspector = StationInspectorState()
     @Published var worktreeFileContext: (project: URL, root: URL)?
@@ -289,7 +294,8 @@ final class SharedWorkbenchState: ObservableObject {
     var hasActiveWork: Bool { shelf.projects.contains(where: \.hasExecutingSessions) || scheduledTasks.hasActiveExecutions }
     init() {
         shelf = Desktop.launchShelf()
-        weChatClawBot = WeChatClawBotController(shelf: shelf)
+        collaboration = CollaborationState()
+        weChatClawBot = WeChatClawBotController(shelf: shelf, collaboration: collaboration)
         scheduledTasks = ScheduledTaskStore(shelf: shelf)
     }
 }
@@ -431,8 +437,10 @@ private struct Desktop: View {
         OneSidebar(shelf: shelf, workspace: workspace, scheduledTasks: shared.scheduledTasks,
                    filesOpen: filesOpen,
                    overviewOpen: detail == .matrix, usageOpen: detail == .dashboard,
+                   collaborationOpen: detail == .collaboration,
                    scheduledTasksOpen: detail == .scheduledTasks, archivesOpen: archiveLayerOpen,
                    onOverview: showOverview, onUsage: showUsage,
+                   onCollaboration: showCollaboration,
                    onFiles: openFiles, onWorktreeFiles: openWorktreeFiles,
                    onOpen: chooseProject, onNew: showNewProject, onArchives: showArchives,
                    onScheduledTasks: showScheduledTasks,
@@ -443,6 +451,7 @@ private struct Desktop: View {
 
     private func showOverview(_ point: CGPoint) { toggleDetail(.matrix, from: point) }
     private func showUsage(_ point: CGPoint) { toggleDetail(.dashboard, from: point) }
+    private func showCollaboration(_ point: CGPoint) { toggleDetail(.collaboration, from: point) }
     private func openFiles() {
         worktreeFileContext = nil
         shared.worktreeFileContext = nil
@@ -545,9 +554,18 @@ private struct Desktop: View {
             if shared.worktreeFileContext?.project != current { shared.worktreeFileContext = nil }
         }
         .onChange(of: restore) { enabled in shelf.save(enabled: enabled) }
-        .task { shared.scheduledTasks.start() }
+        .task {
+            shared.scheduledTasks.start()
+            if let project = workspace.projectURL {
+                shared.collaboration.activate(projectURL: project, workspace: workspace)
+            }
+        }
+        .onChange(of: workspace.projectURL) { project in
+            if let project { shared.collaboration.activate(projectURL: project, workspace: workspace) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             shelf.save(enabled: restore)
+            shared.collaboration.client.shutdown()
             for project in shelf.projects {
                 for slot in project.slots { slot.terminal?.close() }
             }
@@ -665,6 +683,8 @@ private struct Desktop: View {
                                         defaultProjectPath: workspace.projectURL?.path,
                                         onOpenConversation: openScheduledTaskConversation,
                                         onClose: closeDetail)
+                } else if destination == .collaboration {
+                    CollaborationWorkspaceView(projectURL: workspace.projectURL, workspace: workspace, state: shared.collaboration)
                 } else {
                     OneDashboard(shelf: shelf, workspace: workspace)
                 }
@@ -948,7 +968,7 @@ private struct Desktop: View {
             }
             closeDetail()
             filesOpen = true
-        case .matrix, .dashboard, .scheduledTasks:
+        case .matrix, .dashboard, .scheduledTasks, .collaboration:
             withAnimation(detailOpenMotion) {
                 detailOrigin = CGPoint(x: 0, y: 82)
                 detail = target
@@ -1202,6 +1222,7 @@ private struct Desktop: View {
         case .dashboard: toggleDetail(.dashboard, from: CGPoint(x: 0, y: 82))
         case .matrix: toggleDetail(.matrix, from: CGPoint(x: 0, y: 82))
         case .scheduledTasks: showScheduledTasks(nil)
+        case .collaboration: toggleDetail(.collaboration, from: CGPoint(x: 0, y: 82))
         case .archives: showArchives()
         case .terminal:
             closeDetail()
@@ -1239,6 +1260,7 @@ private extension Action {
         case .dashboard: return "按项目、模型和时间查看用量"
         case .scheduledTasks: return "查看和管理定时任务"
         case .archives: return "恢复或移除已归档项目"
+        case .collaboration: return "组织多个 Agent 协作完成开发闭环"
         case .quickFile: return "按名称快速定位项目文件"
         case .contentSearch: return "搜索项目内容并跳转到匹配行"
         case .files: return "查看项目文件、编辑文本与检查 Git 差异"

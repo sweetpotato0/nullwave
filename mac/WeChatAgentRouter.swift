@@ -95,6 +95,7 @@ final class WeChatTarget {
 @MainActor
 final class WeChatAgentRouter: ObservableObject {
     let shelf: ProjectShelf
+    private let collaboration: CollaborationState?
     private var projects: [WeChatProject] = []
     private var sessions: [WeChatTarget] = []
     @Published private(set) var project: WeChatProject?
@@ -102,13 +103,18 @@ final class WeChatAgentRouter: ObservableObject {
     private var turns: [UUID: WeChatTurn] = [:]
     private var recent: [(target: WeChatTarget, reply: String)] = []
     private let listLimit = 48
+    private var inboxApprovals: [JSONValue] = []
 
-    init(shelf: ProjectShelf) { self.shelf = shelf }
+    init(shelf: ProjectShelf, collaboration: CollaborationState? = nil) {
+        self.shelf = shelf
+        self.collaboration = collaboration
+    }
 
     func reset() {
         for turn in turns.values { turn.cancel() }
         turns.removeAll()
         recent.removeAll()
+        inboxApprovals.removeAll()
         projects.removeAll()
         sessions.removeAll()
         project = nil
@@ -172,7 +178,9 @@ final class WeChatAgentRouter: ObservableObject {
         return item
     }
 
-    func handle(_ raw: String, reply: @escaping (String) -> Void) -> String {
+    func handle(_ raw: String, messageID: String = UUID().uuidString, receivedAt: Date = Date(),
+                senderID: String = "wechat-user",
+                reply: @escaping (String) -> Void) -> String {
         guard raw.utf8.count <= WeChatText.inputLimit else { return "文字过长，请控制在 8192 字节内。" }
         guard !raw.unicodeScalars.contains(where: {
             $0.properties.generalCategory == .control && !["\n", "\r", "\t"].contains($0)
@@ -189,7 +197,7 @@ final class WeChatAgentRouter: ObservableObject {
             command = parsed
             argument = parts.count == 2 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             switch command {
-            case .send, .sessions, .projects, .new: break
+            case .send, .sessions, .projects, .new, .approve, .reject, .information: break
             default:
                 guard argument.isEmpty else { return "请单独发送 \(command.token)。用 /h 查看示例。" }
             }
@@ -246,6 +254,12 @@ final class WeChatAgentRouter: ObservableObject {
             guard let target, target.resolve(in: shelf) != nil else { return chooseSession() }
             guard let turn = turns[target.id] else { return "此会话没有正在跟踪的微信任务。" }
             return turn.stop()
+        case .inbox:
+            return loadCollaborationInbox(reply: reply)
+        case .approve, .reject, .information:
+            return resolveCollaborationApproval(command: command, argument: argument,
+                                                messageID: messageID, receivedAt: receivedAt,
+                                                senderID: senderID)
         case .send:
             guard !argument.isEmpty else { return "直接发文字即可，也可以发送 /m 总结项目结构。" }
             guard let target, let slot = target.resolve(in: shelf) else { return chooseSession(resend: true) }
@@ -270,6 +284,75 @@ final class WeChatAgentRouter: ObservableObject {
             }
             return "已收到 · " + target.label
         }
+    }
+
+    private func loadCollaborationInbox(reply: @escaping (String) -> Void) -> String {
+        guard let project = activeProject(), let workspace = project.resolve(in: shelf), let projectURL = workspace.projectURL else {
+            return chooseProject
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                guard let collaboration else { throw CollaborationJSONError.invalidValue }
+                let (_, snapshot) = try await collaboration.externalSnapshot(for: projectURL)
+                self.inboxApprovals = snapshot.objectValue?["approvals"]?.arrayValue ?? []
+                reply(self.formattedCollaborationInbox())
+            } catch {
+                self.inboxApprovals = []
+                reply("无法读取协作审批：\(error.localizedDescription)")
+            }
+        }
+        return "正在读取当前项目的协作审批。"
+    }
+
+    private func formattedCollaborationInbox() -> String {
+        guard !inboxApprovals.isEmpty else { return "当前项目没有待处理的协作审批。" }
+        return "协作审批\n" + inboxApprovals.prefix(10).enumerated().map { index, value in
+            let object = value.objectValue ?? [:]
+            let title = object["title"]?.stringValue ?? "待处理事项"
+            let detail = object["detail"]?.stringValue ?? ""
+            return "\(index + 1). \(title) · \(detail)"
+        }.joined(separator: "\n") + "\n\n/ok 编号 批准 · /no 编号 拒绝 · /more 编号 信息"
+    }
+
+    private func resolveCollaborationApproval(command: WeChatCommand, argument: String,
+                                              messageID: String, receivedAt: Date,
+                                              senderID: String) -> String {
+        guard (-30...300).contains(Date().timeIntervalSince(receivedAt)) else {
+            return "这条微信操作已过期，请重新发送。"
+        }
+        let parts = argument.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        guard let index = parts.first.flatMap({ Int($0) }), index > 0,
+              inboxApprovals.indices.contains(index - 1),
+              let project = activeProject(), let workspace = project.resolve(in: shelf),
+              let projectURL = workspace.projectURL,
+              let approvalID = inboxApprovals[index - 1].objectValue?["id"]?.stringValue else {
+            return "请先发送 /q 查看审批编号。"
+        }
+        let action: String
+        switch command {
+        case .approve: action = "approve"
+        case .reject: action = "reject"
+        default: action = "information"
+        }
+        let content = parts.count == 2 ? String(parts[1]) : ""
+        if command == .information, content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "请在审批编号后补充信息，例如 /more 1 说明。"
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                guard let collaboration else { throw CollaborationJSONError.invalidValue }
+                _ = try await collaboration.resolveExternalApproval(
+                    projectURL: projectURL, approvalID: approvalID, action: action,
+                    subject: senderID, nonce: messageID, content: content)
+                self.inboxApprovals.remove(at: index - 1)
+            } catch {
+                // The next /q refreshes the authoritative approval state and avoids
+                // showing a stale external response as if it were committed.
+            }
+        }
+        return action == "approve" ? "已提交批准请求，正在等待协作核心确认。" : action == "reject" ? "已提交拒绝请求。" : "已提交补充信息。"
     }
 
     private func activeProject() -> WeChatProject? {

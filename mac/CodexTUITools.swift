@@ -1,5 +1,12 @@
 import Foundation
 
+enum CollaborationNativeActionDecision {
+    case allow
+    case deny
+    case needsApproval
+    case needsInformation(String)
+}
+
 private typealias TUIToolObject = [String: Any]
 
 private struct TUIWorktreeRecord: Codable, Sendable {
@@ -64,11 +71,210 @@ final class CodexTUIToolRuntime {
             ]
     ]
 
+    private static let collaborationTools: [[String: Any]] = [
+        [
+            "type": "function", "name": "create_subtask",
+            "description": "Create a child task in the current collaboration room. The parent task ID must come from the task context. Do not create duplicate work.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "parentTaskId": ["type": "string", "minLength": 1, "maxLength": 128],
+                    "title": ["type": "string", "minLength": 1, "maxLength": 1024],
+                    "objective": ["type": "string", "maxLength": 262144],
+                    "ownerAgentId": ["type": "string", "maxLength": 128],
+                    "kind": ["type": "string", "enum": ["formal", "exploration"]],
+                    "successConditions": ["type": "array", "items": ["type": "string", "maxLength": 4096], "maxItems": 256],
+                    "requiredArtifacts": ["type": "array", "items": ["type": "string", "maxLength": 128], "maxItems": 64],
+                    "riskLevel": ["type": "string", "maxLength": 32]
+                ],
+                "required": ["parentTaskId", "title", "objective"]
+            ]
+        ],
+        [
+            "type": "function", "name": "invite_collaboration_agent",
+            "description": "Invite a role to the current collaboration room when the task needs that expertise.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "role": ["type": "string", "minLength": 1, "maxLength": 128],
+                    "name": ["type": "string", "minLength": 1, "maxLength": 256],
+                    "capability": ["type": "string", "maxLength": 4096]
+                ],
+                "required": ["role", "name"]
+            ]
+        ],
+        [
+            "type": "function", "name": "send_collaboration_message",
+            "description": "Send a structured request, proposal, review, challenge, blocker, handoff, progress, decision, evidence or completion message to another role.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "taskId": ["type": "string", "minLength": 1, "maxLength": 128],
+                    "recipientId": ["type": "string", "maxLength": 128],
+                    "messageType": ["type": "string", "enum": ["request", "proposal", "review", "challenge", "blocker", "handoff", "progress", "decision", "evidence", "completion"]],
+                    "content": ["type": "string", "minLength": 1, "maxLength": 262144],
+                    "expectedAction": ["type": "string", "maxLength": 4096],
+                    "priority": ["type": "string", "maxLength": 32],
+                    "evidence": ["type": "object"]
+                ],
+                "required": ["taskId", "messageType", "content"]
+            ]
+        ],
+        [
+            "type": "function", "name": "respond_collaboration_message",
+            "description": "Reply to an assigned collaboration request. The reply is linked to the original message and atomically marks it responded.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "messageId": ["type": "string", "minLength": 1, "maxLength": 128],
+                    "messageType": ["type": "string", "enum": ["proposal", "review", "challenge", "blocker", "handoff", "progress", "decision", "evidence", "completion"]],
+                    "content": ["type": "string", "minLength": 1, "maxLength": 262144],
+                    "priority": ["type": "string", "maxLength": 32],
+                    "evidence": ["type": "object"]
+                ],
+                "required": ["messageId", "messageType", "content"]
+            ]
+        ],
+        [
+            "type": "function", "name": "ack_collaboration_message",
+            "description": "Acknowledge and close an assigned collaboration message after incorporating it. Use respond_collaboration_message instead when another Agent action or reply is needed.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": ["messageId": ["type": "string", "minLength": 1, "maxLength": 128]],
+                "required": ["messageId"]
+            ]
+        ],
+        [
+            "type": "function", "name": "submit_collaboration_artifact",
+            "description": "Submit a citable artifact and evidence for the current task. A review agent may set targetTaskId to its parent task to return a review artifact there.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "taskId": ["type": "string", "minLength": 1, "maxLength": 128],
+                    "targetTaskId": ["type": "string", "minLength": 1, "maxLength": 128],
+                    "artifactType": ["type": "string", "enum": ["requirement", "architecture", "code_change", "test_report", "security_report", "research", "release", "retrospective", "generic"]],
+                    "title": ["type": "string", "minLength": 1, "maxLength": 1024],
+                    "content": ["type": "string", "minLength": 1, "maxLength": 262144],
+                    "required": ["type": "boolean"],
+                    "evidence": ["type": "object"]
+                ],
+                "required": ["taskId", "artifactType", "title", "content"]
+            ]
+        ],
+        [
+            "type": "function", "name": "revise_collaboration_artifact",
+            "description": "Create a new immutable version of an artifact you produced after a reviewer requested changes. Read the current version first and pass its version number as expectedVersion.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "artifactId": ["type": "string", "minLength": 1, "maxLength": 128],
+                    "expectedVersion": ["type": "integer", "minimum": 1],
+                    "content": ["type": "string", "minLength": 1, "maxLength": 262144],
+                    "evidence": ["type": "object"]
+                ],
+                "required": ["artifactId", "expectedVersion", "content"]
+            ]
+        ],
+        [
+            "type": "function", "name": "review_collaboration_artifact",
+            "description": "Independently review a submitted collaboration artifact version and record an accepted, conditional, changes requested, rejected or indeterminate result. Authors must not review their own artifacts.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "artifactId": ["type": "string", "minLength": 1, "maxLength": 128],
+                    "version": ["type": "integer", "minimum": 1],
+                    "result": ["type": "string", "enum": ["accepted", "conditionally_accepted", "changes_requested", "rejected", "indeterminate"]],
+                    "comment": ["type": "string", "maxLength": 262144]
+                ],
+                "required": ["artifactId", "version", "result", "comment"]
+            ]
+        ],
+        [
+            "type": "function", "name": "read_collaboration_artifact",
+            "description": "Read a specific artifact with all immutable versions, review outcomes and evidence. Use this for independent review of another agent's deliverable.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": ["artifactId": ["type": "string", "minLength": 1, "maxLength": 128]],
+                "required": ["artifactId"]
+            ]
+        ],
+        [
+            "type": "function", "name": "propose_project_memory",
+            "description": "Propose a project memory. It remains a proposal until the user or an authorized reviewer accepts it.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "content": ["type": "string", "minLength": 1, "maxLength": 262144],
+                    "scope": ["type": "string", "maxLength": 128],
+                    "source": ["type": "object"]
+                ],
+                "required": ["content"]
+            ]
+        ],
+        [
+            "type": "function", "name": "read_collaboration_snapshot",
+            "description": "Read the current tasks, agents, messages, artifacts, approvals and recent events before deciding the next coordination step.",
+            "inputSchema": ["type": "object", "additionalProperties": false, "properties": [:], "required": []]
+        ],
+        [
+            "type": "function", "name": "bind_collaboration_worktree",
+            "description": "Bind an explicitly created absolute Worktree path to the current collaboration task. Only use this when the task context says Worktree is enabled.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "taskId": ["type": "string", "minLength": 1, "maxLength": 128],
+                    "path": ["type": "string", "minLength": 1, "maxLength": 4096],
+                    "expectedRevision": ["type": "integer", "minimum": 0]
+                ],
+                "required": ["taskId", "path"]
+            ]
+        ],
+        [
+            "type": "function", "name": "create_collaboration_worktree",
+            "description": "Create and bind a managed Git Worktree for the current task. This operation is available only when the task creator enabled Worktree isolation.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "taskId": ["type": "string", "minLength": 1, "maxLength": 128],
+                    "path": ["type": "string", "minLength": 1, "maxLength": 4096],
+                    "revision": ["type": "string", "maxLength": 128],
+                    "expectedRevision": ["type": "integer", "minimum": 0]
+                ],
+                "required": ["taskId", "path"]
+            ]
+        ],
+        [
+            "type": "function", "name": "cleanup_collaboration_worktree",
+            "description": "Remove and unbind the managed Worktree belonging to a collaboration task after verifying its registered Git ownership.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": ["taskId": ["type": "string", "minLength": 1, "maxLength": 128]],
+                "required": ["taskId"]
+            ]
+        ],
+        [
+            "type": "function", "name": "request_collaboration_action",
+            "description": "Ask the collaboration policy to allow a side effect before using a file, command, network, credential, publish or delete tool. If approval is needed, stop and wait for the human inbox decision.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "taskId": ["type": "string", "minLength": 1, "maxLength": 128],
+                    "runId": ["type": "string", "maxLength": 128],
+                    "category": ["type": "string", "enum": ["file_write", "command", "network", "credential", "external_channel", "publish", "delete"]],
+                    "description": ["type": "string", "minLength": 1, "maxLength": 4096],
+                    "requestedPath": ["type": "string", "maxLength": 4096],
+                    "riskLevel": ["type": "string", "maxLength": 32]
+                ],
+                "required": ["taskId", "category", "description"]
+            ]
+        ]
+    ]
+
     static let dynamicTools: [[String: Any]] = [[
         "type": "namespace",
         "name": "codex_tui",
         "description": "Manage Codex tasks and their Git worktrees through this app-server.",
-        "tools": worktreeTools + CodexTUIThreadTools.tools
+        "tools": worktreeTools + CodexTUIThreadTools.tools + collaborationTools
     ]]
 
     static weak var shelf: ProjectShelf?
@@ -76,6 +282,11 @@ final class CodexTUIToolRuntime {
 
     private let project: URL
     private let codexHome: URL
+    private let collaborationClient = CollaborationCoreClient.shared
+    private var collaborationWorkspaceID: String?
+    private var collaborationTaskID: String?
+    private var collaborationAgentID: String?
+    private var collaborationRunID: String?
     private var manifests: [String: TUIWorktreeManifest] = [:]
     var onWorktreeCreated: ((String, URL) -> Void)?
 
@@ -86,6 +297,76 @@ final class CodexTUIToolRuntime {
             codexHome = URL(fileURLWithPath: path, isDirectory: true)
         } else {
             codexHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+        }
+    }
+
+    func setCollaborationContext(workspaceID: String, taskID: String, agentID: String, runID: String) {
+        collaborationWorkspaceID = workspaceID
+        collaborationTaskID = taskID
+        collaborationAgentID = agentID
+        collaborationRunID = runID
+    }
+
+    func authorizeNativeAction(category: String, description: String,
+                               requestedPath: String?) async throws -> CollaborationNativeActionDecision {
+        guard let collaborationWorkspaceID, let collaborationTaskID else {
+            throw Self.collaborationError("协作任务上下文已失效，无法检查操作策略。")
+        }
+        var payload: [String: Any] = [
+            "taskId": collaborationTaskID,
+            "agentId": collaborationAgentID ?? "system",
+            "runId": collaborationRunID as Any? ?? NSNull(),
+            "category": category,
+            "description": String(description.prefix(3000)),
+            "pluginId": "internal.collaboration",
+            "capability": "action.request",
+            "actorId": collaborationAgentID ?? "system"
+        ]
+        if let requestedPath { payload["requestedPath"] = String(requestedPath.prefix(4096)) }
+        let result = try await collaborationClient.request(operation: "action.request",
+                                                           workspaceID: collaborationWorkspaceID,
+                                                           payload: payload)
+        switch result.objectValue?["decision"]?.stringValue {
+        case "allow": return .allow
+        case "deny": return .deny
+        case "needs_approval":
+            guard let approvalID = result.objectValue?["approval"]?.objectValue?["id"]?.stringValue else {
+                throw CollaborationJSONError.invalidValue
+            }
+            let approval = try await waitForApproval(approvalID, workspaceID: collaborationWorkspaceID)
+            switch approval.objectValue?["status"]?.stringValue {
+            case "approved": return .allow
+            case "needs_information":
+                return .needsInformation(approval.objectValue?["response"]?.stringValue ?? "")
+            default: return .deny
+            }
+        default:
+            throw CollaborationJSONError.invalidValue
+        }
+    }
+
+    func authorizeNativeToolCall(metric: String, amount: Double) async -> CollaborationNativeActionDecision {
+        guard let collaborationWorkspaceID, let collaborationTaskID,
+              let collaborationAgentID, let collaborationRunID else {
+            return .deny
+        }
+        do {
+            let result = try await collaborationClient.request(operation: "budget.authorize",
+                                                               workspaceID: collaborationWorkspaceID,
+                                                               payload: [
+                "taskId": collaborationTaskID, "runId": collaborationRunID,
+                "agentId": collaborationAgentID, "metric": metric,
+                "amount": amount, "waitForApproval": false, "actorId": collaborationAgentID
+            ])
+            switch result.objectValue?["decision"]?.stringValue {
+            case "allow": return .allow
+            case "paused": return .deny
+            case "needs_approval":
+                return .needsApproval
+            default: return .deny
+            }
+        } catch {
+            return .deny
         }
     }
 
@@ -121,9 +402,220 @@ final class CodexTUIToolRuntime {
             completion(result)
         case "create_worktree":
             createWorktree(threadID: threadID, arguments: arguments, completion: completion)
+        case "create_subtask", "invite_collaboration_agent", "send_collaboration_message",
+             "respond_collaboration_message",
+             "ack_collaboration_message",
+             "submit_collaboration_artifact", "revise_collaboration_artifact",
+             "review_collaboration_artifact",
+             "propose_project_memory", "read_collaboration_snapshot",
+             "read_collaboration_artifact",
+             "bind_collaboration_worktree", "create_collaboration_worktree",
+             "cleanup_collaboration_worktree", "request_collaboration_action":
+            callCollaboration(tool: tool, arguments: arguments, threadID: threadID, completion: completion)
         default:
             completion(Self.failure("Unknown Codex TUI tool"))
         }
+    }
+
+    private func callCollaboration(tool: String, arguments: [String: Any], threadID: String,
+                                   completion: @escaping ([String: Any]) -> Void) {
+        Task { @MainActor in
+            do {
+                let workspaceID: String
+                if let collaborationWorkspaceID {
+                    workspaceID = collaborationWorkspaceID
+                } else {
+                    let ensured = try await collaborationClient.request(operation: "workspace.ensure",
+                                                                         projectPath: project.path)
+                    guard let id = ensured.objectValue?["workspaceId"]?.stringValue else {
+                        throw CollaborationJSONError.invalidValue
+                    }
+                    collaborationWorkspaceID = id
+                    workspaceID = id
+                }
+                let actorID = collaborationAgentID ?? ("agent-codex-" + String(threadID.prefix(96)))
+                let operation: String
+                var payload = arguments
+                payload["actorId"] = actorID
+                let artifactTargetTaskID = tool == "submit_collaboration_artifact"
+                    ? payload.removeValue(forKey: "targetTaskId") as? String
+                    : nil
+                if let collaborationTaskID, let requestedTaskID = payload["taskId"] as? String,
+                   requestedTaskID != collaborationTaskID {
+                    throw Self.collaborationError("协作工具只能操作当前任务，不能切换到其他任务。")
+                }
+                if let collaborationTaskID {
+                    payload["taskId"] = collaborationTaskID
+                    if tool == "submit_collaboration_artifact", let artifactTargetTaskID {
+                        payload["taskId"] = artifactTargetTaskID
+                    }
+                    if tool == "create_subtask" {
+                        if let parentTaskID = payload["parentTaskId"] as? String,
+                           parentTaskID != collaborationTaskID {
+                            throw Self.collaborationError("只能在当前任务下创建子任务。")
+                        }
+                        payload["parentTaskId"] = collaborationTaskID
+                    }
+                }
+                if let collaborationRunID { payload["runId"] = collaborationRunID }
+                if let capabilityTaskID = collaborationTaskID,
+                   let capability = Self.collaborationCapability(for: tool) {
+                    guard collaborationRunID != nil else {
+                        throw Self.collaborationError("协作运行上下文已失效，无法检查能力授权。")
+                    }
+                    payload["capabilityTaskId"] = capabilityTaskID
+                    if tool != "submit_collaboration_artifact" {
+                        payload["taskId"] = capabilityTaskID
+                    }
+                    payload["pluginId"] = "internal.collaboration"
+                    payload["capability"] = capability
+                }
+                if let taskID = collaborationTaskID ?? (payload["taskId"] as? String) {
+                    let gate = try await collaborationClient.request(operation: "budget.authorize",
+                                                                     workspaceID: workspaceID, payload: [
+                        "taskId": taskID, "runId": collaborationRunID as Any? ?? NSNull(),
+                        "agentId": actorID, "metric": "tool_calls", "actorId": actorID
+                    ])
+                    switch gate.objectValue?["decision"]?.stringValue {
+                    case "allow": break
+                    case "paused": throw Self.collaborationError(gate.objectValue?["reason"]?.stringValue ?? "预算限制已暂停任务。")
+                    case "needs_approval":
+                        guard let approvalID = gate.objectValue?["approval"]?.objectValue?["id"]?.stringValue else {
+                            throw CollaborationJSONError.invalidValue
+                        }
+                        let resolution = try await waitForApproval(approvalID, workspaceID: workspaceID)
+                        switch resolution.objectValue?["status"]?.stringValue {
+                        case "approved":
+                            let retry = try await collaborationClient.request(
+                                operation: "budget.authorize", workspaceID: workspaceID, payload: [
+                                    "taskId": taskID,
+                                    "runId": collaborationRunID as Any? ?? NSNull(),
+                                    "agentId": actorID,
+                                    "metric": "tool_calls",
+                                    "actorId": actorID
+                                ])
+                            guard retry.objectValue?["decision"]?.stringValue == "allow" else {
+                                throw Self.collaborationError(retry.objectValue?["reason"]?.stringValue
+                                                              ?? "预算授权没有生效，请重试操作。")
+                            }
+                        case "needs_information":
+                            let response = resolution.objectValue?["response"]?.stringValue ?? ""
+                            throw Self.collaborationError("用户补充信息：\(response)")
+                        default:
+                            throw Self.collaborationError("工具调用预算审批未获批准。")
+                        }
+                    default: throw CollaborationJSONError.invalidValue
+                    }
+                }
+                switch tool {
+                case "create_subtask":
+                    operation = "task.create"
+                    payload["parentId"] = payload.removeValue(forKey: "parentTaskId")
+                    payload["kind"] = payload["kind"] ?? "exploration"
+                case "invite_collaboration_agent": operation = "agent.invite"
+                case "send_collaboration_message": operation = "message.create"
+                case "respond_collaboration_message":
+                    operation = "message.respond"
+                    payload["senderId"] = actorID
+                case "ack_collaboration_message":
+                    operation = "message.acknowledge"
+                    payload["agentId"] = actorID
+                case "submit_collaboration_artifact": operation = "artifact.submit"
+                case "revise_collaboration_artifact":
+                    operation = "artifact.version.create"
+                    payload["producerId"] = actorID
+                case "review_collaboration_artifact":
+                    operation = "artifact.review"
+                    payload["reviewerId"] = actorID
+                case "read_collaboration_artifact": operation = "artifact.get"
+                case "propose_project_memory": operation = "memory.propose"
+                case "read_collaboration_snapshot":
+                    operation = "collaboration.snapshot"
+                    payload = ["limit": 500, "messageLimit": 12, "eventLimit": 100,
+                               "taskId": collaborationTaskID as Any? ?? NSNull(),
+                               "actorId": actorID]
+                case "bind_collaboration_worktree": operation = "task.worktree.bind"
+                case "create_collaboration_worktree": operation = "task.worktree.create"
+                case "cleanup_collaboration_worktree": operation = "task.worktree.cleanup"
+                case "request_collaboration_action": operation = "action.request"
+                default: throw CollaborationJSONError.invalidValue
+                }
+                if let capabilityTaskID = collaborationTaskID,
+                   let capability = Self.collaborationCapability(for: tool) {
+                    payload["capabilityTaskId"] = capabilityTaskID
+                    if tool != "submit_collaboration_artifact" {
+                        payload["taskId"] = capabilityTaskID
+                    }
+                    payload["runId"] = collaborationRunID as Any? ?? NSNull()
+                    payload["pluginId"] = "internal.collaboration"
+                    payload["capability"] = capability
+                }
+                let result = try await collaborationClient.request(operation: operation,
+                                                                    workspaceID: workspaceID,
+                                                                    payload: payload)
+                if tool == "request_collaboration_action",
+                   result.objectValue?["decision"]?.stringValue == "needs_approval",
+                   let approvalID = result.objectValue?["approval"]?.objectValue?["id"]?.stringValue {
+                    let resolution = try await waitForApproval(approvalID, workspaceID: workspaceID)
+                    var resolved = result.objectValue ?? [:]
+                    let status = resolution.objectValue?["status"]?.stringValue
+                    resolved["decision"] = .string(status == "approved" ? "allow"
+                                                    : status == "needs_information" ? "needs_information" : "deny")
+                    resolved["approval"] = resolution
+                    completion(["success": true, "contentItems": [["type": "inputText", "text": Self.encodeJSON(.object(resolved))]]])
+                    return
+                }
+                completion(["success": true, "contentItems": [["type": "inputText", "text": Self.encodeJSON(result)]]])
+            } catch {
+                completion(["success": false, "contentItems": [["type": "inputText", "text": String(error.localizedDescription.prefix(248))]]])
+            }
+        }
+    }
+
+    private static func collaborationCapability(for tool: String) -> String? {
+        switch tool {
+        case "create_subtask": return "task.create_child"
+        case "invite_collaboration_agent": return "agent.invite"
+        case "send_collaboration_message": return "message.send"
+        case "respond_collaboration_message": return "message.respond"
+        case "ack_collaboration_message": return "message.acknowledge"
+        case "submit_collaboration_artifact", "revise_collaboration_artifact": return "artifact.submit"
+        case "review_collaboration_artifact": return "artifact.review"
+        case "read_collaboration_artifact": return "artifact.read"
+        case "propose_project_memory": return "memory.propose"
+        case "read_collaboration_snapshot": return "collaboration.read"
+        case "bind_collaboration_worktree": return "worktree.bind"
+        case "create_collaboration_worktree": return "worktree.create"
+        case "cleanup_collaboration_worktree": return "worktree.cleanup"
+        case "request_collaboration_action": return "action.request"
+        default: return nil
+        }
+    }
+
+    private func waitForApproval(_ approvalID: String, workspaceID: String) async throws -> JSONValue {
+        while !Task.isCancelled {
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            let approval = try await collaborationClient.request(operation: "approval.get",
+                                                                 workspaceID: workspaceID,
+                                                                 payload: ["approvalId": approvalID])
+            if ["approved", "rejected", "cancelled", "needs_information"]
+                .contains(approval.objectValue?["status"]?.stringValue ?? "") {
+                return approval
+            }
+        }
+        throw CancellationError()
+    }
+
+    private static func collaborationError(_ message: String) -> NSError {
+        NSError(domain: "Nullwave.Collaboration", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    private static func encodeJSON(_ value: JSONValue) -> String {
+        guard let data = try? JSONEncoder().encode(value), let text = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return text
     }
 
     private func listWorktrees(threadID: String, arguments: TUIToolObject,

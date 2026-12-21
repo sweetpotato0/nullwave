@@ -129,6 +129,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
     case appearance = "外观"
     case agents = "Agent 管理"
     case permissions = "权限与安全"
+    case collaboration = "任务协作室"
     case workspace = "工作区"
     case plugins = "插件"
 
@@ -138,6 +139,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
         case .appearance: return "circle.lefthalf.filled"
         case .agents: return "point.3.connected.trianglepath.dotted"
         case .permissions: return "lock.shield"
+        case .collaboration: return "point.3.connected.trianglepath.dotted"
         case .workspace: return "macwindow"
         case .plugins: return "puzzlepiece.extension"
         }
@@ -147,6 +149,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
         case .appearance: return "主题、动态背景与预览"
         case .agents: return "检测、安装与更新本机工具"
         case .permissions: return "统一 Agent 模式与 macOS 权限"
+        case .collaboration: return "任务完成、审批与影子审查"
         case .workspace: return "会话、编辑器与终端"
         case .plugins: return "管理工作区扩展功能"
         }
@@ -155,6 +158,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
 
 struct OneSettings: View {
     let weChatClawBot: WeChatClawBotController
+    let collaboration: CollaborationState
     @ObservedObject private var appearanceState = ThemeAppearance.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("oneTheme") private var selectedTheme = "Obsidian"
@@ -256,7 +260,8 @@ struct OneSettings: View {
                     case .appearance: AppearanceSettingsPage(theme: $selectedTheme, backdrop: $backdrop)
                     case .agents: AgentManagementPage(theme: theme, manager: agentManager)
                     case .permissions: PermissionsSettingsPage(theme: theme)
-                    case .workspace: WorkspaceSettingsPage(theme: theme)
+                    case .collaboration: CollaborationPolicySettingsPage(theme: theme)
+                    case .workspace: WorkspaceSettingsPage(theme: theme, collaboration: collaboration)
                     case .plugins: PluginSettingsPage(theme: theme, weChatClawBot: weChatClawBot)
                     }
                 }
@@ -911,6 +916,190 @@ private struct PermissionsSettingsPage: View {
     }
 }
 
+private struct CollaborationPolicySettingsPage: View {
+    let theme: String
+    @AppStorage("nullwave.collaboration.autoComplete") private var autoComplete = false
+    @AppStorage("nullwave.collaboration.shadowReview") private var shadowReview = true
+    @AppStorage("nullwave.collaboration.finalConfirmation") private var finalConfirmation = true
+    @AppStorage("nullwave.collaboration.approval.file_write") private var fileWriteMode = "allow"
+    @AppStorage("nullwave.collaboration.approval.command") private var commandMode = "approval"
+    @AppStorage("nullwave.collaboration.approval.network") private var networkMode = "approval"
+    @AppStorage("nullwave.collaboration.approval.credential") private var credentialMode = "approval"
+    @AppStorage("nullwave.collaboration.approval.external_channel") private var externalChannelMode = "approval"
+    @AppStorage("nullwave.collaboration.approval.publish") private var publishMode = "approval"
+    @AppStorage("nullwave.collaboration.approval.delete") private var deleteMode = "approval"
+    @AppStorage("nullwave.collaboration.approval.budget") private var budgetMode = "approval"
+    @AppStorage("nullwave.collaboration.approval.conflict") private var conflictMode = "approval"
+    @AppStorage("nullwave.collaboration.budget.modelCost") private var modelCost = ""
+    @AppStorage("nullwave.collaboration.budget.requestCount") private var requestCount = ""
+    @AppStorage("nullwave.collaboration.budget.runtimeSeconds") private var runtimeSeconds = ""
+    @AppStorage("nullwave.collaboration.budget.concurrency") private var concurrency = ""
+    @AppStorage("nullwave.collaboration.budget.toolCalls") private var toolCalls = ""
+    @AppStorage("nullwave.collaboration.budget.onLimit") private var budgetOnLimit = "approval"
+
+    private func budgetValue(_ text: String) -> Any {
+        guard let value = Double(text), value.isFinite, value >= 0 else { return NSNull() }
+        return value
+    }
+
+    private func persist() {
+        let values: [String: Any] = [
+            "completion": [
+                "userConfirmation": finalConfirmation,
+                "lowRiskAutoComplete": autoComplete
+            ],
+            "approvals": [
+                "file_write": fileWriteMode,
+                "command": commandMode,
+                "network": networkMode,
+                "credential": credentialMode,
+                "external_channel": externalChannelMode,
+                "publish": publishMode,
+                "delete": deleteMode,
+                "budget": budgetMode,
+                "conflict": conflictMode,
+                "final_confirmation": finalConfirmation ? "approval" : "allow"
+            ],
+            "shadowReview": ["security": shadowReview, "release": shadowReview],
+            "budget": [
+                "modelCost": budgetValue(modelCost),
+                "requestCount": budgetValue(requestCount),
+                "runtimeSeconds": budgetValue(runtimeSeconds),
+                "concurrency": budgetValue(concurrency),
+                "toolCalls": budgetValue(toolCalls),
+                "onLimit": budgetOnLimit
+            ]
+        ]
+        NotificationCenter.default.post(name: .collaborationPolicyChanged, object: values)
+    }
+
+    private var muted: Color { OneStyle.mutedText(theme) }
+    private var accent: Color { OneStyle.accent(1, theme: theme) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 17) {
+            SettingsSurface(theme: theme) {
+                HStack(spacing: 12) {
+                    Image(systemName: "point.3.connected.trianglepath.dotted").font(.system(size: 21)).foregroundStyle(accent)
+                        .frame(width: 46, height: 46).background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("任务协作室策略").font(.system(size: 14, weight: .semibold))
+                        Text("控制多 Agent 任务的完成方式、审查角色和人工介入。")
+                            .font(.system(size: 10)).foregroundStyle(muted)
+                    }
+                }
+                policyToggle("主任务最终确认", detail: "默认要求用户在正式任务收敛后确认完成。", value: $finalConfirmation)
+                policyToggle("低风险自动完成", detail: "仅在任务风险和其他策略均满足条件时生效。", value: $autoComplete)
+                policyToggle("安全与发布影子审查", detail: "安全和发布任务默认加入独立审查 Agent。", value: $shadowReview)
+            }
+            SettingsSurface(theme: theme) {
+                Text("人工收件箱类别").font(.system(size: 13, weight: .semibold))
+                Text("每一类操作都可以单独进入人工收件箱，项目和任务可以覆盖这些默认值。")
+                    .font(.system(size: 10)).foregroundStyle(muted)
+                approvalChoice("文件写入", detail: "共享目录或敏感路径的写入请求。", value: $fileWriteMode)
+                approvalChoice("命令执行", detail: "构建、测试、脚本和其他终端命令。", value: $commandMode)
+                approvalChoice("网络访问", detail: "需要网络或外部资料的工具调用。", value: $networkMode)
+                approvalChoice("凭据访问", detail: "读取、使用或传递访问凭据。", value: $credentialMode)
+                approvalChoice("外部渠道", detail: "向微信或其他外部渠道发送信息。", value: $externalChannelMode)
+                approvalChoice("发布", detail: "合并、发布或改变外部环境的动作。", value: $publishMode)
+                approvalChoice("删除", detail: "删除文件、任务或外部资源的动作。", value: $deleteMode)
+                approvalChoice("预算超限", detail: "费用、调用、运行时长、并发或工具次数达到设置值。", value: $budgetMode)
+                approvalChoice("协作冲突", detail: "任务、产物或工作区发生并发冲突。", value: $conflictMode)
+            }
+            SettingsSurface(theme: theme) {
+                Text("运行预算").font(.system(size: 13, weight: .semibold))
+                Text("留空表示不限制。运行期间持续检查时长和可用的模型费用估算，结束时校正累计用量。工具次数统计协作工具和 Codex 报告的原生工具调用。")
+                    .font(.system(size: 10)).foregroundStyle(muted)
+                budgetField("模型费用", placeholder: "不限制", value: $modelCost, suffix: "美元")
+                budgetField("模型调用次数", placeholder: "不限制", value: $requestCount, suffix: "次")
+                budgetField("运行时长", placeholder: "不限制", value: $runtimeSeconds, suffix: "秒")
+                budgetField("同时运行的 Agent", placeholder: "不限制", value: $concurrency, suffix: "个")
+                budgetField("协作工具调用次数", placeholder: "不限制", value: $toolCalls, suffix: "次")
+                HStack {
+                    Text("达到限制后").font(.system(size: 11))
+                    Spacer()
+                    Picker("达到限制后", selection: $budgetOnLimit) {
+                        Text("请求批准").tag("approval")
+                        Text("暂停任务").tag("pause")
+                        Text("拒绝启动").tag("deny")
+                    }.labelsHidden().frame(width: 140)
+                }
+                .onChange(of: modelCost) { _ in persist() }
+                .onChange(of: requestCount) { _ in persist() }
+                .onChange(of: runtimeSeconds) { _ in persist() }
+                .onChange(of: concurrency) { _ in persist() }
+                .onChange(of: toolCalls) { _ in persist() }
+                .onChange(of: budgetOnLimit) { _ in persist() }
+            }
+            SettingsSurface(theme: theme) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("协作规模").font(.system(size: 13, weight: .semibold))
+                        Text("任务层级、Agent 数量和并发不设产品默认上限。资源背压由机器能力和用户预算策略处理。")
+                            .font(.system(size: 10)).foregroundStyle(muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Label("无默认上限", systemImage: "infinity").font(.system(size: 10, weight: .medium)).foregroundStyle(accent)
+                }
+            }
+        }
+        .onChange(of: autoComplete) { _ in persist() }
+        .onChange(of: finalConfirmation) { _ in persist() }
+        .onChange(of: shadowReview) { _ in persist() }
+        .onChange(of: fileWriteMode) { _ in persist() }
+        .onChange(of: commandMode) { _ in persist() }
+        .onChange(of: networkMode) { _ in persist() }
+        .onChange(of: credentialMode) { _ in persist() }
+        .onChange(of: externalChannelMode) { _ in persist() }
+        .onChange(of: publishMode) { _ in persist() }
+        .onChange(of: deleteMode) { _ in persist() }
+        .onChange(of: budgetMode) { _ in persist() }
+        .onChange(of: conflictMode) { _ in persist() }
+    }
+
+    private func policyToggle(_ title: String, detail: String, value: Binding<Bool>) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.system(size: 12, weight: .medium))
+                Text(detail).font(.system(size: 10)).foregroundStyle(muted)
+            }
+            Spacer()
+            Toggle(title, isOn: value).labelsHidden().toggleStyle(.switch).controlSize(.small)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func approvalChoice(_ title: String, detail: String, value: Binding<String>) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.system(size: 12, weight: .medium))
+                Text(detail).font(.system(size: 10)).foregroundStyle(muted)
+            }
+            Spacer()
+            Picker(title, selection: value) {
+                Text("允许").tag("allow")
+                Text("请求批准").tag("approval")
+                Text("拒绝").tag("deny")
+            }.labelsHidden().frame(width: 130)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func budgetField(_ title: String, placeholder: String,
+                             value: Binding<String>, suffix: String) -> some View {
+        HStack(spacing: 10) {
+            Text(title).font(.system(size: 11))
+            Spacer()
+            TextField(placeholder, text: value).textFieldStyle(.roundedBorder).frame(width: 112)
+                .onChange(of: value.wrappedValue) { newValue in
+                    let filtered = String(newValue.filter { $0.isNumber || $0 == "." })
+                    if filtered != newValue { value.wrappedValue = filtered }
+                }
+            Text(suffix).font(.system(size: 10)).foregroundStyle(muted).frame(width: 30, alignment: .leading)
+        }
+    }
+}
+
 private struct AgentPermissionChoice: View {
     let mode: AgentPermissionMode
     let selected: Bool
@@ -1112,6 +1301,7 @@ private struct SystemPermissionRow: View {
 
 private struct WorkspaceSettingsPage: View {
     let theme: String
+    let collaboration: CollaborationState
     @AppStorage("oneRestore") private var restore = true
     @AppStorage(MenuBarNetworkStatus.preference) private var menuBarNetwork = true
     @AppStorage("nullwave.fileWordWrap") private var wordWrap = true
@@ -1133,7 +1323,7 @@ private struct WorkspaceSettingsPage: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button("更改目录", action: chooseDirectory).controlSize(.small)
                 }
-                Text("更改时会迁移上述数据，重启后切换到新目录。偏好设置与 Codex 自身数据保持在原位置。")
+        Text("更改时会迁移工作区、归档、定时任务和任务协作室数据库，重启后切换到新目录。偏好设置与 Codex 自身数据保持在原位置。")
                     .font(.system(size: 10)).foregroundStyle(OneStyle.mutedText(theme))
             }
             SettingsSurface(theme: theme) {
@@ -1193,12 +1383,16 @@ private struct WorkspaceSettingsPage: View {
         panel.message = "选择 Nullwave 保存工作区会话、归档和定时任务的位置。"
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         guard destination.standardizedFileURL.resolvingSymlinksInPath() != AppDataDirectory.configuredDirectory else { return }
-        do {
-            try AppDataDirectory.migrate(to: destination)
-            directoryPath = AppDataDirectory.configuredDirectory.path
-            alert = .restart
-        } catch {
-            alert = .failure(error.localizedDescription)
+        Task {
+            do {
+                try await AppDataDirectory.migrate(to: destination) {
+                    await collaboration.client.shutdownGracefully()
+                }
+                directoryPath = AppDataDirectory.configuredDirectory.path
+                alert = .restart
+            } catch {
+                alert = .failure(error.localizedDescription)
+            }
         }
     }
 

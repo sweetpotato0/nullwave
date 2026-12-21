@@ -58,6 +58,9 @@ struct WeChatInbox {
     struct Letter {
         let context: String
         let text: String?
+        let messageID: String
+        let receivedAt: Date
+        let senderID: String
     }
 
     mutating func accept(_ message: WeChatUpdates.Message, for account: WeChatClawBotCredentials,
@@ -80,10 +83,10 @@ struct WeChatInbox {
         }
         seen[id] = date
         guard let items = message.item_list, !items.isEmpty, items.allSatisfy({ $0.type == 1 }) else {
-            return Letter(context: context, text: nil)
+            return Letter(context: context, text: nil, messageID: id, receivedAt: date, senderID: user)
         }
         let text = items.compactMap { $0.text_item?.text }.joined(separator: "\n")
-        return Letter(context: context, text: text)
+        return Letter(context: context, text: text, messageID: id, receivedAt: date, senderID: user)
     }
 }
 

@@ -13,7 +13,7 @@ const BLAME_LIMIT: usize = 32 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 2 * 1024 * 1024;
 const FILE_LIMIT: u64 = 8 * 1024 * 1024;
 const O_NOFOLLOW: i32 = 0x0100;
-type GitResult<T> = Result<T, Box<dyn Error>>;
+pub type GitResult<T> = Result<T, Box<dyn Error>>;
 
 fn append_field(output: &mut Vec<u8>, field: &[u8]) {
     output.extend_from_slice(field.len().to_string().as_bytes());
@@ -71,6 +71,126 @@ fn command(project: &Path) -> Command {
         .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null());
     cmd
+}
+
+fn validate_absolute_directory(path: &Path, label: &str) -> GitResult<()> {
+    if !path.is_absolute()
+        || path.as_os_str().as_bytes().len() > 4096
+        || path.as_os_str().is_empty()
+    {
+        return Err(format!("{label} must be an absolute path of at most 4096 bytes").into());
+    }
+    if path.as_os_str().as_bytes().contains(&0) {
+        return Err(format!("{label} contains an invalid NUL byte").into());
+    }
+    Ok(())
+}
+
+fn registered_worktree_roots(project: &Path) -> GitResult<Vec<std::path::PathBuf>> {
+    let mut cmd = command(project);
+    cmd.args(["worktree", "list", "--porcelain", "-z"]);
+    let output = run(&mut cmd, STATUS_LIMIT, false, false)?;
+    Ok(output
+        .split(|byte| *byte == 0)
+        .filter_map(|field| field.strip_prefix(b"worktree "))
+        .filter_map(|field| std::str::from_utf8(field).ok())
+        .map(std::path::PathBuf::from)
+        .collect())
+}
+
+/// Create a detached Git worktree for a collaboration task.
+///
+/// The destination is validated before invoking Git and the command receives
+/// each path and revision as an independent argument.  Existing directories
+/// and unregistered repositories are rejected so a failed request cannot
+/// silently overwrite a user's checkout.
+pub fn create_worktree(
+    project: &Path,
+    destination: &Path,
+    revision: Option<&str>,
+) -> GitResult<std::path::PathBuf> {
+    let project = project.canonicalize()?;
+    if !project.is_dir() {
+        return Err("project must be a directory".into());
+    }
+    validate_absolute_directory(destination, "worktree destination")?;
+    if destination.exists() {
+        return Err("worktree destination already exists".into());
+    }
+    let parent = destination
+        .parent()
+        .ok_or("worktree destination has no parent")?;
+    fs::create_dir_all(parent)?;
+    let parent = parent.canonicalize()?;
+    let destination = parent.join(
+        destination
+            .file_name()
+            .ok_or("worktree destination has no final component")?,
+    );
+    if destination.exists() {
+        return Err("worktree destination already exists".into());
+    }
+    let revision = if let Some(revision) = revision {
+        resolve_commit(&project, revision)?
+    } else {
+        let mut head = command(&project);
+        head.args(["rev-parse", "--verify", "HEAD"]);
+        String::from_utf8(run(&mut head, 128, false, false)?)?
+            .trim()
+            .to_owned()
+    };
+    let mut cmd = command(&project);
+    cmd.args(["worktree", "add", "--detach"])
+        .arg(&destination)
+        .arg(&revision);
+    run(&mut cmd, 16 * 1024, false, false)?;
+    Ok(destination)
+}
+
+/// Remove a registered collaboration worktree.  The main repository and
+/// ordinary directories are rejected before Git receives the path.
+pub fn remove_worktree(project: &Path, destination: &Path, force: bool) -> GitResult<()> {
+    let project = project.canonicalize()?;
+    validate_absolute_directory(destination, "worktree destination")?;
+    let destination = destination.canonicalize()?;
+    if destination == project {
+        return Err("cannot remove the main repository as a worktree".into());
+    }
+    let registered = registered_worktree_roots(&project)?;
+    if !registered
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| root == destination)
+    {
+        return Err("destination is not a registered worktree of this repository".into());
+    }
+    let mut cmd = command(&project);
+    if force {
+        cmd.args(["worktree", "remove", "--force"]);
+    } else {
+        cmd.args(["worktree", "remove"]);
+    }
+    cmd.arg("--").arg(&destination);
+    run(&mut cmd, 16 * 1024, false, false)?;
+    Ok(())
+}
+
+/// Return registered worktree roots after canonicalizing existing paths.
+pub fn worktrees(project: &Path) -> GitResult<Vec<std::path::PathBuf>> {
+    let project = project.canonicalize()?;
+    registered_worktree_roots(&project)
+}
+
+pub fn is_registered_worktree(project: &Path, candidate: &Path) -> GitResult<bool> {
+    let project = project.canonicalize()?;
+    let candidate = candidate.canonicalize()?;
+    if candidate == project || !candidate.is_dir() {
+        return Ok(false);
+    }
+    Ok(registered_worktree_roots(&project)?
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| root == candidate))
 }
 
 fn resolve_commit(project: &Path, revision: &str) -> GitResult<String> {
@@ -756,6 +876,35 @@ mod tests {
         assert!(nested_repository(&outer.0, Path::new("../escape")).is_err());
         std::os::unix::fs::symlink(&nested, outer.0.join("linked")).unwrap();
         assert!(nested_repository(&outer.0, Path::new("linked")).is_err());
+    }
+
+    #[test]
+    fn managed_worktree_create_and_cleanup_are_scoped_to_the_repository() {
+        let repository = Fixture::new();
+        repository.git(&["init", "--quiet"]);
+        repository.git(&["config", "user.name", "Worktree Test"]);
+        repository.git(&["config", "user.email", "worktree@example.invalid"]);
+        fs::write(repository.0.join("README.md"), "baseline\n").unwrap();
+        let revision = repository.commit("baseline");
+        let parent = std::env::temp_dir().join(format!(
+            "nullwave-managed-worktree-{}-{}",
+            std::process::id(),
+            revision
+        ));
+        let destination = parent.join("checkout");
+        let created = create_worktree(&repository.0, &destination, Some(&revision)).unwrap();
+        assert_eq!(created, destination.canonicalize().unwrap());
+        assert_eq!(worktrees(&repository.0).unwrap().len(), 2);
+        assert!(create_worktree(&repository.0, &destination, Some(&revision)).is_err());
+
+        fs::write(destination.join("user-change.txt"), "keep this change\n").unwrap();
+        assert!(remove_worktree(&repository.0, &destination, false).is_err());
+        assert!(destination.join("user-change.txt").exists());
+        fs::remove_file(destination.join("user-change.txt")).unwrap();
+        remove_worktree(&repository.0, &destination, false).unwrap();
+        assert!(!destination.exists());
+        assert_eq!(worktrees(&repository.0).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(parent);
     }
 
     #[test]

@@ -21,10 +21,12 @@ struct OneSidebar: View {
     let filesOpen: Bool
     let overviewOpen: Bool
     let usageOpen: Bool
+    let collaborationOpen: Bool
     let scheduledTasksOpen: Bool
     let archivesOpen: Bool
     let onOverview: (CGPoint) -> Void
     let onUsage: (CGPoint) -> Void
+    let onCollaboration: (CGPoint) -> Void
     let onFiles: () -> Void
     let onWorktreeFiles: (Workspace, URL) -> Void
     let onOpen: () -> Void
@@ -72,6 +74,10 @@ struct OneSidebar: View {
             }
             .frame(maxWidth: 280).padding(.horizontal, 10).frame(maxWidth: .infinity)
             .padding(.top, compact ? 6 : 12).padding(.bottom, compact ? 4 : 9)
+
+            SidebarInsightButton(symbol: "point.3.connected.trianglepath.dotted", title: "任务协作室", shortcut: "⇧⌘W",
+                                 tint: NWInk.pink, active: collaborationOpen, compact: compact, action: onCollaboration)
+                .frame(maxWidth: 280).padding(.horizontal, 10).padding(.bottom, compact ? 4 : 8)
 
             SessionExecutionSignal(runningCount: shelf.sessionStatusCounts.running)
 

@@ -5,5 +5,15 @@ edition = "2021"
 rust-version = "1.85"
 publish = false
 
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hmac = "0.12"
+sha2 = "0.10"
+uuid = { version = "=1.11.0", features = ["v4", "serde"] }
+
 [profile.release]
-strip = true
+# Keeping proc-macro dylibs unstripped avoids a macOS linker issue on the
+# current toolchain. The application bundle still codesigns the final binary.
+strip = false

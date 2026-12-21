@@ -70,6 +70,13 @@ import Foundation
                 let input = params["input"] as? [Packet] ?? []
                 let clientID = params["clientUserMessageId"] as? String ?? ""
                 result = ["turn": ["id": turnID, "status": "inProgress", "items": []]]
+                let prompt = input.compactMap { $0["text"] as? String }.joined()
+                if prompt == "finish-before-start-response" {
+                    try event("turn/completed", ["turn": ["id": turnID, "status": "completed", "items": []]])
+                    try emit(["id": id, "result": result])
+                    activeTurn = nil
+                    continue
+                }
                 try emit(["id": id, "result": result])
                 try event("turn/started", ["turn": ["id": turnID, "status": "inProgress"]])
                 if turnCount == 1 {
@@ -250,6 +257,18 @@ import Foundation
         }
         guard session.queuedSubmissions.count == 1 else { throw Failure(description: "Interrupt retry changed the separate Tab queue") }
         print("PASS direct steering, client-ID receipts, same-text inputs, image/file references, early receipts, non-steerable fallback, and merged interrupt retry")
+
+        var completionStatus: String?
+        session.send("finish-before-start-response", turnCompletion: { _, status in
+            completionStatus = status
+        })
+        try await wait("Completion notification before turn/start response was lost") {
+            completionStatus != nil && session.canSend
+        }
+        guard completionStatus == "completed" else {
+            throw Failure(description: "Early turn completion reported \(completionStatus ?? "no status")")
+        }
+        print("PASS turn completion notification can precede turn/start response")
         try await verifyScheduledTaskRetirement(project: project)
     }
 }

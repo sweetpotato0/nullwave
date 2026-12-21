@@ -3,17 +3,23 @@ import Foundation
 
 enum AppDataDirectory {
     static let preferenceKey = "nullwave.appDataDirectory"
+    static let willMigrateNotification = Notification.Name("nullwave.appDataDirectory.willMigrate")
 
     static let managedFiles: [(name: String, preferenceKey: String)] = [
         ("workspaces.json", "oneWorkspace.v1"),
         ("archived-projects.json", "oneArchivedProjects.v1"),
-        ("scheduled-tasks.json", "scheduledTasks.v1")
+        ("scheduled-tasks.json", "scheduledTasks.v1"),
+        ("collaboration.sqlite3", "collaboration.sqlite3.v1")
     ]
 
     static let activeDirectory: URL = normalized(
         UserDefaults.standard.string(forKey: preferenceKey).map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? defaultDirectory
     )
+
+    static var collaborationDatabaseURL: URL {
+        activeDirectory.appendingPathComponent("collaboration.sqlite3", isDirectory: false)
+    }
 
     static var configuredDirectory: URL {
         normalized(UserDefaults.standard.string(forKey: preferenceKey).map {
@@ -55,6 +61,19 @@ enum AppDataDirectory {
 
     static func migrate(to destination: URL, defaults: UserDefaults = .standard,
                         sourceDirectory: URL? = nil) throws {
+        NotificationCenter.default.post(name: willMigrateNotification, object: nil)
+        try migrateFiles(to: destination, defaults: defaults, sourceDirectory: sourceDirectory)
+    }
+
+    static func migrate(to destination: URL, defaults: UserDefaults = .standard,
+                        sourceDirectory: URL? = nil,
+                        beforeCopy: () async -> Void) async throws {
+        await beforeCopy()
+        try migrateFiles(to: destination, defaults: defaults, sourceDirectory: sourceDirectory)
+    }
+
+    private static func migrateFiles(to destination: URL, defaults: UserDefaults,
+                                     sourceDirectory: URL?) throws {
         let source = normalized(sourceDirectory ?? activeDirectory)
         let target = normalized(destination)
         guard source != target else { return }

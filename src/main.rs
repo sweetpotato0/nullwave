@@ -1,5 +1,6 @@
 mod agents;
 mod codex;
+mod collaboration;
 mod git;
 mod rollout;
 mod search;
@@ -12,6 +13,15 @@ use std::path::Path;
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().and_then(|value| value.to_str()) == Some("collaboration-worker") {
+        let [_, flag, path] = args.as_slice() else {
+            return Err("Usage: workbench-core collaboration-worker --store PATH".into());
+        };
+        if flag != "--store" {
+            return Err("Expected --store PATH".into());
+        }
+        return collaboration::worker::run_path(Path::new(path));
+    }
     let [action, flag, directory] = args.as_slice() else {
         return Err("Usage: workbench-core <codex|codex-path|agents|agent-versions|status|git-status|git-summary|diff|git-blame|git-history|git-graph|git-commit|git-commit-file|git-snapshot|git-files|git-compare|file-search|content-search|rollout-usage> --project DIRECTORY".into());
     };
