@@ -15,6 +15,7 @@ final class CollaborationState: ObservableObject {
     let client: CollaborationCoreClient
     private let agentAdapter = CollaborationAgentAdapter()
     @Published private(set) var snapshot = CollaborationSnapshot.empty
+    @Published private(set) var taskAgentProfiles: [String: CollaborationAgentProfile] = [:]
     @Published private(set) var workspaceID: String?
     @Published private(set) var projectURL: URL?
     @Published var isLoading = false
@@ -62,7 +63,9 @@ final class CollaborationState: ObservableObject {
         coordinatorTask = nil
         self.projectURL = project
         workspaceID = nil
+        selectedTaskID = nil
         snapshot = .empty
+        taskAgentProfiles = [:]
         artifactDetails = [:]
         plugins = []
         hasMoreMessages = true
@@ -85,7 +88,6 @@ final class CollaborationState: ObservableObject {
                     catch { self.errorMessage = error.localizedDescription }
                 }
                 self.saveGlobalPolicy(values: Self.globalPolicyValues())
-                await self.ensureDefaultRoles()
                 await self.refresh(generation: generation)
                 self.isLoading = false
                 self.startCoordinatorIfNeeded()
@@ -104,10 +106,30 @@ final class CollaborationState: ObservableObject {
     private func refresh(generation: Int) async {
         guard let workspaceID else { return }
         do {
+            let previousTaskID = selectedTaskID
+            var snapshotPayload: [String: Any] = ["limit": 1000, "messageLimit": 0, "eventLimit": 500]
+            if let selectedTaskID { snapshotPayload["taskId"] = selectedTaskID }
             let value = try await client.request(operation: "collaboration.snapshot", workspaceID: workspaceID,
-                                                 payload: ["limit": 1000, "messageLimit": 12, "eventLimit": 500])
-            guard generation == requestGeneration else { return }
+                                                 payload: snapshotPayload)
+            guard generation == requestGeneration, selectedTaskID == previousTaskID else { return }
             var updated = try decodeSnapshot(value)
+            if let selectedTaskID,
+               !updated.tasks.contains(where: { $0.id == selectedTaskID }) {
+                self.selectedTaskID = nil
+            }
+            if selectedTaskID == nil, previousTaskID == nil, snapshot.tasks.isEmpty {
+                self.selectedTaskID = updated.tasks.last?.id
+            }
+            if previousTaskID == selectedTaskID {
+                taskAgentProfiles = Dictionary(updated.taskAgentProfiles.map { ($0.agentID, $0) },
+                                               uniquingKeysWith: { _, newest in newest })
+            } else if let taskID = selectedTaskID {
+                updated.agents = []
+                if let agents = await loadTaskAgents(taskID: taskID, generation: generation) {
+                    updated.agents = agents
+                }
+                await loadTaskAgentProfiles(taskID: taskID, generation: generation)
+            }
             hasMoreTasks = updated.tasks.count == 1000
             if snapshot.tasks.count > updated.tasks.count {
                 let merged = Dictionary(
@@ -119,9 +141,18 @@ final class CollaborationState: ObservableObject {
                 }
                 updated.tasks = merged
             }
-            let freshMessages = updated.messages
-            hasMoreMessages = freshMessages.count == 12
-            if snapshot.messages.count > 12 {
+            var freshMessages: [JSONValue] = []
+            if let taskID = selectedTaskID {
+                let page = try await client.request(operation: "message.list", workspaceID: workspaceID,
+                                                    payload: ["taskId": taskID, "limit": 50])
+                guard generation == requestGeneration, selectedTaskID == taskID,
+                      let messages = page.arrayValue else { return }
+                freshMessages = messages
+                hasMoreMessages = messages.count == 50
+            } else {
+                hasMoreMessages = false
+            }
+            if previousTaskID == selectedTaskID, snapshot.messages.count > freshMessages.count {
                 let merged = Dictionary(
                     (snapshot.messages + freshMessages).compactMap { message -> (String, JSONValue)? in
                         guard let id = message.objectValue?["id"]?.stringValue else { return nil }
@@ -132,10 +163,14 @@ final class CollaborationState: ObservableObject {
                     let leftDate = $0.objectValue?["createdAt"]?.stringValue ?? ""
                     let rightDate = $1.objectValue?["createdAt"]?.stringValue ?? ""
                     if leftDate != rightDate { return leftDate > rightDate }
-                    return ($0.objectValue?["id"]?.stringValue ?? "")
-                        > ($1.objectValue?["id"]?.stringValue ?? "")
+                    let leftSequence = $0.objectValue?["sequence"]?.intValue ?? 0
+                    let rightSequence = $1.objectValue?["sequence"]?.intValue ?? 0
+                    if leftSequence != rightSequence { return leftSequence > rightSequence }
+                    return ($0.objectValue?["id"]?.stringValue ?? "") > ($1.objectValue?["id"]?.stringValue ?? "")
                 }
-                updated.messages = merged
+                updated.messages = Array(merged)
+            } else {
+                updated.messages = freshMessages
             }
             snapshot = updated
             let pluginTaskID = selectedTaskID
@@ -157,22 +192,51 @@ final class CollaborationState: ObservableObject {
     func selectTask(_ taskID: String?) {
         guard selectedTaskID != taskID else { return }
         selectedTaskID = taskID
-        guard let workspaceID else { return }
+        taskAgentProfiles = [:]
+        snapshot.messages = []
+        snapshot.agents = []
+        snapshot.relations = []
+        snapshot.artifacts = []
+        snapshot.runs = []
+        hasMoreMessages = taskID != nil
+        guard workspaceID != nil else { return }
         let generation = requestGeneration
         Task { [weak self] in
             guard let self else { return }
-            var payload: [String: Any] = [:]
-            if let taskID { payload["taskId"] = taskID }
-            do {
-                let value = try await client.request(operation: "plugin.list", workspaceID: workspaceID,
-                                                     payload: payload)
-                guard generation == requestGeneration, selectedTaskID == taskID,
-                      let items = value.arrayValue else { return }
-                plugins = items
-            } catch {
-                guard generation == requestGeneration else { return }
-                errorMessage = error.localizedDescription
-            }
+            await refresh(generation: generation)
+        }
+    }
+
+    private func loadTaskAgentProfiles(taskID: String, generation: Int) async {
+        guard let workspaceID else { return }
+        do {
+            let value = try await client.request(operation: "task.agent.profile.list", workspaceID: workspaceID,
+                                                 payload: ["taskId": taskID])
+            guard generation == requestGeneration, selectedTaskID == taskID,
+                  let values = value.arrayValue else { return }
+            let profiles = try JSONDecoder().decode([CollaborationAgentProfile].self,
+                                                    from: JSONEncoder().encode(values))
+            taskAgentProfiles = Dictionary(profiles.map { ($0.agentID, $0) },
+                                           uniquingKeysWith: { _, newest in newest })
+        } catch {
+            guard generation == requestGeneration else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func loadTaskAgents(taskID: String, generation: Int) async -> [CollaborationAgent]? {
+        guard let workspaceID else { return nil }
+        do {
+            let value = try await client.request(operation: "agent.list", workspaceID: workspaceID,
+                                                 payload: ["taskId": taskID])
+            guard generation == requestGeneration, selectedTaskID == taskID,
+                  let values = value.arrayValue else { return nil }
+            return try JSONDecoder().decode([CollaborationAgent].self,
+                                            from: JSONEncoder().encode(values))
+        } catch {
+            guard generation == requestGeneration else { return nil }
+            errorMessage = error.localizedDescription
+            return nil
         }
     }
 
@@ -200,6 +264,7 @@ final class CollaborationState: ObservableObject {
 
     func loadMoreMessages() {
         guard hasMoreMessages, let workspaceID,
+              let taskID = selectedTaskID,
               let oldest = snapshot.messages.last?.objectValue,
               let beforeCreatedAt = oldest["createdAt"]?.stringValue,
               let beforeID = oldest["id"]?.stringValue else { return }
@@ -208,16 +273,40 @@ final class CollaborationState: ObservableObject {
             guard let self else { return }
             do {
                 let value = try await client.request(operation: "message.list", workspaceID: workspaceID,
-                                                     payload: ["limit": 12,
+                                                     payload: ["taskId": taskID,
+                                                               "limit": 50,
                                                                "beforeCreatedAt": beforeCreatedAt,
                                                                "beforeId": beforeID])
-                guard generation == requestGeneration, let page = value.arrayValue else { return }
-                hasMoreMessages = page.count == 12
+                guard generation == requestGeneration, selectedTaskID == taskID,
+                      let page = value.arrayValue else { return }
+                hasMoreMessages = page.count == 50
                 let existingIDs = Set(snapshot.messages.compactMap { $0.objectValue?["id"]?.stringValue })
                 snapshot.messages.append(contentsOf: page.filter {
                     guard let id = $0.objectValue?["id"]?.stringValue else { return true }
                     return !existingIDs.contains(id)
                 })
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    func sendChatMessage(taskID: String, content: String, replyToID: String?, mentionedAgentIDs: [String]) {
+        guard let workspaceID else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                var payload: [String: Any] = [
+                    "taskId": taskID,
+                    "senderId": "user",
+                    "messageType": "progress",
+                    "content": content,
+                    "priority": "normal",
+                    "mentionedAgentIds": mentionedAgentIDs,
+                    "actorId": "user"
+                ]
+                if let replyToID { payload["replyToId"] = replyToID }
+                _ = try await client.request(operation: "message.create", workspaceID: workspaceID,
+                                             payload: payload)
+                if selectedTaskID == taskID { await refresh() }
             } catch { errorMessage = error.localizedDescription }
         }
     }
@@ -244,56 +333,93 @@ final class CollaborationState: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await client.request(operation: "task.create", workspaceID: workspaceID, payload: [
+                let created = try await client.request(operation: "task.create", workspaceID: workspaceID, payload: [
                     "title": title, "objective": objective, "kind": kind.rawValue,
                     "successConditions": successConditions, "requiredArtifacts": requiredArtifacts,
                     "riskLevel": riskLevel, "autoCompleteAllowed": autoCompleteAllowed,
                     "workspaceMode": workspaceMode, "worktreeEnabled": worktreeEnabled,
                     "actorId": "user"
                 ])
+                if let taskID = created.objectValue?["id"]?.stringValue { selectedTaskID = taskID }
                 await refresh()
             } catch { errorMessage = error.localizedDescription }
         }
     }
 
-    func inviteAgent(role: String, name: String, capability: String) {
+    func inviteAgent(role: String, name: String, capability: String,
+                     taskID: String? = nil, templateID: String? = nil) {
         guard let workspaceID else { return }
         Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await client.request(operation: "agent.invite", workspaceID: workspaceID, payload: [
+                var payload: [String: Any] = [
                     "role": role, "name": name, "capability": capability, "actorId": "user"
-                ])
+                ]
+                if let taskID { payload["taskId"] = taskID }
+                if let templateID { payload["templateId"] = templateID }
+                _ = try await client.request(operation: "agent.invite", workspaceID: workspaceID, payload: payload)
                 await refresh()
             } catch { errorMessage = error.localizedDescription }
         }
     }
 
-    private func ensureDefaultRoles() async {
+    func inviteAgent(template: CollaborationAgentTemplate, taskID: String?) {
         guard let workspaceID else { return }
-        let defaults: [(String, String, String)] = [
-            ("产品", "产品 Agent", "需求澄清、验收条件和用户价值"),
-            ("架构", "架构 Agent", "系统边界、接口、数据和演进方案"),
-            ("开发", "开发 Agent", "代码实现、重构和本地验证"),
-            ("测试", "测试 Agent", "测试设计、执行、缺陷复现和回归"),
-            ("安全", "安全 Agent", "威胁建模、依赖风险和安全审查"),
-            ("安全审查", "安全影子审查", "独立只读审查和安全风险复核"),
-            ("发布", "发布 Agent", "构建、发布守卫、变更说明和回滚"),
-            ("发布审查", "发布影子审查", "独立只读审查和发布风险复核"),
-        ]
-        do {
-            let value = try await client.request(operation: "agent.list", workspaceID: workspaceID)
-            let agents = try JSONDecoder().decode([CollaborationAgent].self, from: JSONEncoder().encode(value))
-            let roles = Set(agents.map { $0.role.localizedLowercase })
-            for (role, name, capability) in defaults where !roles.contains(role.localizedLowercase) {
-                _ = try await client.request(operation: "agent.invite", workspaceID: workspaceID, payload: [
-                    "role": role, "name": name, "capability": capability, "actorId": "user"
-                ])
-            }
-        } catch {
-            // Role seeding is a convenience. A workspace remains usable when a
-            // prior migration or a read-only database prevents it.
-            errorMessage = error.localizedDescription
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                var payload: [String: Any] = [
+                    "templateId": template.id,
+                    "role": template.role,
+                    "name": template.name,
+                    "capability": template.capability,
+                    "actorId": "user"
+                ]
+                if let taskID { payload["taskId"] = taskID }
+                _ = try await client.request(operation: "agent.invite", workspaceID: workspaceID, payload: payload)
+                await refresh()
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    func saveAgentTemplate(id: String?, role: String, name: String, capability: String) {
+        guard let workspaceID else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                var payload: [String: Any] = ["role": role, "name": name, "capability": capability, "actorId": "user"]
+                if let id { payload["templateId"] = id }
+                _ = try await client.request(operation: "agent.template.save", workspaceID: workspaceID, payload: payload)
+                await refresh()
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    func saveTaskAgentProfile(taskID: String, agentID: String, role: String, name: String, capability: String, templateID: String?) {
+        guard let workspaceID else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                var payload: [String: Any] = [
+                    "taskId": taskID, "agentId": agentID, "role": role, "name": name,
+                    "capability": capability, "actorId": "user"
+                ]
+                if let templateID { payload["templateId"] = templateID }
+                _ = try await client.request(operation: "task.agent.profile.save", workspaceID: workspaceID, payload: payload)
+                await refresh()
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    func resetTaskAgentProfile(taskID: String, agentID: String) {
+        guard let workspaceID else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await client.request(operation: "task.agent.profile.reset", workspaceID: workspaceID,
+                                             payload: ["taskId": taskID, "agentId": agentID, "actorId": "user"])
+                await refresh()
+            } catch { errorMessage = error.localizedDescription }
         }
     }
 
@@ -379,8 +505,14 @@ final class CollaborationState: ObservableObject {
                         continue
                     }
                     guard task.status == .planning else { continue }
-                    guard let agent = preferredAgent(for: task) else { continue }
-                    startTask(task, using: agent, in: workspace)
+                    do {
+                        guard let agent = try await recommendAgent(taskID: task.id,
+                                                                   workspaceID: workspaceID) else { continue }
+                        startTask(task, using: agent, in: workspace)
+                    } catch {
+                        errorMessage = error.localizedDescription
+                        continue
+                    }
                 }
                 guard hasMore, let last = ready.last else { break }
                 cursor = (last.createdAt, last.id)
@@ -466,8 +598,14 @@ final class CollaborationState: ObservableObject {
                       metric != "tool_calls",
                       let taskID = object["taskId"]?.stringValue,
                       let agentID = object["agentId"]?.stringValue,
-                      let agent = snapshot.agents.first(where: { $0.id == agentID }),
                       !isRunExecuting(taskID: taskID, agentID: agentID) else { continue }
+                let agent: CollaborationAgent
+                do {
+                    agent = try await resolveAgent(agentID: agentID, taskID: taskID, workspaceID: workspaceID)
+                } catch {
+                    errorMessage = error.localizedDescription
+                    continue
+                }
                 if let runID = object["runId"]?.stringValue,
                    let run = snapshot.runs.first(where: { $0.objectValue?["id"]?.stringValue == runID }),
                    ["failed", "interrupted"].contains(run.objectValue?["status"]?.stringValue ?? "") {
@@ -506,23 +644,41 @@ final class CollaborationState: ObservableObject {
             for message in messages {
                 cursor = (message.createdAt, message.id)
                 guard !Task.isCancelled, generation == requestGeneration else { return }
-                guard let recipientID = message.recipientID,
-                      let agent = snapshot.agents.first(where: { $0.id == recipientID }),
-                      !isRunExecuting(taskID: message.taskID, agentID: agent.id) else { continue }
-                do {
-                    let taskValue = try await client.request(operation: "task.get", workspaceID: workspaceID,
-                                                             payload: ["taskId": message.taskID])
-                    let task = try JSONDecoder().decode(CollaborationTask.self,
-                                                        from: JSONEncoder().encode(taskValue))
-                    guard task.status == .planning || task.status == .collaborating else { continue }
-                    startTask(task, using: agent, in: workspace, workspaceID: workspaceID,
-                              incomingMessage: message)
-                } catch {
-                    errorMessage = error.localizedDescription
+                let recipientIDs = Set(([message.recipientID].compactMap { $0 }) + (message.mentionedAgentIDs ?? []))
+                for recipientID in recipientIDs {
+                    guard !isRunExecuting(taskID: message.taskID, agentID: recipientID) else { continue }
+                    do {
+                        let agent = try await resolveAgent(agentID: recipientID, taskID: message.taskID,
+                                                           workspaceID: workspaceID)
+                        let taskValue = try await client.request(operation: "task.get", workspaceID: workspaceID,
+                                                                 payload: ["taskId": message.taskID])
+                        let task = try JSONDecoder().decode(CollaborationTask.self,
+                                                            from: JSONEncoder().encode(taskValue))
+                        guard task.status == .planning || task.status == .collaborating else { continue }
+                        startTask(task, using: agent, in: workspace, workspaceID: workspaceID,
+                                  incomingMessage: message)
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
                 }
             }
             if messages.count < 500 { return }
         }
+    }
+
+    private func resolveAgent(agentID: String, taskID: String,
+                              workspaceID: String) async throws -> CollaborationAgent {
+        let value = try await client.request(operation: "task.agent.resolve", workspaceID: workspaceID,
+                                             payload: ["taskId": taskID, "agentId": agentID, "actorId": "user"])
+        return try JSONDecoder().decode(CollaborationAgent.self, from: JSONEncoder().encode(value))
+    }
+
+    private func recommendAgent(taskID: String, workspaceID: String) async throws -> CollaborationAgent? {
+        let value = try await client.request(operation: "task.agent.recommend", workspaceID: workspaceID,
+                                             payload: ["taskId": taskID, "actorId": "system"])
+        guard let object = value.objectValue else { return nil }
+        return try JSONDecoder().decode(CollaborationAgent.self,
+                                        from: JSONEncoder().encode(JSONValue.object(object)))
     }
 
     private func isShadowReview(_ task: CollaborationTask) -> Bool {
@@ -545,23 +701,6 @@ final class CollaborationState: ObservableObject {
         return implementationTasks.allSatisfy { $0.status == .completed }
     }
 
-    private func preferredAgent(for task: CollaborationTask) -> CollaborationAgent? {
-        if let ownerID = task.ownerAgentID, let owner = snapshot.agents.first(where: { $0.id == ownerID }) {
-            return owner
-        }
-        let targetRole: String?
-        let artifactKinds = Set(task.requiredArtifacts.map { $0.localizedLowercase })
-        if artifactKinds.contains("requirement") || task.title.localizedLowercase.contains("需求") { targetRole = "产品" }
-        else if artifactKinds.contains("architecture") || task.title.localizedLowercase.contains("架构") { targetRole = "架构" }
-        else if artifactKinds.contains("test_report") || task.title.localizedLowercase.contains("测试") { targetRole = "测试" }
-        else if artifactKinds.contains("security_report") || task.title.localizedLowercase.contains("安全") { targetRole = "安全" }
-        else if artifactKinds.contains("release") || task.title.localizedLowercase.contains("发布") { targetRole = "发布" }
-        else if artifactKinds.contains("research") || task.title.localizedLowercase.contains("研究") { targetRole = "研究" }
-        else { targetRole = "开发" }
-        return snapshot.agents.first { $0.role.localizedLowercase.contains(targetRole!.localizedLowercase) }
-            ?? snapshot.agents.first
-    }
-
     func transition(task: CollaborationTask, to status: CollaborationTaskStatus) {
         guard let workspaceID else { return }
         Task { [weak self] in
@@ -581,12 +720,22 @@ final class CollaborationState: ObservableObject {
             transition(task: task, to: .collaborating)
             return
         }
-        let agent = preferredAgent(for: task)
-        guard let agent else {
-            errorMessage = "请先邀请至少一个 Agent。"
-            return
+        guard let workspaceID else { return }
+        let generation = requestGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                guard let agent = try await recommendAgent(taskID: task.id, workspaceID: workspaceID) else {
+                    errorMessage = "请先邀请至少一个 Agent。"
+                    return
+                }
+                guard generation == requestGeneration else { return }
+                startTask(task, using: agent, in: workspace)
+            } catch {
+                guard generation == requestGeneration else { return }
+                errorMessage = error.localizedDescription
+            }
         }
-        startTask(task, using: agent, in: workspace)
     }
 
     func startTask(_ task: CollaborationTask, using agent: CollaborationAgent, in workspace: Workspace) {
@@ -642,9 +791,16 @@ final class CollaborationState: ObservableObject {
                                                           from: JSONEncoder().encode(bound))
                 }
                 try Task.checkCancellation()
+                let effectiveAgentValue = try await client.request(operation: "task.agent.resolve",
+                                                                    workspaceID: workspaceID,
+                                                                    payload: ["taskId": taskForRun.id,
+                                                                              "agentId": agent.id,
+                                                                              "actorId": "user"])
+                let effectiveAgent = try JSONDecoder().decode(CollaborationAgent.self,
+                                                              from: JSONEncoder().encode(effectiveAgentValue))
                 let queued = try await client.request(operation: "run.start", workspaceID: workspaceID, payload: [
                     "taskId": taskForRun.id, "agentId": agent.id, "actorId": "user",
-                    "input": ["objective": taskForRun.objective, "role": agent.role,
+                    "input": ["objective": taskForRun.objective, "role": effectiveAgent.role,
                               "incomingMessageId": incomingMessage?.id as Any? ?? NSNull()]
                 ])
                 runID = queued.objectValue?["id"]?.stringValue
@@ -678,7 +834,7 @@ final class CollaborationState: ObservableObject {
                                                            "capability": "message.claim",
                                                            "actorId": agent.id])
                 }
-                try await executeRun(task: taskForRun, agent: agent, workspaceID: workspaceID,
+                try await executeRun(task: taskForRun, agent: effectiveAgent, workspaceID: workspaceID,
                                      runID: runID!, attempt: attempt, incomingMessage: incomingMessage,
                                      in: workspace)
                 if generation == requestGeneration { await refresh(generation: generation) }
@@ -759,7 +915,14 @@ final class CollaborationState: ObservableObject {
         }
         if finishedStatus == "completed" {
             if task.kind == .formal {
-                let type = agentAdapter.artifactType(for: handle.role)
+                let artifactTypeValue = try await client.request(operation: "task.agent.artifact_type",
+                                                                workspaceID: workspaceID,
+                                                                payload: ["taskId": task.id,
+                                                                          "agentId": handle.agentID,
+                                                                          "actorId": "system"])
+                guard let type = artifactTypeValue.stringValue else {
+                    throw CollaborationJSONError.invalidValue
+                }
                 let artifacts = try await client.request(operation: "artifact.list", workspaceID: workspaceID,
                                                          payload: ["taskId": task.id])
                 if !agentAdapter.hasArtifact(ofType: type, in: artifacts.arrayValue ?? []) {
@@ -906,12 +1069,15 @@ final class CollaborationState: ObservableObject {
     }
 
     func resumeTask(_ task: CollaborationTask) {
-        guard let workspaceID, let workspace = activeWorkspace,
-              let agent = preferredAgent(for: task) else { return }
+        guard let workspaceID, let workspace = activeWorkspace else { return }
         let generation = requestGeneration
         Task { [weak self] in
             guard let self else { return }
             do {
+                guard let agent = try await recommendAgent(taskID: task.id, workspaceID: workspaceID) else {
+                    errorMessage = "请先邀请至少一个 Agent。"
+                    return
+                }
                 let value = try await client.request(operation: "task.resume", workspaceID: workspaceID, payload: [
                     "taskId": task.id, "actorId": "user", "reason": "用户恢复任务"
                 ])
@@ -930,9 +1096,8 @@ final class CollaborationState: ObservableObject {
               let run = snapshot.runs.first(where: { $0.objectValue?["id"]?.stringValue == id }),
               let taskID = run.objectValue?["taskId"]?.stringValue,
               snapshot.tasks.contains(where: { $0.id == taskID }),
-              let agentID = run.objectValue?["agentId"]?.stringValue,
-              let agent = snapshot.agents.first(where: { $0.id == agentID }) else {
-            errorMessage = "当前任务或 Agent 不可用，无法重试运行。"
+              let agentID = run.objectValue?["agentId"]?.stringValue else {
+            errorMessage = "当前任务或运行记录不可用，无法重试。"
             return
         }
         let runKey = AgentRunKey(taskID: taskID, agentID: agentID)
@@ -977,6 +1142,7 @@ final class CollaborationState: ObservableObject {
                 let resumeThreadID = run.objectValue?[
                     "input"
                 ]?.objectValue?["sessionThreadId"]?.stringValue
+                let agent = try await resolveAgent(agentID: agentID, taskID: taskID, workspaceID: workspaceID)
                 try await executeRun(task: taskForRun, agent: agent, workspaceID: workspaceID, runID: queuedRunID,
                                      attempt: retried.objectValue?["attempt"]?.intValue ?? 0,
                                      resumeThreadID: resumeThreadID,
@@ -986,7 +1152,7 @@ final class CollaborationState: ObservableObject {
                 if let runID {
                     _ = try? await client.request(operation: "run.transition", workspaceID: workspaceID, payload: [
                         "runId": runID, "status": Task.isCancelled ? "cancelled" : "failed",
-                        "actorId": agent.id, "reason": error.localizedDescription
+                        "actorId": agentID, "reason": error.localizedDescription
                     ])
                 }
                 if let active = activeRuns[runKey] { active.handle.cancel() }
@@ -1253,6 +1419,8 @@ final class CollaborationState: ObservableObject {
         if let workspace = object["workspace"] { result.workspace = try decoder.decode(CollaborationWorkspace.self, from: JSONEncoder().encode(workspace)) }
         result.tasks = (try? decode("tasks", as: [CollaborationTask].self)) ?? []
         result.agents = (try? decode("agents", as: [CollaborationAgent].self)) ?? []
+        result.agentTemplates = (try? decode("agentTemplates", as: [CollaborationAgentTemplate].self)) ?? []
+        result.taskAgentProfiles = (try? decode("taskAgentProfiles", as: [CollaborationAgentProfile].self)) ?? []
         result.relations = object["relations"]?.arrayValue ?? []
         result.messages = object["messages"]?.arrayValue ?? []
         result.artifacts = object["artifacts"]?.arrayValue ?? []

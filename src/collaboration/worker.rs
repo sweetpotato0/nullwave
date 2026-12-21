@@ -298,6 +298,7 @@ fn dispatch(store: &mut CollaborationStore, request: &Request) -> StoreResult<Va
                     .or_else(|| value_str(&request.payload, "workspaceId")),
             )?;
             super::plugin::ensure_builtin(store, &id)?;
+            store.ensure_default_agent_templates(&id)?;
             Ok(json!({"workspaceId": id, "workspace": store.workspace(&id)?}))
         }
         "workspace.snapshot" | "collaboration.snapshot" => {
@@ -323,17 +324,164 @@ fn dispatch(store: &mut CollaborationStore, request: &Request) -> StoreResult<Va
                     "当前策略不允许 Agent 邀请新的角色".into(),
                 ));
             }
-            Ok(json!(store.create_agent(
-                &workspace_id,
-                &required_string(&request.payload, "role")?,
-                &required_string(&request.payload, "name")?,
-                value_str(&request.payload, "capability").unwrap_or(""),
-                &actor_id
-            )?))
+            let template_id = value_str(&request.payload, "templateId");
+            let template = if let Some(template_id) = template_id {
+                store
+                    .list_agent_templates(&workspace_id)?
+                    .into_iter()
+                    .find(|template| template.id == template_id)
+                    .ok_or_else(|| StoreError::NotFound("agent template not found".into()))?
+            } else {
+                AgentTemplate {
+                    id: String::new(),
+                    workspace_id: workspace_id.clone(),
+                    role: String::new(),
+                    name: String::new(),
+                    capability: String::new(),
+                    is_builtin: false,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                }
+            };
+            let role = value_str(&request.payload, "role").unwrap_or(template.role.as_str());
+            let name = value_str(&request.payload, "name").unwrap_or(template.name.as_str());
+            let capability =
+                value_str(&request.payload, "capability").unwrap_or(template.capability.as_str());
+            let agent = if let Some(task_id) = value_str(&request.payload, "taskId") {
+                let agent = store.create_task_agent(
+                    &workspace_id,
+                    task_id,
+                    role,
+                    name,
+                    capability,
+                    &actor_id,
+                )?;
+                store.save_task_agent_profile(
+                    &workspace_id,
+                    task_id,
+                    &agent.id,
+                    role,
+                    name,
+                    capability,
+                    template_id,
+                    &actor_id,
+                )?;
+                agent
+            } else {
+                store.create_agent(&workspace_id, role, name, capability, &actor_id)?
+            };
+            Ok(json!(agent))
         }
         "agent.list" => {
             let workspace_id = required_workspace(store, request)?;
-            Ok(json!(store.list_agents(&workspace_id)?))
+            let agents = if let Some(task_id) = value_str(&request.payload, "taskId") {
+                store.list_agents_for_task(&workspace_id, task_id)?
+            } else {
+                store.list_agents(&workspace_id)?
+            };
+            Ok(json!(agents))
+        }
+        "agent.template.list" => {
+            let workspace_id = required_workspace(store, request)?;
+            Ok(json!(store.list_agent_templates(&workspace_id)?))
+        }
+        "agent.template.save" => {
+            let workspace_id = required_workspace(store, request)?;
+            if actor(&request.payload) != "user" {
+                return Err(StoreError::Invalid(
+                    "only the user can edit Agent role templates".into(),
+                ));
+            }
+            Ok(json!(store.save_agent_template(
+                &workspace_id,
+                value_str(&request.payload, "templateId"),
+                required_string(&request.payload, "role")?,
+                required_string(&request.payload, "name")?,
+                value_str(&request.payload, "capability").unwrap_or(""),
+                "user",
+            )?))
+        }
+        "agent.template.delete" => {
+            let workspace_id = required_workspace(store, request)?;
+            if actor(&request.payload) != "user" {
+                return Err(StoreError::Invalid(
+                    "only the user can delete Agent role templates".into(),
+                ));
+            }
+            store.delete_agent_template(
+                &workspace_id,
+                required_string(&request.payload, "templateId")?,
+                "user",
+            )?;
+            Ok(json!({"deleted": true}))
+        }
+        "task.agent.profile.list" => {
+            let workspace_id = required_workspace(store, request)?;
+            Ok(json!(store.list_task_agent_profiles(
+                &workspace_id,
+                required_string(&request.payload, "taskId")?,
+            )?))
+        }
+        "task.agent.resolve" => {
+            let workspace_id = required_workspace(store, request)?;
+            if !matches!(actor(&request.payload).as_str(), "user" | "system") {
+                return Err(StoreError::Invalid(
+                    "only the user can resolve an Agent profile for a task".into(),
+                ));
+            }
+            Ok(json!(store.resolve_task_agent(
+                &workspace_id,
+                required_string(&request.payload, "taskId")?,
+                required_string(&request.payload, "agentId")?,
+            )?))
+        }
+        "task.agent.recommend" => {
+            let workspace_id = required_workspace(store, request)?;
+            Ok(store
+                .recommend_task_agent(&workspace_id, required_string(&request.payload, "taskId")?)?
+                .map(|agent| json!(agent))
+                .unwrap_or(Value::Null))
+        }
+        "task.agent.artifact_type" => {
+            let workspace_id = required_workspace(store, request)?;
+            Ok(json!(store.task_agent_artifact_type(
+                &workspace_id,
+                required_string(&request.payload, "taskId")?,
+                required_string(&request.payload, "agentId")?,
+            )?))
+        }
+        "task.agent.profile.save" => {
+            let workspace_id = required_workspace(store, request)?;
+            if actor(&request.payload) != "user" {
+                return Err(StoreError::Invalid(
+                    "only the user can edit a task Agent profile".into(),
+                ));
+            }
+            Ok(json!(store.save_task_agent_profile(
+                &workspace_id,
+                required_string(&request.payload, "taskId")?,
+                required_string(&request.payload, "agentId")?,
+                required_string(&request.payload, "role")?,
+                required_string(&request.payload, "name")?,
+                value_str(&request.payload, "capability").unwrap_or(""),
+                value_str(&request.payload, "templateId"),
+                "user",
+            )?))
+        }
+        "task.agent.profile.reset" => {
+            let workspace_id = required_workspace(store, request)?;
+            if actor(&request.payload) != "user" {
+                return Err(StoreError::Invalid(
+                    "only the user can reset a task Agent profile".into(),
+                ));
+            }
+            store.clear_task_agent_profile(
+                &workspace_id,
+                required_string(&request.payload, "taskId")?,
+                required_string(&request.payload, "agentId")?,
+                "user",
+            )?;
+            Ok(json!({"reset": true}))
         }
         "task.create" => {
             let workspace_id = required_workspace(store, request)?;
@@ -814,7 +962,11 @@ fn dispatch(store: &mut CollaborationStore, request: &Request) -> StoreResult<Va
             }
             let sender = owned_or_actor(&request.payload, "senderId")?;
             let content = required_string(&request.payload, "content")?.to_owned();
-            let message = store.create_message(
+            let session_thread_id = value_str(&request.payload, "runId")
+                .map(|run_id| store.run_session_thread_id(&workspace_id, run_id))
+                .transpose()?
+                .flatten();
+            let message = store.create_chat_message(
                 &workspace_id,
                 &required_string(&request.payload, "taskId")?,
                 &sender,
@@ -825,6 +977,9 @@ fn dispatch(store: &mut CollaborationStore, request: &Request) -> StoreResult<Va
                 &content,
                 value_str(&request.payload, "expectedAction"),
                 value_str(&request.payload, "priority").unwrap_or("normal"),
+                value_str(&request.payload, "replyToId"),
+                &string_array(&request.payload, "mentionedAgentIds"),
+                session_thread_id.as_deref(),
                 request
                     .payload
                     .get("evidence")
@@ -901,7 +1056,11 @@ fn dispatch(store: &mut CollaborationStore, request: &Request) -> StoreResult<Va
                     "Agent message responses require a granted capability".into(),
                 ));
             }
-            Ok(store.respond_to_message(
+            let session_thread_id = value_str(&request.payload, "runId")
+                .map(|run_id| store.run_session_thread_id(&workspace_id, run_id))
+                .transpose()?
+                .flatten();
+            Ok(store.respond_to_message_with_session(
                 &workspace_id,
                 required_string(&request.payload, "messageId")?,
                 &sender_id,
@@ -910,6 +1069,7 @@ fn dispatch(store: &mut CollaborationStore, request: &Request) -> StoreResult<Va
                     .map_err(StoreError::Invalid)?,
                 required_string(&request.payload, "content")?,
                 value_str(&request.payload, "priority").unwrap_or("normal"),
+                session_thread_id.as_deref(),
                 request
                     .payload
                     .get("evidence")
@@ -2705,7 +2865,15 @@ fn collaboration_snapshot(
     if !agent_call {
         return Ok(json!({
             "workspace": store.workspace(workspace_id)?,
-            "agents": store.list_agents(workspace_id)?,
+            "agents": match task_id {
+                Some(task_id) => store.list_agents_for_task(workspace_id, task_id)?,
+                None => store.list_agents(workspace_id)?,
+            },
+            "agentTemplates": store.list_agent_templates(workspace_id)?,
+            "taskAgentProfiles": match task_id {
+                Some(task_id) => store.list_task_agent_profiles(workspace_id, task_id)?,
+                None => Vec::new(),
+            },
             "tasks": store.list_tasks(workspace_id, value_str(&request.payload, "status"), number(&request.payload, "limit", 500), number(&request.payload, "offset", 0))?,
             "relations": store.relations(workspace_id, task_id)?,
             "messages": store.list_messages(workspace_id, task_id,
@@ -2836,7 +3004,9 @@ fn collaboration_snapshot(
     });
     Ok(json!({
         "workspace": store.workspace(workspace_id)?,
-        "agents": store.list_agents(workspace_id)?,
+        "agents": store.list_agents_for_task(workspace_id, task_id)?,
+        "agentTemplates": store.list_agent_templates(workspace_id)?,
+        "taskAgentProfiles": store.list_task_agent_profiles(workspace_id, task_id)?,
         "tasks": tasks,
         "relations": relations,
         "messages": messages,
@@ -4824,6 +4994,77 @@ mod tests {
     }
 
     #[test]
+    fn template_invites_create_agents_scoped_to_the_selected_task() {
+        let mut store = CollaborationStore::in_memory().unwrap();
+        let workspace_id = workspace(
+            &mut store,
+            "/tmp/task-agent-invite",
+            "workspace-task-agent-invite",
+        );
+        store.ensure_default_agent_templates(&workspace_id).unwrap();
+        let create_task = |store: &mut CollaborationStore, title: &str| {
+            store
+                .create_task(TaskCreateInput {
+                    workspace_id: workspace_id.clone(),
+                    parent_id: None,
+                    title: title.into(),
+                    objective: "Keep a template invitation in one task channel".into(),
+                    kind: TaskKind::Exploration,
+                    owner_agent_id: None,
+                    success_conditions: vec![],
+                    required_artifacts: vec![],
+                    risk_level: "normal".into(),
+                    auto_complete_allowed: false,
+                    workspace_mode: "read_only".into(),
+                    worktree_enabled: false,
+                    actor_id: "user".into(),
+                })
+                .unwrap()
+        };
+        let selected_task = create_task(&mut store, "Selected channel");
+        let other_task = create_task(&mut store, "Other channel");
+        let template = store.list_agent_templates(&workspace_id).unwrap().remove(0);
+        let invited = handle_request(
+            &mut store,
+            request(
+                "task-template-invite",
+                "agent.invite",
+                &workspace_id,
+                json!({
+                    "templateId": template.id,
+                    "taskId": selected_task.id,
+                    "actorId": "user"
+                }),
+            ),
+        );
+        assert!(invited.ok, "{invited:?}");
+        let agent = invited.result.unwrap();
+        let agent_id = agent["id"].as_str().unwrap();
+        assert_eq!(agent["scopeTaskId"], selected_task.id);
+        assert!(store
+            .list_agents_for_task(&workspace_id, &selected_task.id)
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.id == agent_id));
+        assert!(!store
+            .list_agents_for_task(&workspace_id, &other_task.id)
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.id == agent_id));
+
+        let resolved_elsewhere = handle_request(
+            &mut store,
+            request(
+                "task-template-resolve-other",
+                "task.agent.resolve",
+                &workspace_id,
+                json!({"taskId": other_task.id, "agentId": agent_id, "actorId": "user"}),
+            ),
+        );
+        assert!(!resolved_elsewhere.ok);
+    }
+
+    #[test]
     fn agent_snapshot_includes_related_ancestors_but_hides_siblings() {
         let mut store = CollaborationStore::in_memory().unwrap();
         let workspace_id = workspace(
@@ -5086,6 +5327,8 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        assert!(store.list_agents(&workspace_id).unwrap().is_empty());
+        assert_eq!(store.list_agent_templates(&workspace_id).unwrap().len(), 8);
         let packages = super::super::plugin::list(&store, &workspace_id, None).unwrap();
         assert_eq!(
             packages
@@ -5121,6 +5364,8 @@ mod tests {
                 .unwrap()["enabled"],
             false
         );
+        assert!(store.list_agents(&workspace_id).unwrap().is_empty());
+        assert_eq!(store.list_agent_templates(&workspace_id).unwrap().len(), 8);
     }
 
     #[test]

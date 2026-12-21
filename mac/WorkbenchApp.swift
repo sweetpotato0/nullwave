@@ -690,7 +690,11 @@ private struct Desktop: View {
                                         onOpenConversation: openScheduledTaskConversation,
                                         onClose: closeDetail)
                 } else if destination == .collaboration {
-                    CollaborationWorkspaceView(projectURL: workspace.projectURL, workspace: workspace, state: shared.collaboration)
+                    CollaborationWorkspaceView(projectURL: workspace.projectURL, workspace: workspace,
+                                               state: shared.collaboration, onOpenAgentThread: { threadID, workingDirectory in
+                        workspace.openCollaborationSession(threadID: threadID, workingDirectory: workingDirectory)
+                        closeDetail()
+                    })
                 } else {
                     OneDashboard(shelf: shelf, workspace: workspace)
                 }

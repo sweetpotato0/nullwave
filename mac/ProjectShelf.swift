@@ -19,6 +19,7 @@ struct SavedProject: Codable, Equatable {
     var archivedThreads: [String]?
     var archivedSessionEntries: [SessionThread]?
     var archivedTerminals: [SavedTerminal]?
+    var collaborationThreadIDs: [String]? = nil
 }
 
 struct SavedTerminal: Codable, Equatable {

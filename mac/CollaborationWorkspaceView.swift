@@ -4,15 +4,17 @@ struct CollaborationWorkspaceView: View {
     let projectURL: URL?
     let workspace: Workspace?
     @ObservedObject var state: CollaborationState
+    let onOpenAgentThread: (String, String?) -> Void
     @State private var showingComposer = false
     @State private var showingPluginComposer = false
-    @State private var selectedSection = "任务"
+    @State private var selectedSection = "讨论"
     @State private var showingAgentInvite = false
     @State private var expandedArtifactIDs = Set<String>()
     @State private var artifactReviewComments: [String: String] = [:]
     @State private var agentRole = "开发"
     @State private var agentName = ""
     @State private var agentCapability = ""
+    @State private var editingAgent: CollaborationAgent?
 
     private var projectName: String { projectURL?.lastPathComponent ?? "未选择项目" }
     private var pendingApprovals: Int { state.snapshot.approvals.count }
@@ -25,11 +27,27 @@ struct CollaborationWorkspaceView: View {
                 leftColumn
                     .frame(width: 230)
                 Divider().overlay(NWInk.edge)
-                mainColumn
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Group {
+                    if selectedSection == "讨论" {
+                        CollaborationRoomChatView(state: state,
+                                                  task: state.snapshot.tasks.first(where: { $0.id == state.selectedTaskID }),
+                                                  onOpenAgentSession: openAgentSession)
+                    } else {
+                        mainColumn
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider().overlay(NWInk.edge)
-                rightColumn
-                    .frame(width: 286)
+                Group {
+                    if selectedSection == "讨论" {
+                        CollaborationRoomInspectorView(state: state,
+                                                       task: state.snapshot.tasks.first(where: { $0.id == state.selectedTaskID }),
+                                                       onOpenAgentSession: openAgentSession,
+                                                       onEditAgent: { editingAgent = $0 })
+                    } else {
+                        rightColumn
+                    }
+                }.frame(width: 286)
             }
         }
         .background(NWInk.base)
@@ -46,8 +64,38 @@ struct CollaborationWorkspaceView: View {
         }
         .sheet(isPresented: $showingAgentInvite) {
             CollaborationAgentInviteSheet(role: $agentRole, name: $agentName, capability: $agentCapability,
-                                          onInvite: { state.inviteAgent(role: agentRole, name: agentName, capability: agentCapability); showingAgentInvite = false },
+                                          templates: state.snapshot.agentTemplates,
+                                          onInviteTemplate: { template in
+                                              state.inviteAgent(template: template, taskID: state.selectedTaskID)
+                                              showingAgentInvite = false
+                                          },
+                                          onInvite: {
+                                              state.inviteAgent(role: agentRole, name: agentName, capability: agentCapability,
+                                                                taskID: state.selectedTaskID)
+                                              showingAgentInvite = false
+                                          },
+                                          onCreateTemplate: { role, name, capability in
+                                              state.saveAgentTemplate(id: nil, role: role, name: name, capability: capability)
+                                          },
                                           onClose: { showingAgentInvite = false })
+        }
+        .sheet(item: $editingAgent) { agent in
+            CollaborationAgentProfileSheet(agent: agent,
+                                           profile: state.taskAgentProfiles[agent.id],
+                                           onSave: { role, name, capability, templateID in
+                                               if let taskID = state.selectedTaskID {
+                                                   state.saveTaskAgentProfile(taskID: taskID, agentID: agent.id, role: role,
+                                                                              name: name, capability: capability, templateID: templateID)
+                                               }
+                                               editingAgent = nil
+                                           },
+                                           onReset: {
+                                               if let taskID = state.selectedTaskID {
+                                                   state.resetTaskAgentProfile(taskID: taskID, agentID: agent.id)
+                                               }
+                                               editingAgent = nil
+                                           },
+                                           onClose: { editingAgent = nil })
         }
         .sheet(isPresented: $showingPluginComposer) {
             CollaborationPluginComposer(onCreate: { id, name, version, capabilities in
@@ -76,7 +124,7 @@ struct CollaborationWorkspaceView: View {
             if !state.snapshot.agents.isEmpty {
                 Menu {
                     ForEach(state.snapshot.agents) { agent in
-                        Button("以 \(agent.name) 继续协作") {
+                        Button("以 \(effectiveAgent(agent).name) 继续协作") {
                             if let task = state.snapshot.tasks.first(where: { $0.id == state.selectedTaskID }), let workspace {
                                 state.startTask(task, using: agent, in: workspace)
                             }
@@ -85,29 +133,66 @@ struct CollaborationWorkspaceView: View {
                 } label: { Label("启动 Agent", systemImage: "play.fill") }
                     .buttonStyle(.bordered).controlSize(.small)
             }
-            Button { showingAgentInvite = true } label: { Label("邀请 Agent", systemImage: "person.badge.plus") }
-                .buttonStyle(.bordered).controlSize(.small)
+            Button { showingAgentInvite = true } label: {
+                Image(systemName: "plus").font(.system(size: 11, weight: .semibold))
+                    .frame(width: 26, height: 24)
+            }.buttonStyle(.bordered).controlSize(.small)
+                .help("从角色模板添加 Agent").accessibilityLabel("从角色模板添加 Agent")
             Button { showingComposer = true } label: { Label("新建任务", systemImage: "plus") }
                 .buttonStyle(.borderedProminent).tint(NWInk.cyan).controlSize(.small)
         }.padding(.horizontal, 18).frame(height: 64)
     }
 
     private var leftColumn: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("协作概况").font(.system(size: 11, weight: .semibold)).foregroundStyle(NWInk.muted)
-            metric("任务", String(state.snapshot.tasks.count), "square.stack.3d.up", NWInk.cyan)
-            metric("活跃", String(state.snapshot.tasks.filter { $0.status == .collaborating }.count), "arrow.triangle.2.circlepath", NWInk.green)
-            metric("待处理", String(pendingApprovals), "tray.full", NWInk.amber)
-            metric("Agent", String(state.snapshot.agents.count), "person.3", NWInk.pink)
-            Divider().overlay(NWInk.edge)
-            Text("视图").font(.system(size: 11, weight: .semibold)).foregroundStyle(NWInk.muted)
-            ForEach(["任务", "讨论", "Agent", "产物", "记忆", "时间线", "能力包"], id: \.self) { item in
-                Button { selectedSection = item } label: {
-                    Label(item, systemImage: itemSymbol(item)).frame(maxWidth: .infinity, alignment: .leading)
-                }.buttonStyle(CollaborationNavButton(selected: selectedSection == item))
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label("频道", systemImage: "number").font(.system(size: 11, weight: .semibold)).foregroundStyle(NWInk.muted)
+                        Spacer()
+                        Button { showingComposer = true } label: { Image(systemName: "plus") }
+                            .buttonStyle(.plain).font(.system(size: 11, weight: .semibold)).foregroundStyle(NWInk.muted)
+                            .help("新建协作任务频道")
+                    }
+                    if state.snapshot.tasks.isEmpty {
+                        Text("还没有任务频道").font(.system(size: 10)).foregroundStyle(NWInk.muted).padding(.vertical, 5)
+                    }
+                    ForEach(state.snapshot.tasks.reversed()) { task in
+                        Button {
+                            state.selectTask(task.id)
+                            selectedSection = "讨论"
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: task.status.symbol).font(.system(size: 9)).foregroundStyle(task.status == .completed ? NWInk.green : NWInk.muted)
+                                Text(task.title).font(.system(size: 10, weight: state.selectedTaskID == task.id ? .semibold : .regular)).lineLimit(1)
+                                Spacer(minLength: 2)
+                            }.padding(.horizontal, 8).frame(height: 29)
+                                .background(state.selectedTaskID == task.id ? NWInk.cyan.opacity(0.12) : .clear,
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }.buttonStyle(.plain).foregroundStyle(state.selectedTaskID == task.id ? NWInk.cyan : NWInk.text)
+                    }
+                    if state.hasMoreTasks {
+                        Button("加载更多频道") { state.loadMoreTasks() }
+                            .buttonStyle(.plain).font(.system(size: 9, weight: .medium)).foregroundStyle(NWInk.cyan)
+                            .padding(.leading, 9).padding(.vertical, 3)
+                    }
+                    Divider().overlay(NWInk.edge)
+                    Text("工作台").font(.system(size: 11, weight: .semibold)).foregroundStyle(NWInk.muted)
+                    ForEach(["任务", "Agent", "产物", "记忆", "时间线", "能力包"], id: \.self) { item in
+                        Button { selectedSection = item } label: {
+                            Label(item, systemImage: itemSymbol(item)).frame(maxWidth: .infinity, alignment: .leading)
+                        }.buttonStyle(CollaborationNavButton(selected: selectedSection == item))
+                    }
+                }.padding(17)
             }
-            Spacer()
-        }.padding(17)
+            Divider().overlay(NWInk.edge)
+            HStack(spacing: 7) {
+                Image(systemName: "tray.full").foregroundStyle(NWInk.amber)
+                Text("待处理").foregroundStyle(NWInk.muted)
+                Spacer()
+                Text(String(pendingApprovals)).font(NWInk.mono(10, .semibold))
+            }.font(.system(size: 10)).padding(.horizontal, 17).frame(height: 40)
+        }
     }
 
     private var mainColumn: some View {
@@ -166,19 +251,34 @@ struct CollaborationWorkspaceView: View {
                     .font(.system(size: 11)).foregroundStyle(NWInk.muted).padding(.vertical, 18)
             }
             ForEach(state.snapshot.agents) { agent in
+                let effective = effectiveAgent(agent)
                 HStack(spacing: 11) {
                     Circle().fill(NWInk.cyan.opacity(0.22)).frame(width: 32, height: 32)
-                        .overlay(Text(String(agent.name.prefix(1))).font(.system(size: 13, weight: .semibold)).foregroundStyle(NWInk.cyan))
+                        .overlay(Text(String(effective.name.prefix(1))).font(.system(size: 13, weight: .semibold)).foregroundStyle(NWInk.cyan))
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(agent.name).font(.system(size: 12, weight: .semibold))
-                        Text(agent.role + (agent.capability.isEmpty ? "" : " · " + agent.capability)).font(.system(size: 10)).foregroundStyle(NWInk.muted).lineLimit(2)
+                        Text(effective.name).font(.system(size: 12, weight: .semibold))
+                        Text(effective.role + (effective.capability.isEmpty ? "" : " · " + effective.capability)).font(.system(size: 10)).foregroundStyle(NWInk.muted).lineLimit(2)
                     }
                     Spacer()
-                    Text(agent.status).font(.system(size: 10)).foregroundStyle(NWInk.muted)
+                    Text(effective.status).font(.system(size: 10)).foregroundStyle(NWInk.muted)
+                    if state.selectedTaskID != nil {
+                        Button { editingAgent = agent } label: {
+                            Image(systemName: "pencil").font(.system(size: 10))
+                        }.buttonStyle(.plain).foregroundStyle(NWInk.cyan).help("仅编辑当前频道角色")
+                    }
                 }.padding(12).background(NWInk.panel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(NWInk.edge))
             }
         }
+    }
+
+    private func effectiveAgent(_ agent: CollaborationAgent) -> CollaborationAgent {
+        guard let profile = state.taskAgentProfiles[agent.id] else { return agent }
+        return CollaborationAgent(id: agent.id, workspaceID: agent.workspaceID,
+                                  scopeTaskID: agent.scopeTaskID,
+                                  role: profile.role, name: profile.name,
+                                  capability: profile.capability, status: agent.status,
+                                  policy: agent.policy, createdAt: agent.createdAt)
     }
 
     private var artifactList: some View {
@@ -461,6 +561,16 @@ struct CollaborationWorkspaceView: View {
         }
     }
 
+    private func openAgentSession(agentID: String, explicitThreadID: String?) {
+        guard workspace != nil else { return }
+        let latestRun = state.snapshot.runs.compactMap(\.objectValue)
+            .filter { $0["taskId"]?.stringValue == state.selectedTaskID && $0["agentId"]?.stringValue == agentID }
+            .max { ($0["createdAt"]?.stringValue ?? "") < ($1["createdAt"]?.stringValue ?? "") }
+        let threadID = explicitThreadID ?? latestRun?["input"]?.objectValue?["sessionThreadId"]?.stringValue
+        let task = state.snapshot.tasks.first(where: { $0.id == state.selectedTaskID })
+        if let threadID { onOpenAgentThread(threadID, task?.worktreePath) }
+    }
+
     private func metric(_ title: String, _ value: String, _ symbol: String, _ tint: Color) -> some View {
         HStack(spacing: 9) {
             Image(systemName: symbol).font(.system(size: 12)).foregroundStyle(tint).frame(width: 18)
@@ -619,16 +729,94 @@ private struct CollaborationAgentInviteSheet: View {
     @Binding var role: String
     @Binding var name: String
     @Binding var capability: String
+    let templates: [CollaborationAgentTemplate]
+    let onInviteTemplate: (CollaborationAgentTemplate) -> Void
     let onInvite: () -> Void
+    let onCreateTemplate: (String, String, String) -> Void
     let onClose: () -> Void
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack { Text("邀请 Agent").font(.headline); Spacer(); Button("取消", action: onClose) }
-            Picker("角色", selection: $role) { ForEach(["产品", "架构", "开发", "测试", "安全", "发布", "研究", "自定义"], id: \.self) { Text($0).tag($0) } }
+            if !templates.isEmpty {
+                Text("角色模板").font(.system(size: 11, weight: .semibold)).foregroundStyle(NWInk.muted)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 7)], spacing: 7) {
+                    ForEach(templates) { template in
+                        Button { onInviteTemplate(template) } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(template.name).font(.system(size: 11, weight: .semibold))
+                                Text(template.role).font(.system(size: 9)).foregroundStyle(NWInk.cyan)
+                                Text(template.capability).font(.system(size: 8)).foregroundStyle(NWInk.muted).lineLimit(2)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                        }.buttonStyle(.plain).background(NWInk.base, in: RoundedRectangle(cornerRadius: 7))
+                    }
+                }
+                Divider().overlay(NWInk.edge)
+            }
+            TextField("角色名称", text: $role).textFieldStyle(.roundedBorder)
             TextField("Agent 名称", text: $name).textFieldStyle(.roundedBorder)
             TextField("能力说明", text: $capability).textFieldStyle(.roundedBorder)
-            HStack { Spacer(); Button("邀请", action: onInvite).buttonStyle(.borderedProminent).disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+            HStack {
+                Button("保存为新模板") {
+                    onCreateTemplate(role, name, capability)
+                }.buttonStyle(.bordered).disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Spacer()
+                Button("邀请", action: onInvite).buttonStyle(.borderedProminent)
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
         }.padding(22).frame(width: 390).background(NWInk.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+private struct CollaborationAgentProfileSheet: View {
+    let agent: CollaborationAgent
+    let profile: CollaborationAgentProfile?
+    let onSave: (String, String, String, String?) -> Void
+    let onReset: () -> Void
+    let onClose: () -> Void
+    @State private var role: String
+    @State private var name: String
+    @State private var capability: String
+
+    init(agent: CollaborationAgent, profile: CollaborationAgentProfile?,
+         onSave: @escaping (String, String, String, String?) -> Void,
+         onReset: @escaping () -> Void,
+         onClose: @escaping () -> Void) {
+        self.agent = agent
+        self.profile = profile
+        self.onSave = onSave
+        self.onReset = onReset
+        self.onClose = onClose
+        _role = State(initialValue: profile?.role ?? agent.role)
+        _name = State(initialValue: profile?.name ?? agent.name)
+        _capability = State(initialValue: profile?.capability ?? agent.capability)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("编辑当前频道角色").font(.headline)
+                    Text("只对当前任务频道生效，不会修改全局 Agent 或其他频道。")
+                        .font(.system(size: 10)).foregroundStyle(NWInk.muted)
+                }
+                Spacer()
+                Button("取消", action: onClose)
+            }
+            TextField("角色", text: $role).textFieldStyle(.roundedBorder)
+            TextField("显示名称", text: $name).textFieldStyle(.roundedBorder)
+            TextField("能力说明", text: $capability).textFieldStyle(.roundedBorder)
+            HStack {
+                if profile != nil {
+                    Button("恢复全局角色", action: onReset).buttonStyle(.bordered)
+                }
+                Spacer()
+                Button("保存") { onSave(role, name, capability, profile?.templateID) }
+                    .buttonStyle(.borderedProminent).tint(NWInk.cyan)
+                    .disabled(role.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(22).frame(width: 430).background(NWInk.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
 

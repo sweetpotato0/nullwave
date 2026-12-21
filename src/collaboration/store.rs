@@ -186,6 +186,7 @@ impl CollaborationStore {
         let agent = Agent {
             id: new_id("agent"),
             workspace_id: workspace_id.into(),
+            scope_task_id: None,
             role: role.into(),
             name: name.into(),
             capability: capability.into(),
@@ -209,21 +210,617 @@ impl CollaborationStore {
         Ok(agent)
     }
 
+    pub fn create_task_agent(
+        &mut self,
+        workspace_id: &str,
+        task_id: &str,
+        role: &str,
+        name: &str,
+        capability: &str,
+        actor_id: &str,
+    ) -> StoreResult<Agent> {
+        self.require_task_in_workspace(task_id, workspace_id)?;
+        if role.trim().is_empty() || name.trim().is_empty() {
+            return Err(StoreError::Invalid(
+                "agent role and name are required".into(),
+            ));
+        }
+        if role.len() > 256 || name.len() > 256 || capability.len() > 16_384 {
+            return Err(StoreError::Invalid(
+                "agent exceeds the configured size limit".into(),
+            ));
+        }
+        let agent = Agent {
+            id: new_id("agent"),
+            workspace_id: workspace_id.into(),
+            scope_task_id: Some(task_id.into()),
+            role: role.into(),
+            name: name.into(),
+            capability: capability.into(),
+            status: "idle".into(),
+            policy_json: json!({}),
+            created_at: now_string(),
+        };
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO agents(id, workspace_id, role, name, capability, status, policy_json, created_at, scope_task_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                agent.id,
+                agent.workspace_id,
+                agent.role,
+                agent.name,
+                agent.capability,
+                agent.status,
+                agent.policy_json.to_string(),
+                agent.created_at,
+                task_id
+            ],
+        )?;
+        append_event_tx(
+            &transaction,
+            workspace_id,
+            "agent",
+            &agent.id,
+            actor_id,
+            "agent.invited",
+            json!({"role": agent.role, "name": agent.name, "taskId": task_id}),
+            None,
+        )?;
+        transaction.commit()?;
+        Ok(agent)
+    }
+
     pub fn list_agents(&self, workspace_id: &str) -> StoreResult<Vec<Agent>> {
-        let mut statement = self.connection.prepare("SELECT id, role, name, capability, status, policy_json, created_at FROM agents WHERE workspace_id=?1 ORDER BY created_at, id")?;
+        let mut statement = self.connection.prepare("SELECT id, scope_task_id, role, name, capability, status, policy_json, created_at FROM agents WHERE workspace_id=?1 ORDER BY created_at, id")?;
         let rows = statement.query_map([workspace_id], |row| {
             Ok(Agent {
                 id: row.get(0)?,
                 workspace_id: workspace_id.to_owned(),
-                role: row.get(1)?,
-                name: row.get(2)?,
-                capability: row.get(3)?,
-                status: row.get(4)?,
-                policy_json: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or(json!({})),
-                created_at: row.get(6)?,
+                scope_task_id: row.get(1)?,
+                role: row.get(2)?,
+                name: row.get(3)?,
+                capability: row.get(4)?,
+                status: row.get(5)?,
+                policy_json: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or(json!({})),
+                created_at: row.get(7)?,
             })
         })?;
         rows.map(|row| Ok(row?)).collect()
+    }
+
+    pub fn list_agents_for_task(
+        &self,
+        workspace_id: &str,
+        task_id: &str,
+    ) -> StoreResult<Vec<Agent>> {
+        self.require_task_in_workspace(task_id, workspace_id)?;
+        let scope_ids = self.task_scope_ids(workspace_id, task_id)?;
+        Ok(self
+            .list_agents(workspace_id)?
+            .into_iter()
+            .filter(|agent| {
+                agent
+                    .scope_task_id
+                    .as_ref()
+                    .is_none_or(|scope_task_id| scope_ids.contains(scope_task_id))
+            })
+            .collect())
+    }
+
+    fn task_scope_ids(
+        &self,
+        workspace_id: &str,
+        task_id: &str,
+    ) -> StoreResult<std::collections::HashSet<String>> {
+        let mut scope_ids = std::collections::HashSet::new();
+        let mut next = Some(task_id.to_owned());
+        while let Some(current_id) = next {
+            if !scope_ids.insert(current_id.clone()) {
+                break;
+            }
+            let current = self.task(&current_id)?;
+            if current.workspace_id != workspace_id {
+                return Err(StoreError::NotFound("task not found in workspace".into()));
+            }
+            next = current.parent_id;
+        }
+        Ok(scope_ids)
+    }
+
+    fn agent_available_in_task(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        task_id: &str,
+    ) -> StoreResult<bool> {
+        let scope_task_id: Option<Option<String>> = self
+            .connection
+            .query_row(
+                "SELECT scope_task_id FROM agents WHERE id=?1 AND workspace_id=?2",
+                params![agent_id, workspace_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(scope_task_id) = scope_task_id else {
+            return Ok(false);
+        };
+        let Some(scope_task_id) = scope_task_id else {
+            return Ok(true);
+        };
+        Ok(self
+            .task_scope_ids(workspace_id, task_id)?
+            .contains(&scope_task_id))
+    }
+
+    #[cfg(test)]
+    pub fn ensure_default_agents(&mut self, workspace_id: &str) -> StoreResult<()> {
+        const DEFAULTS: [(&str, &str, &str); 8] = [
+            ("产品", "产品 Agent", "需求澄清、验收条件和用户价值"),
+            ("架构", "架构 Agent", "系统边界、接口、数据和演进方案"),
+            ("开发", "开发 Agent", "代码实现、重构和本地验证"),
+            ("测试", "测试 Agent", "测试设计、执行、缺陷复现和回归"),
+            ("安全", "安全 Agent", "威胁建模、依赖风险和安全审查"),
+            ("安全审查", "安全影子审查", "独立只读审查和安全风险复核"),
+            ("发布", "发布 Agent", "构建、发布守卫、变更说明和回滚"),
+            ("发布审查", "发布影子审查", "独立只读审查和发布风险复核"),
+        ];
+        let existing = self
+            .list_agents(workspace_id)?
+            .into_iter()
+            .filter(|agent| agent.scope_task_id.is_none())
+            .map(|agent| agent.role.to_lowercase())
+            .collect::<std::collections::HashSet<_>>();
+        for (role, name, capability) in DEFAULTS {
+            if !existing.contains(&role.to_lowercase()) {
+                self.create_agent(workspace_id, role, name, capability, "system")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ensure_default_agent_templates(&mut self, workspace_id: &str) -> StoreResult<()> {
+        const DEFAULTS: [(&str, &str, &str); 8] = [
+            ("产品", "产品 Agent", "需求澄清、验收条件和用户价值"),
+            ("架构", "架构 Agent", "系统边界、接口、数据和演进方案"),
+            ("开发", "开发 Agent", "代码实现、重构和本地验证"),
+            ("测试", "测试 Agent", "测试设计、执行、缺陷复现和回归"),
+            ("安全", "安全 Agent", "威胁建模、依赖风险和安全审查"),
+            ("安全审查", "安全影子审查", "独立只读审查和安全风险复核"),
+            ("发布", "发布 Agent", "构建、发布守卫、变更说明和回滚"),
+            ("发布审查", "发布影子审查", "独立只读审查和发布风险复核"),
+        ];
+        self.require_workspace(workspace_id)?;
+        let transaction = self.connection.transaction()?;
+        let now = now_string();
+        for (role, name, capability) in DEFAULTS {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_templates
+                 WHERE workspace_id=?1 AND role=?2 AND is_builtin=1)",
+                params![workspace_id, role],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                transaction.execute(
+                    "INSERT INTO agent_templates
+                     (id, workspace_id, role, name, capability, is_builtin, created_at, updated_at)
+                     VALUES(?1,?2,?3,?4,?5,1,?6,?6)",
+                    params![
+                        new_id("builtin-agent-template"),
+                        workspace_id,
+                        role,
+                        name,
+                        capability,
+                        now
+                    ],
+                )?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn list_agent_templates(&self, workspace_id: &str) -> StoreResult<Vec<AgentTemplate>> {
+        self.require_workspace(workspace_id)?;
+        let mut statement = self.connection.prepare(
+            "SELECT id, workspace_id, role, name, capability, is_builtin, created_at, updated_at
+             FROM agent_templates WHERE workspace_id=?1
+             ORDER BY is_builtin DESC, role COLLATE NOCASE, name COLLATE NOCASE, id",
+        )?;
+        let rows = statement.query_map([workspace_id], |row| {
+            Ok(AgentTemplate {
+                id: row.get(0)?,
+                workspace_id: row.get(1)?,
+                role: row.get(2)?,
+                name: row.get(3)?,
+                capability: row.get(4)?,
+                is_builtin: row.get::<_, i64>(5)? != 0,
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        rows.map(|row| Ok(row?)).collect()
+    }
+
+    pub fn save_agent_template(
+        &mut self,
+        workspace_id: &str,
+        template_id: Option<&str>,
+        role: &str,
+        name: &str,
+        capability: &str,
+        actor_id: &str,
+    ) -> StoreResult<AgentTemplate> {
+        self.require_workspace(workspace_id)?;
+        if role.trim().is_empty() || name.trim().is_empty() {
+            return Err(StoreError::Invalid(
+                "agent template role and name are required".into(),
+            ));
+        }
+        if role.len() > 256
+            || name.len() > 256
+            || capability.len() > 16_384
+            || template_id.is_some_and(|id| id.len() > 128)
+        {
+            return Err(StoreError::Invalid(
+                "agent template exceeds the configured size limit".into(),
+            ));
+        }
+        let id = if let Some(id) = template_id {
+            let exists: bool = self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_templates WHERE workspace_id=?1 AND id=?2)",
+                params![workspace_id, id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(StoreError::NotFound("agent template not found".into()));
+            }
+            id.to_owned()
+        } else {
+            new_id("agent-template")
+        };
+        let now = now_string();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO agent_templates
+             (id, workspace_id, role, name, capability, is_builtin, created_at, updated_at)
+             VALUES(?1,?2,?3,?4,?5,0,?6,?6)
+             ON CONFLICT(id) DO UPDATE SET role=excluded.role, name=excluded.name,
+               capability=excluded.capability, updated_at=excluded.updated_at
+             WHERE agent_templates.workspace_id=excluded.workspace_id",
+            params![
+                id,
+                workspace_id,
+                role.trim(),
+                name.trim(),
+                capability.trim(),
+                now
+            ],
+        )?;
+        append_event_tx(
+            &transaction,
+            workspace_id,
+            "agent_template",
+            &id,
+            actor_id,
+            if template_id.is_some() {
+                "agent_template.updated"
+            } else {
+                "agent_template.created"
+            },
+            json!({"role": role.trim(), "name": name.trim()}),
+            None,
+        )?;
+        transaction.commit()?;
+        self.connection.query_row(
+            "SELECT id, workspace_id, role, name, capability, is_builtin, created_at, updated_at
+             FROM agent_templates WHERE workspace_id=?1 AND id=?2",
+            params![workspace_id, id],
+            |row| {
+                Ok(AgentTemplate {
+                    id: row.get(0)?,
+                    workspace_id: row.get(1)?,
+                    role: row.get(2)?,
+                    name: row.get(3)?,
+                    capability: row.get(4)?,
+                    is_builtin: row.get::<_, i64>(5)? != 0,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            },
+        )
+        .map_err(StoreError::from)
+    }
+
+    pub fn delete_agent_template(
+        &mut self,
+        workspace_id: &str,
+        template_id: &str,
+        actor_id: &str,
+    ) -> StoreResult<()> {
+        let transaction = self.connection.transaction()?;
+        let is_builtin: Option<bool> = transaction
+            .query_row(
+                "SELECT is_builtin FROM agent_templates WHERE workspace_id=?1 AND id=?2",
+                params![workspace_id, template_id],
+                |row| Ok(row.get::<_, i64>(0)? != 0),
+            )
+            .optional()?;
+        match is_builtin {
+            None => return Err(StoreError::NotFound("agent template not found".into())),
+            Some(true) => {
+                return Err(StoreError::Invalid(
+                    "built-in agent templates cannot be deleted".into(),
+                ));
+            }
+            Some(false) => {}
+        }
+        transaction.execute(
+            "DELETE FROM agent_templates WHERE workspace_id=?1 AND id=?2",
+            params![workspace_id, template_id],
+        )?;
+        append_event_tx(
+            &transaction,
+            workspace_id,
+            "agent_template",
+            template_id,
+            actor_id,
+            "agent_template.deleted",
+            json!({}),
+            None,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn save_task_agent_profile(
+        &mut self,
+        workspace_id: &str,
+        task_id: &str,
+        agent_id: &str,
+        role: &str,
+        name: &str,
+        capability: &str,
+        template_id: Option<&str>,
+        actor_id: &str,
+    ) -> StoreResult<TaskAgentProfile> {
+        self.require_task_in_workspace(task_id, workspace_id)?;
+        if role.trim().is_empty() || name.trim().is_empty() {
+            return Err(StoreError::Invalid(
+                "task Agent role and name are required".into(),
+            ));
+        }
+        if role.len() > 256
+            || name.len() > 256
+            || capability.len() > 16_384
+            || agent_id.len() > 128
+            || template_id.is_some_and(|id| id.len() > 128)
+        {
+            return Err(StoreError::Invalid(
+                "task Agent profile exceeds the configured size limit".into(),
+            ));
+        }
+        if !self.agent_available_in_task(workspace_id, agent_id, task_id)? {
+            return Err(StoreError::NotFound("agent not available in task".into()));
+        }
+        if let Some(template_id) = template_id {
+            let template_exists: bool = self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_templates WHERE workspace_id=?1 AND id=?2)",
+                params![workspace_id, template_id],
+                |row| row.get(0),
+            )?;
+            if !template_exists {
+                return Err(StoreError::NotFound("agent template not found".into()));
+            }
+        }
+        let updated_at = now_string();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO task_agent_profiles
+             (workspace_id, task_id, agent_id, role, name, capability, template_id, updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(workspace_id, task_id, agent_id) DO UPDATE SET
+               role=excluded.role, name=excluded.name, capability=excluded.capability,
+               template_id=excluded.template_id, updated_at=excluded.updated_at",
+            params![
+                workspace_id,
+                task_id,
+                agent_id,
+                role.trim(),
+                name.trim(),
+                capability.trim(),
+                template_id,
+                updated_at
+            ],
+        )?;
+        append_event_tx(
+            &transaction,
+            workspace_id,
+            "task",
+            task_id,
+            actor_id,
+            "task.agent_profile_updated",
+            json!({"agentId": agent_id, "templateId": template_id}),
+            None,
+        )?;
+        transaction.commit()?;
+        Ok(TaskAgentProfile {
+            workspace_id: workspace_id.into(),
+            task_id: task_id.into(),
+            agent_id: agent_id.into(),
+            role: role.trim().into(),
+            name: name.trim().into(),
+            capability: capability.trim().into(),
+            template_id: template_id.map(ToOwned::to_owned),
+            updated_at,
+        })
+    }
+
+    pub fn list_task_agent_profiles(
+        &self,
+        workspace_id: &str,
+        task_id: &str,
+    ) -> StoreResult<Vec<TaskAgentProfile>> {
+        self.require_task_in_workspace(task_id, workspace_id)?;
+        let mut statement = self.connection.prepare(
+            "SELECT workspace_id, task_id, agent_id, role, name, capability, template_id, updated_at
+             FROM task_agent_profiles WHERE workspace_id=?1 AND task_id=?2
+             ORDER BY name COLLATE NOCASE, agent_id",
+        )?;
+        let rows = statement.query_map(params![workspace_id, task_id], |row| {
+            Ok(TaskAgentProfile {
+                workspace_id: row.get(0)?,
+                task_id: row.get(1)?,
+                agent_id: row.get(2)?,
+                role: row.get(3)?,
+                name: row.get(4)?,
+                capability: row.get(5)?,
+                template_id: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        rows.map(|row| Ok(row?)).collect()
+    }
+
+    pub fn clear_task_agent_profile(
+        &mut self,
+        workspace_id: &str,
+        task_id: &str,
+        agent_id: &str,
+        actor_id: &str,
+    ) -> StoreResult<()> {
+        self.require_task_in_workspace(task_id, workspace_id)?;
+        let transaction = self.connection.transaction()?;
+        let changed = transaction.execute(
+            "DELETE FROM task_agent_profiles
+             WHERE workspace_id=?1 AND task_id=?2 AND agent_id=?3",
+            params![workspace_id, task_id, agent_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound("task Agent profile not found".into()));
+        }
+        append_event_tx(
+            &transaction,
+            workspace_id,
+            "task",
+            task_id,
+            actor_id,
+            "task.agent_profile_reset",
+            json!({"agentId": agent_id}),
+            None,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn resolve_task_agent(
+        &self,
+        workspace_id: &str,
+        task_id: &str,
+        agent_id: &str,
+    ) -> StoreResult<Agent> {
+        self.require_task_in_workspace(task_id, workspace_id)?;
+        let mut agent = self
+            .list_agents_for_task(workspace_id, task_id)?
+            .into_iter()
+            .find(|agent| agent.id == agent_id)
+            .ok_or_else(|| StoreError::NotFound("agent not found in workspace".into()))?;
+        let profile: Option<(String, String, String)> = self
+            .connection
+            .query_row(
+                "SELECT role, name, capability FROM task_agent_profiles
+                 WHERE workspace_id=?1 AND task_id=?2 AND agent_id=?3",
+                params![workspace_id, task_id, agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((role, name, capability)) = profile {
+            agent.role = role;
+            agent.name = name;
+            agent.capability = capability;
+        }
+        Ok(agent)
+    }
+
+    pub fn recommend_task_agent(
+        &self,
+        workspace_id: &str,
+        task_id: &str,
+    ) -> StoreResult<Option<Agent>> {
+        let task = self.task(task_id)?;
+        if task.workspace_id != workspace_id {
+            return Err(StoreError::NotFound("task not found in workspace".into()));
+        }
+        let agents = self.list_agents_for_task(workspace_id, task_id)?;
+        if let Some(owner_agent_id) = task.owner_agent_id.as_deref() {
+            if agents.iter().any(|agent| agent.id == owner_agent_id) {
+                return self
+                    .resolve_task_agent(workspace_id, task_id, owner_agent_id)
+                    .map(Some);
+            }
+        }
+        let artifact_kinds = task
+            .required_artifacts
+            .iter()
+            .map(|kind| kind.to_lowercase())
+            .collect::<std::collections::HashSet<_>>();
+        let title = task.title.to_lowercase();
+        let target_role = if artifact_kinds.contains("requirement") || title.contains("需求") {
+            "产品"
+        } else if artifact_kinds.contains("architecture") || title.contains("架构") {
+            "架构"
+        } else if artifact_kinds.contains("test_report") || title.contains("测试") {
+            "测试"
+        } else if artifact_kinds.contains("security_report") || title.contains("安全") {
+            "安全"
+        } else if artifact_kinds.contains("release") || title.contains("发布") {
+            "发布"
+        } else if artifact_kinds.contains("research") || title.contains("研究") {
+            "研究"
+        } else {
+            "开发"
+        };
+        let preferred = agents
+            .iter()
+            .find(|agent| {
+                agent
+                    .role
+                    .to_lowercase()
+                    .contains(&target_role.to_lowercase())
+            })
+            .or_else(|| agents.first())
+            .map(|agent| agent.id.clone());
+        preferred
+            .map(|agent_id| self.resolve_task_agent(workspace_id, task_id, &agent_id))
+            .transpose()
+    }
+
+    pub fn task_agent_artifact_type(
+        &self,
+        workspace_id: &str,
+        task_id: &str,
+        agent_id: &str,
+    ) -> StoreResult<String> {
+        let role = self
+            .resolve_task_agent(workspace_id, task_id, agent_id)?
+            .role
+            .to_lowercase();
+        let artifact_type = if role.contains("产品") {
+            "requirement"
+        } else if role.contains("架构") {
+            "architecture"
+        } else if role.contains("测试") {
+            "test_report"
+        } else if role.contains("安全") {
+            "security_report"
+        } else if role.contains("发布") {
+            "release"
+        } else if role.contains("研究") {
+            "research"
+        } else {
+            "code_change"
+        };
+        Ok(artifact_type.into())
     }
 
     pub fn upsert_policy(&mut self, policy: &Policy, actor_id: &str) -> StoreResult<Policy> {
@@ -806,14 +1403,18 @@ impl CollaborationStore {
             }
         }
         if let Some(agent_id) = &input.owner_agent_id {
-            let exists: bool = self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND workspace_id=?2)",
-                params![agent_id, input.workspace_id],
-                |row| row.get(0),
-            )?;
-            if !exists {
+            let available = if let Some(parent_id) = input.parent_id.as_deref() {
+                self.agent_available_in_task(&input.workspace_id, agent_id, parent_id)?
+            } else {
+                self.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND workspace_id=?2 AND scope_task_id IS NULL)",
+                    params![agent_id, input.workspace_id],
+                    |row| row.get(0),
+                )?
+            };
+            if !available {
                 return Err(StoreError::NotFound(
-                    "owner agent not found in workspace".into(),
+                    "owner agent is not available for this task".into(),
                 ));
             }
         }
@@ -1212,11 +1813,16 @@ impl CollaborationStore {
                )
                AND NOT EXISTS (
                  SELECT 1 FROM messages pending_message
-                 JOIN agents recipient ON recipient.workspace_id = pending_message.workspace_id
-                   AND recipient.id = pending_message.recipient_id
                  WHERE pending_message.workspace_id = task.workspace_id
                    AND pending_message.task_id = task.id
-                   AND pending_message.status IN ('open', 'in_progress')
+                   AND ((pending_message.recipient_id IS NOT NULL
+                         AND pending_message.status IN ('open', 'in_progress')
+                         AND EXISTS(SELECT 1 FROM agents recipient
+                                    WHERE recipient.workspace_id=pending_message.workspace_id
+                                      AND recipient.id=pending_message.recipient_id))
+                        OR EXISTS(SELECT 1 FROM message_mentions mention
+                                  WHERE mention.message_id=pending_message.id
+                                    AND mention.status IN ('open', 'in_progress')))
                )
                AND (?2 IS NULL OR task.created_at > ?2
                  OR (task.created_at = ?2 AND task.id > ?3))
@@ -1322,28 +1928,98 @@ impl CollaborationStore {
         priority: &str,
         evidence: Value,
     ) -> StoreResult<Message> {
+        self.create_chat_message(
+            workspace_id,
+            task_id,
+            sender_id,
+            recipient_id,
+            message_type,
+            content,
+            expected_action,
+            priority,
+            None,
+            &[],
+            None,
+            evidence,
+        )
+    }
+
+    pub fn create_chat_message(
+        &mut self,
+        workspace_id: &str,
+        task_id: &str,
+        sender_id: &str,
+        recipient_id: Option<&str>,
+        message_type: MessageType,
+        content: &str,
+        expected_action: Option<&str>,
+        priority: &str,
+        reply_to_id: Option<&str>,
+        mentioned_agent_ids: &[String],
+        session_thread_id: Option<&str>,
+        evidence: Value,
+    ) -> StoreResult<Message> {
         self.require_task_in_workspace(task_id, workspace_id)?;
         if !matches!(sender_id, "user" | "system") {
-            let sender_exists: bool = self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agents WHERE workspace_id=?1 AND id=?2)",
-                params![workspace_id, sender_id],
-                |row| row.get(0),
-            )?;
-            if !sender_exists {
+            if !self.agent_available_in_task(workspace_id, sender_id, task_id)? {
                 return Err(StoreError::Invalid(
-                    "message sender is not an Agent in this workspace".into(),
+                    "message sender is not available in this task".into(),
                 ));
             }
         }
         if let Some(recipient_id) = recipient_id {
-            let recipient_exists: bool = self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agents WHERE workspace_id=?1 AND id=?2)",
-                params![workspace_id, recipient_id],
-                |row| row.get(0),
-            )?;
-            if !recipient_exists {
+            if !self.agent_available_in_task(workspace_id, recipient_id, task_id)? {
                 return Err(StoreError::Invalid(
-                    "message recipient is not an Agent in this workspace; use an approval for the user".into(),
+                    "message recipient is not available in this task; use an approval for the user"
+                        .into(),
+                ));
+            }
+        }
+        if let Some(reply_to_id) = reply_to_id {
+            let parent: Option<String> = self
+                .connection
+                .query_row(
+                    "SELECT task_id FROM messages WHERE workspace_id=?1 AND id=?2",
+                    params![workspace_id, reply_to_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if parent.as_deref() != Some(task_id) {
+                return Err(StoreError::Invalid(
+                    "reply target must be a message in the same task".into(),
+                ));
+            }
+        }
+        let inherited_session_thread_id =
+            if session_thread_id.is_none() {
+                if let Some(reply_to_id) = reply_to_id {
+                    self.connection.query_row(
+                    "SELECT session_thread_id FROM messages WHERE workspace_id=?1 AND id=?2",
+                    params![workspace_id, reply_to_id],
+                    |row| row.get::<_, Option<String>>(0),
+                ).optional()?.flatten()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let linked_session_thread_id = session_thread_id
+            .map(ToOwned::to_owned)
+            .or(inherited_session_thread_id);
+        let mut mentioned_agent_ids = mentioned_agent_ids.to_vec();
+        mentioned_agent_ids.sort();
+        mentioned_agent_ids.dedup();
+        if let Some(recipient_id) = recipient_id {
+            mentioned_agent_ids.retain(|mentioned| mentioned != recipient_id);
+        }
+        for mentioned_agent_id in &mentioned_agent_ids {
+            if mentioned_agent_id.len() > 128 {
+                return Err(StoreError::Invalid("mentioned Agent ID is too long".into()));
+            }
+            if !self.agent_available_in_task(workspace_id, mentioned_agent_id, task_id)? {
+                return Err(StoreError::Invalid(
+                    "mentioned Agent is not available in this task".into(),
                 ));
             }
         }
@@ -1352,6 +2028,8 @@ impl CollaborationStore {
             || recipient_id.is_some_and(|id| id.len() > 128)
             || expected_action.is_some_and(|action| action.len() > 1024)
             || priority.len() > 32
+            || reply_to_id.is_some_and(|id| id.len() > 128)
+            || session_thread_id.is_some_and(|id| id.len() > 128)
             || evidence.to_string().len() > super::protocol::MAX_STRING_BYTES
         {
             return Err(StoreError::Invalid("message content is too large".into()));
@@ -1360,7 +2038,7 @@ impl CollaborationStore {
             id: new_id("message"),
             workspace_id: workspace_id.into(),
             task_id: task_id.into(),
-            reply_to_id: None,
+            reply_to_id: reply_to_id.map(ToOwned::to_owned),
             sender_id: sender_id.into(),
             recipient_id: recipient_id.map(ToOwned::to_owned),
             message_type,
@@ -1370,12 +2048,13 @@ impl CollaborationStore {
             priority: priority.into(),
             due_at: None,
             evidence_json: evidence,
+            session_thread_id: linked_session_thread_id,
             created_at: now_string(),
         };
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if recipient_id.is_some() {
+        if recipient_id.is_some() || !mentioned_agent_ids.is_empty() {
             let task = task_from_row(&transaction, task_id)?;
             if task.workspace_id != workspace_id {
                 return Err(StoreError::NotFound("task not found in workspace".into()));
@@ -1394,7 +2073,7 @@ impl CollaborationStore {
                     sender_id,
                     "task.transitioned",
                     json!({"from": TaskStatus::Completed, "to": TaskStatus::Collaborating}),
-                    Some("收到新的定向协作请求"),
+                    Some("收到新的协作消息"),
                 )?;
             } else if !matches!(
                 task.status,
@@ -1405,7 +2084,13 @@ impl CollaborationStore {
                 ));
             }
         }
-        transaction.execute("INSERT INTO messages(id, workspace_id, task_id, reply_to_id, sender_id, recipient_id, message_type, status, content, expected_action, priority, due_at, evidence_json, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)", params![message.id, message.workspace_id, message.task_id, message.reply_to_id, message.sender_id, message.recipient_id, message.message_type.as_str(), message.status.as_str(), message.content, message.expected_action, message.priority, message.due_at, message.evidence_json.to_string(), message.created_at])?;
+        transaction.execute("INSERT INTO messages(id, workspace_id, task_id, reply_to_id, sender_id, recipient_id, message_type, status, content, expected_action, priority, due_at, evidence_json, created_at, session_thread_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)", params![message.id, message.workspace_id, message.task_id, message.reply_to_id, message.sender_id, message.recipient_id, message.message_type.as_str(), message.status.as_str(), message.content, message.expected_action, message.priority, message.due_at, message.evidence_json.to_string(), message.created_at, message.session_thread_id])?;
+        for agent_id in &mentioned_agent_ids {
+            transaction.execute(
+                "INSERT INTO message_mentions(message_id, agent_id, status) VALUES(?1,?2,'open')",
+                params![message.id, agent_id],
+            )?;
+        }
         append_event_tx(
             &transaction,
             workspace_id,
@@ -1413,7 +2098,7 @@ impl CollaborationStore {
             &message.id,
             sender_id,
             "message.created",
-            json!({"message": message}),
+            json!({"message": message, "mentionedAgentIds": mentioned_agent_ids}),
             None,
         )?;
         transaction.commit()?;
@@ -1431,6 +2116,29 @@ impl CollaborationStore {
             .ok_or_else(|| StoreError::NotFound("message not found".into()))
     }
 
+    pub fn run_session_thread_id(
+        &self,
+        workspace_id: &str,
+        run_id: &str,
+    ) -> StoreResult<Option<String>> {
+        let input_json: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT input_json FROM runs WHERE workspace_id=?1 AND id=?2",
+                params![workspace_id, run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(input_json
+            .and_then(|input| serde_json::from_str::<Value>(&input).ok())
+            .and_then(|input| {
+                input
+                    .get("sessionThreadId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            }))
+    }
+
     pub fn pending_messages(
         &self,
         workspace_id: &str,
@@ -1445,17 +2153,26 @@ impl CollaborationStore {
             "SELECT message.id, message.task_id, message.sender_id, message.recipient_id,
                     message.message_type, message.status, message.content,
                     message.expected_action, message.priority, message.due_at,
-                    message.evidence_json, message.created_at, message.reply_to_id
+                    message.evidence_json, message.created_at, message.reply_to_id,
+                    message.session_thread_id,
+                    COALESCE((SELECT group_concat(mention.agent_id, ',')
+                              FROM message_mentions mention
+                              WHERE mention.message_id=message.id AND mention.status='open'), ''),
+                    message.rowid
              FROM messages message
              JOIN tasks task ON task.id = message.task_id
-             JOIN agents recipient ON recipient.workspace_id = message.workspace_id
-               AND recipient.id = message.recipient_id
              WHERE message.workspace_id = ?1
-               AND message.status = 'open'
+               AND ((message.recipient_id IS NOT NULL AND message.status = 'open'
+                     AND EXISTS(SELECT 1 FROM agents recipient
+                                WHERE recipient.workspace_id=message.workspace_id
+                                  AND recipient.id=message.recipient_id))
+                    OR EXISTS(SELECT 1 FROM message_mentions mention
+                              WHERE mention.message_id=message.id AND mention.status='open'))
                AND task.status IN ('planning', 'collaborating')
                AND (?2 IS NULL OR message.created_at > ?2
-                 OR (message.created_at = ?2 AND message.id > ?3))
-             ORDER BY message.created_at, message.id LIMIT ?4",
+                 OR (message.created_at = ?2
+                     AND message.rowid > (SELECT cursor.rowid FROM messages cursor WHERE cursor.id=?3)))
+             ORDER BY message.created_at, message.rowid LIMIT ?4",
         )?;
         let rows = statement
             .query_map(
@@ -1475,11 +2192,24 @@ impl CollaborationStore {
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE messages SET status='in_progress'
-             WHERE workspace_id=?1 AND id=?2 AND recipient_id=?3 AND status='open'",
-            params![workspace_id, message_id, actor_id],
+        let mention_exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_mentions WHERE message_id=?1 AND agent_id=?2)",
+            params![message_id, actor_id],
+            |row| row.get(0),
         )?;
+        let changed = if mention_exists {
+            transaction.execute(
+                "UPDATE message_mentions SET status='in_progress'
+                 WHERE message_id=?1 AND agent_id=?2 AND status='open'",
+                params![message_id, actor_id],
+            )?
+        } else {
+            transaction.execute(
+                "UPDATE messages SET status='in_progress'
+                 WHERE workspace_id=?1 AND id=?2 AND recipient_id=?3 AND status='open'",
+                params![workspace_id, message_id, actor_id],
+            )?
+        };
         if changed == 0 {
             return Err(StoreError::Conflict {
                 message: "message is no longer open or is assigned to another Agent".into(),
@@ -1510,18 +2240,40 @@ impl CollaborationStore {
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE messages SET status='open'
-             WHERE workspace_id=?1 AND id=?2 AND recipient_id=?3 AND status='in_progress'",
-            params![workspace_id, message_id, actor_id],
+        let mention_exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_mentions WHERE message_id=?1 AND agent_id=?2)",
+            params![message_id, actor_id],
+            |row| row.get(0),
         )?;
-        if changed == 0 {
-            let already_open: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages
-                 WHERE workspace_id=?1 AND id=?2 AND recipient_id=?3 AND status='open')",
+        let changed = if mention_exists {
+            transaction.execute(
+                "UPDATE message_mentions SET status='open'
+                 WHERE message_id=?1 AND agent_id=?2 AND status='in_progress'",
+                params![message_id, actor_id],
+            )?
+        } else {
+            transaction.execute(
+                "UPDATE messages SET status='open'
+                 WHERE workspace_id=?1 AND id=?2 AND recipient_id=?3 AND status='in_progress'",
                 params![workspace_id, message_id, actor_id],
-                |row| row.get(0),
-            )?;
+            )?
+        };
+        if changed == 0 {
+            let already_open: bool = if mention_exists {
+                transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM message_mentions
+                     WHERE message_id=?1 AND agent_id=?2 AND status='open')",
+                    params![message_id, actor_id],
+                    |row| row.get(0),
+                )?
+            } else {
+                transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages
+                     WHERE workspace_id=?1 AND id=?2 AND recipient_id=?3 AND status='open')",
+                    params![workspace_id, message_id, actor_id],
+                    |row| row.get(0),
+                )?
+            };
             if already_open {
                 transaction.commit()?;
                 return Ok(());
@@ -1554,11 +2306,24 @@ impl CollaborationStore {
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE messages SET status='closed'
-             WHERE workspace_id=?1 AND id=?2 AND recipient_id=?3 AND status='in_progress'",
-            params![workspace_id, message_id, actor_id],
+        let mention_exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_mentions WHERE message_id=?1 AND agent_id=?2)",
+            params![message_id, actor_id],
+            |row| row.get(0),
         )?;
+        let changed = if mention_exists {
+            transaction.execute(
+                "UPDATE message_mentions SET status='closed'
+                 WHERE message_id=?1 AND agent_id=?2 AND status='in_progress'",
+                params![message_id, actor_id],
+            )?
+        } else {
+            transaction.execute(
+                "UPDATE messages SET status='closed'
+                 WHERE workspace_id=?1 AND id=?2 AND recipient_id=?3 AND status='in_progress'",
+                params![workspace_id, message_id, actor_id],
+            )?
+        };
         if changed == 0 {
             return Err(StoreError::Conflict {
                 message: "message is not an active request assigned to this Agent".into(),
@@ -1579,6 +2344,7 @@ impl CollaborationStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn respond_to_message(
         &mut self,
         workspace_id: &str,
@@ -1587,6 +2353,29 @@ impl CollaborationStore {
         message_type: MessageType,
         content: &str,
         priority: &str,
+        evidence: Value,
+    ) -> StoreResult<Value> {
+        self.respond_to_message_with_session(
+            workspace_id,
+            message_id,
+            sender_id,
+            message_type,
+            content,
+            priority,
+            None,
+            evidence,
+        )
+    }
+
+    pub fn respond_to_message_with_session(
+        &mut self,
+        workspace_id: &str,
+        message_id: &str,
+        sender_id: &str,
+        message_type: MessageType,
+        content: &str,
+        priority: &str,
+        session_thread_id: Option<&str>,
         evidence: Value,
     ) -> StoreResult<Value> {
         if content.trim().is_empty()
@@ -1613,15 +2402,22 @@ impl CollaborationStore {
         let Some((task_id, original_sender, recipient_id, status)) = original else {
             return Err(StoreError::NotFound("message not found".into()));
         };
+        let is_mention_delivery: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_mentions
+             WHERE message_id=?1 AND agent_id=?2 AND status IN ('open','in_progress'))",
+            params![message_id, sender_id],
+            |row| row.get(0),
+        )?;
         if recipient_id
             .as_deref()
             .is_some_and(|recipient| recipient != sender_id)
+            && !is_mention_delivery
         {
             return Err(StoreError::Invalid(
                 "only the assigned recipient can respond to this message".into(),
             ));
         }
-        if !matches!(status.as_str(), "open" | "in_progress") {
+        if !is_mention_delivery && !matches!(status.as_str(), "open" | "in_progress") {
             return Err(StoreError::Conflict {
                 message: "message has already been answered or closed".into(),
                 revision: None,
@@ -1646,20 +2442,29 @@ impl CollaborationStore {
             priority: priority.into(),
             due_at: None,
             evidence_json: evidence,
+            session_thread_id: session_thread_id.map(ToOwned::to_owned),
             created_at: now_string(),
         };
-        let changed = transaction.execute(
-            "UPDATE messages SET status='responded'
-             WHERE workspace_id=?1 AND id=?2 AND status=?3",
-            params![workspace_id, message_id, status],
-        )?;
+        let changed = if is_mention_delivery {
+            transaction.execute(
+                "UPDATE message_mentions SET status='responded'
+                 WHERE message_id=?1 AND agent_id=?2 AND status IN ('open','in_progress')",
+                params![message_id, sender_id],
+            )?
+        } else {
+            transaction.execute(
+                "UPDATE messages SET status='responded'
+                 WHERE workspace_id=?1 AND id=?2 AND status=?3",
+                params![workspace_id, message_id, status],
+            )?
+        };
         if changed == 0 {
             return Err(StoreError::Conflict {
                 message: "message status changed while the response was being recorded".into(),
                 revision: None,
             });
         }
-        transaction.execute("INSERT INTO messages(id, workspace_id, task_id, reply_to_id, sender_id, recipient_id, message_type, status, content, expected_action, priority, due_at, evidence_json, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)", params![reply.id, reply.workspace_id, reply.task_id, reply.reply_to_id, reply.sender_id, reply.recipient_id, reply.message_type.as_str(), reply.status.as_str(), reply.content, reply.expected_action, reply.priority, reply.due_at, reply.evidence_json.to_string(), reply.created_at])?;
+        transaction.execute("INSERT INTO messages(id, workspace_id, task_id, reply_to_id, sender_id, recipient_id, message_type, status, content, expected_action, priority, due_at, evidence_json, created_at, session_thread_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)", params![reply.id, reply.workspace_id, reply.task_id, reply.reply_to_id, reply.sender_id, reply.recipient_id, reply.message_type.as_str(), reply.status.as_str(), reply.content, reply.expected_action, reply.priority, reply.due_at, reply.evidence_json.to_string(), reply.created_at, reply.session_thread_id])?;
         append_event_tx(
             &transaction,
             workspace_id,
@@ -1691,12 +2496,12 @@ impl CollaborationStore {
         limit: usize,
         offset: usize,
     ) -> StoreResult<Vec<Value>> {
-        let limit = limit.min(12) as i64;
+        let limit = limit.min(50) as i64;
         let offset = offset.min(10_000_000) as i64;
         let mut statement = if task_id.is_some() {
-            self.connection.prepare("SELECT id, task_id, sender_id, recipient_id, message_type, status, content, expected_action, priority, due_at, evidence_json, created_at, reply_to_id FROM messages WHERE workspace_id=?1 AND task_id=?2 ORDER BY created_at DESC, id DESC LIMIT ?3 OFFSET ?4")?
+            self.connection.prepare("SELECT message.id, message.task_id, message.sender_id, message.recipient_id, message.message_type, message.status, message.content, message.expected_action, message.priority, message.due_at, message.evidence_json, message.created_at, message.reply_to_id, message.session_thread_id, COALESCE((SELECT group_concat(mention.agent_id, ',') FROM message_mentions mention WHERE mention.message_id=message.id), ''), message.rowid FROM messages message WHERE message.workspace_id=?1 AND message.task_id=?2 ORDER BY message.created_at DESC, message.rowid DESC LIMIT ?3 OFFSET ?4")?
         } else {
-            self.connection.prepare("SELECT id, task_id, sender_id, recipient_id, message_type, status, content, expected_action, priority, due_at, evidence_json, created_at, reply_to_id FROM messages WHERE workspace_id=?1 ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3")?
+            self.connection.prepare("SELECT message.id, message.task_id, message.sender_id, message.recipient_id, message.message_type, message.status, message.content, message.expected_action, message.priority, message.due_at, message.evidence_json, message.created_at, message.reply_to_id, message.session_thread_id, COALESCE((SELECT group_concat(mention.agent_id, ',') FROM message_mentions mention WHERE mention.message_id=message.id), ''), message.rowid FROM messages message WHERE message.workspace_id=?1 ORDER BY message.created_at DESC, message.rowid DESC LIMIT ?2 OFFSET ?3")?
         };
         let rows = if let Some(task_id) = task_id {
             statement.query_map(params![workspace_id, task_id, limit, offset], message_value)?
@@ -1715,12 +2520,15 @@ impl CollaborationStore {
         before_id: &str,
     ) -> StoreResult<Vec<Value>> {
         let mut statement = self.connection.prepare(
-            "SELECT id, task_id, sender_id, recipient_id, message_type, status, content, expected_action, priority, due_at, evidence_json, created_at, reply_to_id
-             FROM messages
-             WHERE workspace_id=?1
-               AND (?2 IS NULL OR task_id=?2)
-               AND (created_at < ?3 OR (created_at = ?3 AND id < ?4))
-             ORDER BY created_at DESC, id DESC
+            "SELECT message.id, message.task_id, message.sender_id, message.recipient_id, message.message_type, message.status, message.content, message.expected_action, message.priority, message.due_at, message.evidence_json, message.created_at, message.reply_to_id, message.session_thread_id,
+                    COALESCE((SELECT group_concat(mention.agent_id, ',') FROM message_mentions mention WHERE mention.message_id=message.id), '')
+                    , message.rowid
+             FROM messages message
+             WHERE message.workspace_id=?1
+               AND (?2 IS NULL OR message.task_id=?2)
+               AND (message.created_at < ?3 OR (message.created_at = ?3
+                    AND message.rowid < (SELECT cursor.rowid FROM messages cursor WHERE cursor.id=?4)))
+             ORDER BY message.created_at DESC, message.rowid DESC
              LIMIT ?5",
         )?;
         let rows = statement.query_map(
@@ -1729,7 +2537,7 @@ impl CollaborationStore {
                 task_id,
                 before_created_at,
                 before_id,
-                limit.min(12) as i64
+                limit.min(50) as i64
             ],
             message_value,
         )?;
@@ -2477,15 +3285,10 @@ impl CollaborationStore {
                 task.status
             )));
         }
-        if agent_id != "system" {
-            let exists: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND workspace_id=?2)",
-                params![agent_id, workspace_id],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                return Err(StoreError::NotFound("agent not found in workspace".into()));
-            }
+        if agent_id != "system"
+            && !agent_available_in_transaction(&transaction, workspace_id, agent_id, task_id)?
+        {
+            return Err(StoreError::NotFound("agent not available in task".into()));
         }
         let active_runs: f64 = transaction.query_row(
             "SELECT COUNT(*) FROM runs WHERE workspace_id=?1 AND status IN ('queued','running','waiting','blocked')",
@@ -3406,10 +4209,14 @@ impl CollaborationStore {
     pub fn unfinished_message_count(&self, workspace_id: &str, task_id: &str) -> StoreResult<i64> {
         Ok(self.connection.query_row(
             "SELECT COUNT(*) FROM messages message
-             JOIN agents recipient ON recipient.workspace_id = message.workspace_id
-               AND recipient.id = message.recipient_id
              WHERE message.workspace_id=?1 AND message.task_id=?2
-               AND message.status IN ('open', 'in_progress')",
+               AND ((message.recipient_id IS NOT NULL AND message.status IN ('open', 'in_progress')
+                     AND EXISTS(SELECT 1 FROM agents recipient
+                                WHERE recipient.workspace_id=message.workspace_id
+                                  AND recipient.id=message.recipient_id))
+                    OR EXISTS(SELECT 1 FROM message_mentions mention
+                              WHERE mention.message_id=message.id
+                                AND mention.status IN ('open', 'in_progress'))) ",
             params![workspace_id, task_id],
             |row| row.get(0),
         )?)
@@ -3620,10 +4427,14 @@ fn task_completion_satisfied_tx(transaction: &Transaction<'_>, task: &Task) -> S
     }
     let pending_messages: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages message
-         JOIN agents recipient ON recipient.workspace_id = message.workspace_id
-           AND recipient.id = message.recipient_id
          WHERE message.workspace_id=?1 AND message.task_id=?2
-           AND message.status IN ('open', 'in_progress'))",
+           AND ((message.recipient_id IS NOT NULL AND message.status IN ('open', 'in_progress')
+                 AND EXISTS(SELECT 1 FROM agents recipient
+                            WHERE recipient.workspace_id=message.workspace_id
+                              AND recipient.id=message.recipient_id))
+                OR EXISTS(SELECT 1 FROM message_mentions mention
+                          WHERE mention.message_id=message.id
+                            AND mention.status IN ('open', 'in_progress'))))",
         params![task.workspace_id, task.id],
         |row| row.get(0),
     )?;
@@ -3745,6 +4556,46 @@ impl<'a> TaskQuery for Transaction<'a> {
         self.query_row("SELECT id, workspace_id, parent_id, title, objective, kind, status, owner_agent_id, success_conditions, required_artifacts, risk_level, auto_complete_allowed, workspace_mode, worktree_enabled, worktree_path, revision, created_at, updated_at FROM tasks WHERE id=?1", [id], task_row).optional()
     }
 }
+fn agent_available_in_transaction(
+    transaction: &Transaction<'_>,
+    workspace_id: &str,
+    agent_id: &str,
+    task_id: &str,
+) -> StoreResult<bool> {
+    let scope_task_id: Option<Option<String>> = transaction
+        .query_row(
+            "SELECT scope_task_id FROM agents WHERE id=?1 AND workspace_id=?2",
+            params![agent_id, workspace_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(scope_task_id) = scope_task_id else {
+        return Ok(false);
+    };
+    let Some(scope_task_id) = scope_task_id else {
+        return Ok(true);
+    };
+    let mut current = Some(task_id.to_owned());
+    let mut visited = std::collections::HashSet::new();
+    while let Some(current_id) = current {
+        if !visited.insert(current_id.clone()) {
+            break;
+        }
+        if current_id == scope_task_id {
+            return Ok(true);
+        }
+        current = transaction
+            .query_row(
+                "SELECT parent_id FROM tasks WHERE id=?1 AND workspace_id=?2",
+                params![current_id, workspace_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+    }
+    Ok(false)
+}
+
 fn task_from_row<T: TaskQuery>(source: &T, id: &str) -> StoreResult<Task> {
     source
         .query_task(id)?
@@ -3826,6 +4677,12 @@ fn relation_value(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error> {
     )
 }
 fn message_value(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error> {
+    let mentions: String = row.get(14)?;
+    let sequence: i64 = row.get(15)?;
+    let mentioned_agent_ids: Vec<&str> = mentions
+        .split(',')
+        .filter(|value| !value.is_empty())
+        .collect();
     Ok(json!({
         "id": row.get::<_, String>(0)?,
         "taskId": row.get::<_, String>(1)?,
@@ -3839,7 +4696,10 @@ fn message_value(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error> {
         "dueAt": row.get::<_, Option<String>>(9)?,
         "evidence": serde_json::from_str::<Value>(&row.get::<_, String>(10)?).unwrap_or(json!({})),
         "createdAt": row.get::<_, String>(11)?,
-        "replyToId": row.get::<_, Option<String>>(12)?
+        "replyToId": row.get::<_, Option<String>>(12)?,
+        "sessionThreadId": row.get::<_, Option<String>>(13)?,
+        "mentionedAgentIds": mentioned_agent_ids,
+        "sequence": sequence
     }))
 }
 fn artifact_value(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error> {
@@ -4039,6 +4899,384 @@ mod tests {
         assert_eq!(actual.len(), collected.len());
         assert!(expected.is_subset(&actual));
         assert!(actual.len() <= expected.len() + 1);
+    }
+
+    #[test]
+    fn chat_mentions_route_independently_and_replies_inherit_the_agent_session() {
+        let mut store = store();
+        let reviewer = store
+            .create_agent("workspace-demo", "review", "Reviewer", "", "user")
+            .unwrap();
+        let tester = store
+            .create_agent("workspace-demo", "testing", "Tester", "", "user")
+            .unwrap();
+        let task = store
+            .create_task(TaskCreateInput {
+                workspace_id: "workspace-demo".into(),
+                parent_id: None,
+                title: "Review and test the change".into(),
+                objective: "Route one channel message to multiple Agents".into(),
+                kind: TaskKind::Exploration,
+                owner_agent_id: None,
+                success_conditions: Vec::new(),
+                required_artifacts: Vec::new(),
+                risk_level: "normal".into(),
+                auto_complete_allowed: false,
+                workspace_mode: "read_only".into(),
+                worktree_enabled: false,
+                actor_id: "user".into(),
+            })
+            .unwrap();
+        let message = store
+            .create_chat_message(
+                "workspace-demo",
+                &task.id,
+                "user",
+                None,
+                MessageType::Progress,
+                "Please review and test this proposal",
+                None,
+                "normal",
+                None,
+                &[reviewer.id.clone(), tester.id.clone()],
+                Some("user-thread"),
+                json!({}),
+            )
+            .unwrap();
+
+        let mut expected_mentions = vec![reviewer.id.as_str(), tester.id.as_str()];
+        expected_mentions.sort_unstable();
+        let pending = store.pending_messages("workspace-demo", 20, None).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["mentionedAgentIds"], json!(expected_mentions));
+        store
+            .claim_message("workspace-demo", &message.id, &reviewer.id)
+            .unwrap();
+        let response = store
+            .respond_to_message_with_session(
+                "workspace-demo",
+                &message.id,
+                &reviewer.id,
+                MessageType::Review,
+                "The proposal is ready for testing",
+                "normal",
+                Some("review-thread"),
+                json!({}),
+            )
+            .unwrap();
+        assert_eq!(response["replyToId"].as_str(), Some(message.id.as_str()));
+        assert_eq!(response["reply"]["sessionThreadId"], "review-thread");
+
+        let pending = store.pending_messages("workspace-demo", 20, None).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["id"].as_str(), Some(message.id.as_str()));
+        assert_eq!(pending[0]["mentionedAgentIds"], json!([tester.id.as_str()]));
+
+        let follow_up = store
+            .create_chat_message(
+                "workspace-demo",
+                &task.id,
+                "user",
+                None,
+                MessageType::Progress,
+                "Thanks, I will follow up here",
+                None,
+                "normal",
+                response["reply"]["id"].as_str(),
+                &[],
+                None,
+                json!({}),
+            )
+            .unwrap();
+        assert_eq!(
+            follow_up.reply_to_id.as_deref(),
+            response["reply"]["id"].as_str()
+        );
+        assert_eq!(
+            follow_up.session_thread_id.as_deref(),
+            Some("review-thread")
+        );
+    }
+
+    #[test]
+    fn role_templates_are_persistent_and_task_agent_profiles_do_not_leak_between_tasks() {
+        let mut store = store();
+        store.ensure_default_agents("workspace-demo").unwrap();
+        store
+            .ensure_default_agent_templates("workspace-demo")
+            .unwrap();
+        let templates = store.list_agent_templates("workspace-demo").unwrap();
+        assert_eq!(templates.len(), 8);
+        let second_workspace = store
+            .ensure_workspace("/tmp/demo-second", Some("workspace-second"))
+            .unwrap();
+        store
+            .ensure_default_agent_templates(&second_workspace)
+            .unwrap();
+        let second_templates = store.list_agent_templates(&second_workspace).unwrap();
+        assert_eq!(second_templates.len(), 8);
+        assert!(templates
+            .iter()
+            .all(|template| !second_templates.iter().any(|other| other.id == template.id)));
+        let development_template = templates
+            .iter()
+            .find(|template| template.role == "开发" && template.is_builtin)
+            .unwrap();
+        assert!(development_template.is_builtin);
+        assert!(store
+            .delete_agent_template("workspace-demo", &development_template.id, "user")
+            .is_err());
+
+        let custom_template = store
+            .save_agent_template(
+                "workspace-demo",
+                None,
+                "数据审查",
+                "数据审查 Agent",
+                "检查迁移、索引和数据兼容性",
+                "user",
+            )
+            .unwrap();
+        assert!(!custom_template.is_builtin);
+
+        let make_task = |store: &mut CollaborationStore, title: &str| {
+            store
+                .create_task(TaskCreateInput {
+                    workspace_id: "workspace-demo".into(),
+                    parent_id: None,
+                    title: title.into(),
+                    objective: "Check task-scoped Agent configuration".into(),
+                    kind: TaskKind::Exploration,
+                    owner_agent_id: None,
+                    success_conditions: Vec::new(),
+                    required_artifacts: Vec::new(),
+                    risk_level: "normal".into(),
+                    auto_complete_allowed: false,
+                    workspace_mode: "read_only".into(),
+                    worktree_enabled: false,
+                    actor_id: "user".into(),
+                })
+                .unwrap()
+        };
+        let first_task = make_task(&mut store, "First channel");
+        let second_task = make_task(&mut store, "Second channel");
+        let task_scoped = store
+            .create_task_agent(
+                "workspace-demo",
+                &first_task.id,
+                "专项审查",
+                "只在第一频道出现的角色",
+                "核对本任务中的特殊风险",
+                "user",
+            )
+            .unwrap();
+        assert!(store
+            .list_agents_for_task("workspace-demo", &first_task.id)
+            .unwrap()
+            .iter()
+            .any(|agent| agent.id == task_scoped.id));
+        assert!(!store
+            .list_agents_for_task("workspace-demo", &second_task.id)
+            .unwrap()
+            .iter()
+            .any(|agent| agent.id == task_scoped.id));
+        assert!(store
+            .resolve_task_agent("workspace-demo", &second_task.id, &task_scoped.id)
+            .is_err());
+        assert!(store
+            .create_chat_message(
+                "workspace-demo",
+                &second_task.id,
+                "user",
+                None,
+                MessageType::Progress,
+                "This role does not belong to this task",
+                None,
+                "normal",
+                None,
+                std::slice::from_ref(&task_scoped.id),
+                None,
+                json!({}),
+            )
+            .is_err());
+        let developer = store
+            .list_agents("workspace-demo")
+            .unwrap()
+            .into_iter()
+            .find(|agent| agent.role == "开发")
+            .unwrap();
+        store
+            .save_task_agent_profile(
+                "workspace-demo",
+                &first_task.id,
+                &developer.id,
+                "发布",
+                "当前频道发布角色",
+                "只检查当前频道的发布准备",
+                Some(&custom_template.id),
+                "user",
+            )
+            .unwrap();
+
+        let first = store
+            .resolve_task_agent("workspace-demo", &first_task.id, &developer.id)
+            .unwrap();
+        let second = store
+            .resolve_task_agent("workspace-demo", &second_task.id, &developer.id)
+            .unwrap();
+        assert_eq!(first.role, "发布");
+        assert_eq!(first.name, "当前频道发布角色");
+        assert_eq!(second.role, "开发");
+        assert_eq!(second.name, "开发 Agent");
+        assert_eq!(
+            store
+                .list_task_agent_profiles("workspace-demo", &first_task.id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .list_task_agent_profiles("workspace-demo", &second_task.id)
+            .unwrap()
+            .is_empty());
+
+        store
+            .delete_agent_template("workspace-demo", &custom_template.id, "user")
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_task_agent("workspace-demo", &first_task.id, &developer.id)
+                .unwrap()
+                .role,
+            "发布"
+        );
+        assert_eq!(
+            store
+                .task_agent_artifact_type("workspace-demo", &first_task.id, &developer.id)
+                .unwrap(),
+            "release"
+        );
+        assert_eq!(
+            store
+                .task_agent_artifact_type("workspace-demo", &second_task.id, &developer.id)
+                .unwrap(),
+            "code_change"
+        );
+        store
+            .clear_task_agent_profile("workspace-demo", &first_task.id, &developer.id, "user")
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_task_agent("workspace-demo", &first_task.id, &developer.id)
+                .unwrap()
+                .role,
+            "开发"
+        );
+    }
+
+    #[test]
+    fn task_agent_membership_carries_into_child_tasks_but_not_siblings() {
+        let mut store = store();
+        let make_task = |store: &mut CollaborationStore,
+                         parent_id: Option<String>,
+                         owner_agent_id: Option<String>,
+                         title: &str| {
+            store
+                .create_task(TaskCreateInput {
+                    workspace_id: "workspace-demo".into(),
+                    parent_id,
+                    title: title.into(),
+                    objective: "Verify inherited room membership".into(),
+                    kind: TaskKind::Exploration,
+                    owner_agent_id,
+                    success_conditions: Vec::new(),
+                    required_artifacts: Vec::new(),
+                    risk_level: "normal".into(),
+                    auto_complete_allowed: false,
+                    workspace_mode: "read_only".into(),
+                    worktree_enabled: false,
+                    actor_id: "user".into(),
+                })
+                .unwrap()
+        };
+        let parent = make_task(&mut store, None, None, "Parent room");
+        let child_agent = store
+            .create_task_agent(
+                "workspace-demo",
+                &parent.id,
+                "开发",
+                "协作开发 Agent",
+                "实现子任务并回传结果",
+                "user",
+            )
+            .unwrap();
+        let child = make_task(
+            &mut store,
+            Some(parent.id.clone()),
+            Some(child_agent.id.clone()),
+            "Child work",
+        );
+        let grandchild = make_task(
+            &mut store,
+            Some(child.id.clone()),
+            Some(child_agent.id.clone()),
+            "Nested work",
+        );
+        let sibling = make_task(&mut store, None, None, "Independent room");
+
+        assert!(store
+            .list_agents_for_task("workspace-demo", &child.id)
+            .unwrap()
+            .iter()
+            .any(|agent| agent.id == child_agent.id));
+        assert_eq!(
+            store
+                .recommend_task_agent("workspace-demo", &child.id)
+                .unwrap()
+                .unwrap()
+                .id,
+            child_agent.id
+        );
+        assert_eq!(
+            store
+                .resolve_task_agent("workspace-demo", &grandchild.id, &child_agent.id)
+                .unwrap()
+                .role,
+            "开发"
+        );
+        assert!(!store
+            .list_agents_for_task("workspace-demo", &sibling.id)
+            .unwrap()
+            .iter()
+            .any(|agent| agent.id == child_agent.id));
+        assert!(store
+            .resolve_task_agent("workspace-demo", &sibling.id, &child_agent.id)
+            .is_err());
+        assert!(store
+            .create_chat_message(
+                "workspace-demo",
+                &child.id,
+                &child_agent.id,
+                None,
+                MessageType::Progress,
+                "子任务收到后开始处理",
+                None,
+                "normal",
+                None,
+                &[],
+                None,
+                json!({}),
+            )
+            .is_ok());
+        assert!(store
+            .start_run(
+                "workspace-demo",
+                &child.id,
+                &child_agent.id,
+                json!({}),
+                "user"
+            )
+            .is_ok());
     }
 
     #[test]

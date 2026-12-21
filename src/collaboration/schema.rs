@@ -1,7 +1,7 @@
 use rusqlite::{params, Connection, Result};
 use serde_json::{json, Value};
 
-pub const CURRENT_VERSION: i64 = 10;
+pub const CURRENT_VERSION: i64 = 13;
 
 pub fn migrate(connection: &Connection) -> Result<()> {
     connection.execute_batch(
@@ -379,6 +379,72 @@ pub fn migrate(connection: &Connection) -> Result<()> {
              CREATE INDEX IF NOT EXISTS budget_authorizations_available
                ON budget_authorizations(workspace_id, task_id, agent_id, metric, consumed_at);
              UPDATE schema_meta SET value = '10' WHERE key = 'version';",
+            )
+        })?;
+    }
+    if version < 11 {
+        migration_transaction(connection, || {
+            if !has_column(connection, "messages", "session_thread_id")? {
+                connection
+                    .execute_batch("ALTER TABLE messages ADD COLUMN session_thread_id TEXT;")?;
+            }
+            connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS message_mentions (
+                   message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                   status TEXT NOT NULL DEFAULT 'open',
+                   PRIMARY KEY(message_id, agent_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS message_mentions_agent_status
+                   ON message_mentions(agent_id, status, message_id);
+                 UPDATE schema_meta SET value = '11' WHERE key = 'version';",
+            )
+        })?;
+    }
+    if version < 12 {
+        migration_transaction(connection, || {
+            connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_templates (
+                   id TEXT PRIMARY KEY NOT NULL,
+                   workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                   role TEXT NOT NULL,
+                   name TEXT NOT NULL,
+                   capability TEXT NOT NULL DEFAULT '',
+                   is_builtin INTEGER NOT NULL DEFAULT 0,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS agent_templates_workspace
+                   ON agent_templates(workspace_id, is_builtin DESC, role, name);
+                 CREATE TABLE IF NOT EXISTS task_agent_profiles (
+                   workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                   role TEXT NOT NULL,
+                   name TEXT NOT NULL,
+                   capability TEXT NOT NULL DEFAULT '',
+                   template_id TEXT REFERENCES agent_templates(id) ON DELETE SET NULL,
+                   updated_at TEXT NOT NULL,
+                   PRIMARY KEY(workspace_id, task_id, agent_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS task_agent_profiles_task
+                   ON task_agent_profiles(workspace_id, task_id, agent_id);
+                 UPDATE schema_meta SET value = '12' WHERE key = 'version';",
+            )
+        })?;
+    }
+    if version < 13 {
+        migration_transaction(connection, || {
+            if !has_column(connection, "agents", "scope_task_id")? {
+                connection.execute_batch(
+                    "ALTER TABLE agents ADD COLUMN scope_task_id TEXT
+                     REFERENCES tasks(id) ON DELETE CASCADE;",
+                )?;
+            }
+            connection.execute_batch(
+                "CREATE INDEX IF NOT EXISTS agents_task_scope
+                   ON agents(workspace_id, scope_task_id, status);
+                 UPDATE schema_meta SET value = '13' WHERE key = 'version';",
             )
         })?;
     }

@@ -41,7 +41,7 @@ final class CollaborationAgentAdapter {
                                                        collaborationFileWriteMode: fileWriteMode,
                                                        collaborationContext: (workspaceID, task.id,
                                                                               agent?.id ?? "system", runID),
-                                                       resumeThreadID: nil) else {
+                                                       resumeThreadID: resumeThreadID) else {
             throw CollaborationAgentAdapterError.cannotOpenSession
         }
         workspace.prepareBackgroundAgent(slot)
@@ -63,7 +63,7 @@ final class CollaborationAgentAdapter {
             ? "无"
             : task.requiredArtifacts.joined(separator: "、")
         let deliveryInstruction = task.kind == .formal
-            ? "为每一种必需产物类型提交对应内容和证据。提交后从协作快照选择不同 Agent，使用 send_collaboration_message 将产物 ID、版本和预期检查发给对方，并等待对方使用 respond_collaboration_message 回复。评审者使用 review_collaboration_artifact 写入独立评审结果。若收到返修意见，先用 read_collaboration_artifact 核对指定版本，然后在原任务和原产物上调用 revise_collaboration_artifact 创建新版本，保留评审意见要求的证据。不要把同一份内容冒充成多种产物，也不要自行评审自己提交的产物。"
+            ? "为每一种必需产物类型提交对应内容和证据。提交后从协作快照选择不同 Agent，使用 send_collaboration_message 将产物 ID、版本和预期检查发给对方，并等待对方使用 respond_collaboration_message 回复。send_collaboration_message 也可在 mentionedAgentIds 中一次 @ 多个角色，用 replyToId 引用频道消息。评审者使用 review_collaboration_artifact 写入独立评审结果。若收到返修意见，先用 read_collaboration_artifact 核对指定版本，然后在原任务和原产物上调用 revise_collaboration_artifact 创建新版本，保留评审意见要求的证据。不要把同一份内容冒充成多种产物，也不要自行评审自己提交的产物。"
             : "探索结果会保存在本次运行记录中，可以不创建正式产物。"
         let recoveryInstruction: String
         if let resumeThreadID {
@@ -215,17 +215,6 @@ final class CollaborationAgentAdapter {
         return total.isFinite && total >= 0 ? total : nil
     }
 
-    func artifactType(for role: String) -> String {
-        switch role.localizedLowercase {
-        case let value where value.contains("产品"): return "requirement"
-        case let value where value.contains("架构"): return "architecture"
-        case let value where value.contains("测试"): return "test_report"
-        case let value where value.contains("安全"): return "security_report"
-        case let value where value.contains("发布"): return "release"
-        case let value where value.contains("研究"): return "research"
-        default: return "code_change"
-        }
-    }
 }
 
 final class CollaborationStartContinuationGate: @unchecked Sendable {

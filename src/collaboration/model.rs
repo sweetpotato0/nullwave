@@ -188,12 +188,39 @@ pub struct Task {
 pub struct Agent {
     pub id: String,
     pub workspace_id: String,
+    pub scope_task_id: Option<String>,
     pub role: String,
     pub name: String,
     pub capability: String,
     pub status: String,
     pub policy_json: serde_json::Value,
     pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTemplate {
+    pub id: String,
+    pub workspace_id: String,
+    pub role: String,
+    pub name: String,
+    pub capability: String,
+    pub is_builtin: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskAgentProfile {
+    pub workspace_id: String,
+    pub task_id: String,
+    pub agent_id: String,
+    pub role: String,
+    pub name: String,
+    pub capability: String,
+    pub template_id: Option<String>,
+    pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -212,6 +239,7 @@ pub struct Message {
     pub priority: String,
     pub due_at: Option<String>,
     pub evidence_json: serde_json::Value,
+    pub session_thread_id: Option<String>,
     pub created_at: String,
 }
 

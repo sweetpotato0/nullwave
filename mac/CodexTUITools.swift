@@ -105,12 +105,14 @@ final class CodexTUIToolRuntime {
         ],
         [
             "type": "function", "name": "send_collaboration_message",
-            "description": "Send a structured request, proposal, review, challenge, blocker, handoff, progress, decision, evidence or completion message to another role.",
+            "description": "Send a structured message to a role or to the collaboration channel. Use mentionedAgentIds to @ one or more Agents, and replyToId to quote a prior channel message.",
             "inputSchema": [
                 "type": "object", "additionalProperties": false,
                 "properties": [
                     "taskId": ["type": "string", "minLength": 1, "maxLength": 128],
                     "recipientId": ["type": "string", "maxLength": 128],
+                    "mentionedAgentIds": ["type": "array", "items": ["type": "string", "maxLength": 128]],
+                    "replyToId": ["type": "string", "maxLength": 128],
                     "messageType": ["type": "string", "enum": ["request", "proposal", "review", "challenge", "blocker", "handoff", "progress", "decision", "evidence", "completion"]],
                     "content": ["type": "string", "minLength": 1, "maxLength": 262144],
                     "expectedAction": ["type": "string", "maxLength": 4096],

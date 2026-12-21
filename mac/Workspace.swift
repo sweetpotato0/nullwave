@@ -16,6 +16,7 @@ struct WorkspaceSlot: Identifiable {
     var claude: ClaudeSession? = nil
     var isCodexTUI = false
     var customTitle: String? = nil
+    var isCollaborationAgent = false
     var scheduledTaskID: UUID? = nil
     fileprivate var createdThreadID: String? = nil
     var tool: WorkbenchTool { claude != nil ? .claude : (terminal?.tool ?? .codex) }
@@ -134,6 +135,7 @@ final class Workspace: ObservableObject {
     private var movedThreadIDs: Set<String> = []
     private var pendingArchivedThreadRestore: Set<String> = []
     private var archivedTerminals: [SavedTerminal] = []
+    private var collaborationThreadIDs: Set<String> = []
     private var historyStamp: CodexHistoryStamp?
     private var requestedStamp: CodexHistoryStamp?
     private var isCurrentProject = true
@@ -228,17 +230,21 @@ final class Workspace: ObservableObject {
     }
     var sidebarEntriesAreLoading: Bool { historyIndex == nil && sidebarLoadError == nil }
     var sidebarSelectedID: String? { selectedSlot?.sidebarID ?? pendingRestore?.selectedThread }
+    private var hiddenCollaborationThreadIDs: Set<String> {
+        collaborationThreadIDs.union(slots.filter(\.isCollaborationAgent).compactMap(\.nativeID))
+    }
 
     /// A nil list keeps a cold launch from presenting a terminal-only subset.
     var sidebarEntries: [SidebarEntry]? {
         guard historyIndex != nil || sidebarLoadError != nil || !assignedThreads.isEmpty else { return nil }
-        let live = Dictionary(slots.map { ($0.orderID, $0) }, uniquingKeysWith: { first, _ in first })
+        let live = Dictionary(slots.filter { !$0.isCollaborationAgent }.map { ($0.orderID, $0) }, uniquingKeysWith: { first, _ in first })
         var terminalThreadIDs = Set(slots.compactMap { slot -> String? in
             guard slot.terminal?.tool == .codex else { return nil }
             return slot.terminal?.codexSessionID
         })
         terminalThreadIDs.formUnion(archivedTerminals.compactMap(\.codexSessionID))
         return sidebarOrder.compactMap { id in
+            guard !hiddenCollaborationThreadIDs.contains(id) else { return nil }
             guard !movedThreadIDs.contains(id) else { return nil }
             if let slot = live[id] { return .live(slot) }
             guard !terminalThreadIDs.contains(id) else { return nil }
@@ -258,7 +264,8 @@ final class Workspace: ObservableObject {
                 && !live.contains($0) && !dismissedThreads.contains($0)
         }
         var known = Set(sidebarOrder)
-        for row in rows where !movedThreadIDs.contains(row.id) && known.insert(row.id).inserted {
+        for row in rows where !hiddenCollaborationThreadIDs.contains(row.id)
+            && !movedThreadIDs.contains(row.id) && known.insert(row.id).inserted {
             sidebarOrder.append(row.id)
         }
         historyIndex = rows
@@ -270,8 +277,18 @@ final class Workspace: ObservableObject {
     }
 
     private func addSlot(_ slot: WorkspaceSlot) {
-        if !sidebarOrder.contains(slot.orderID) { sidebarOrder.append(slot.orderID) }
+        if !slot.isCollaborationAgent, !sidebarOrder.contains(slot.orderID) { sidebarOrder.append(slot.orderID) }
         slots.append(slot)
+    }
+
+    private func markCollaborationSession(_ id: UUID) {
+        guard let index = slots.firstIndex(where: { $0.id == id }) else { return }
+        slots[index].isCollaborationAgent = true
+        if let threadID = slots[index].nativeID { collaborationThreadIDs.insert(threadID) }
+        let sidebarID = slots[index].sidebarID
+        let orderID = slots[index].orderID
+        sidebarOrder.removeAll { $0 == sidebarID || $0 == orderID }
+        objectWillChange.send()
     }
 
     func reorderSidebarEntry(_ entryID: String, relativeTo targetID: String, before: Bool) {
@@ -392,18 +409,21 @@ final class Workspace: ObservableObject {
 
     var savedProject: SavedProject? {
         guard let projectURL else { return nil }
+        let hiddenCollaborationIDs = hiddenCollaborationThreadIDs
         // During reconnection the native history RPC may still be outstanding.
         // Preserve its known IDs, including the previous selection, until it arrives.
-        var ids = pendingRestore?.threads ?? []
+        var ids = (pendingRestore?.threads ?? []).filter { !hiddenCollaborationIDs.contains($0) }
         var seen = Set(ids)
-        for id in slots.compactMap(\.nativeID) where seen.insert(id).inserted { ids.append(id) }
+        for slot in slots where !slot.isCollaborationAgent {
+            if let id = slot.nativeID, seen.insert(id).inserted { ids.append(id) }
+        }
         let selected: String?
-        if let slot = selectedSlot {
+        if let slot = selectedSlot, !slot.isCollaborationAgent {
             selected = slot.nativeID ?? previousNativeSelection ?? pendingRestore?.selectedThread
         } else {
             selected = pendingRestore?.selectedThread
         }
-        let terminals = slots.compactMap { slot -> SavedTerminal? in
+        let terminals = slots.filter { !$0.isCollaborationAgent }.compactMap { slot -> SavedTerminal? in
             guard !slot.isNativeCodex else { return nil }
             return SavedTerminal(id: slot.id, tool: slot.tool, name: slot.customTitle, sessionID: slot.claude?.sessionID,
                                  presentation: slot.claude != nil ? .transcript : .console,
@@ -411,25 +431,39 @@ final class Workspace: ObservableObject {
                                  antigravitySessionID: slot.terminal?.antigravitySessionID,
                                  kimiSessionID: slot.terminal?.kimiSessionID)
         }
-        let order = slots.compactMap { $0.isNativeCodex ? $0.nativeID : $0.id.uuidString }
+        let order = slots.filter { !$0.isCollaborationAgent }.compactMap { $0.isNativeCodex ? $0.nativeID : $0.id.uuidString }
         return SavedProject(path: projectURL.path, threads: ids,
-                            selectedThread: selectedSlot?.isNativeCodex == true ? selected.flatMap { ids.contains($0) ? $0 : nil } : (selectedSlot == nil ? pendingRestore?.selectedThread : nil),
+                            selectedThread: selectedSlot?.isNativeCodex == true && selectedSlot?.isCollaborationAgent == false
+                                ? selected.flatMap { ids.contains($0) ? $0 : nil }
+                                : (selectedSlot == nil ? pendingRestore?.selectedThread : nil),
                             terminals: terminals.isEmpty ? nil : terminals,
-                            selectedTerminal: selectedSlot.flatMap { $0.isNativeCodex ? nil : $0.id },
-                            tabOrder: pendingRestore?.tabOrder ?? order,
-                            sidebarOrder: sidebarOrder,
-                            historyIndex: historyIndex,
+                            selectedTerminal: selectedSlot.flatMap { $0.isNativeCodex || $0.isCollaborationAgent ? nil : $0.id },
+                            tabOrder: pendingRestore?.tabOrder?.filter { !hiddenCollaborationIDs.contains($0) } ?? order,
+                            sidebarOrder: sidebarOrder.filter { !hiddenCollaborationIDs.contains($0) },
+                            historyIndex: historyIndex?.filter { !hiddenCollaborationIDs.contains($0.id) },
                             historyHome: CodexHistoryStamp.home.path, historyStamp: historyStamp,
                             assignedThreads: assignedThreads.isEmpty ? nil : assignedThreads.values.sorted { $0.id < $1.id },
                             movedThreadIDs: movedThreadIDs.isEmpty ? nil : movedThreadIDs.sorted(),
                             dismissedThreads: dismissedThreads.isEmpty ? nil : dismissedThreads.sorted(),
                             archivedThreads: archivedThreads.isEmpty ? nil : archivedThreads.sorted(),
                             archivedSessionEntries: archivedSessionEntries.values.sorted { $0.id < $1.id },
-                            archivedTerminals: archivedTerminals.isEmpty ? nil : archivedTerminals)
+                            archivedTerminals: archivedTerminals.isEmpty ? nil : archivedTerminals,
+                            collaborationThreadIDs: hiddenCollaborationIDs.isEmpty ? nil : hiddenCollaborationIDs.sorted())
     }
 
     func prepareRestoration(_ saved: SavedProject, stamp: CodexHistoryStamp?) {
         guard projectURL?.path == URL(fileURLWithPath: saved.path).standardizedFileURL.resolvingSymlinksInPath().path else { return }
+        var saved = saved
+        let collaborationIDs = Set(saved.collaborationThreadIDs ?? [])
+        if !collaborationIDs.isEmpty {
+            saved.threads.removeAll { collaborationIDs.contains($0) }
+            saved.tabOrder?.removeAll { collaborationIDs.contains($0) }
+            saved.sidebarOrder?.removeAll { collaborationIDs.contains($0) }
+            saved.historyIndex?.removeAll { collaborationIDs.contains($0.id) }
+            if let selected = saved.selectedThread, collaborationIDs.contains(selected) {
+                saved.selectedThread = nil
+            }
+        }
         dismissedThreads = Set(saved.dismissedThreads ?? [])
         archivedThreads = Set(saved.archivedThreads ?? [])
         assignedThreads = Dictionary((saved.assignedThreads ?? []).map { ($0.id, $0) },
@@ -438,13 +472,16 @@ final class Workspace: ObservableObject {
         archivedSessionEntries = Dictionary((saved.archivedSessionEntries ?? []).map { ($0.id, $0) },
                                             uniquingKeysWith: { _, newest in newest })
         archivedTerminals = saved.archivedTerminals ?? []
+        collaborationThreadIDs = Set(saved.collaborationThreadIDs ?? [])
         let localTools = (saved.terminals ?? []).map { $0.id.uuidString }
         var legacyOrder = saved.tabOrder ?? (localTools + saved.threads)
         if saved.sidebarOrder == nil, saved.historyHome == CodexHistoryStamp.home.path {
             legacyOrder += (saved.historyIndex ?? []).map(\.id)
         }
         var known = Set<String>()
-        sidebarOrder = (saved.sidebarOrder ?? legacyOrder).filter { known.insert($0).inserted }
+        sidebarOrder = (saved.sidebarOrder ?? legacyOrder).filter {
+            !collaborationThreadIDs.contains($0) && known.insert($0).inserted
+        }
         let codexTerminals = (saved.terminals ?? []).filter { $0.tool == .codex }
         for spec in (saved.terminals ?? []).filter({ !archivedTerminals.contains($0) }) where !slots.contains(where: { $0.id == spec.id }) {
             if spec.tool == .claude, spec.presentation != .console, let id = spec.sessionID, UUID(uuidString: id) != nil {
@@ -540,6 +577,7 @@ final class Workspace: ObservableObject {
         historyIndex = nil
         historyByID = [:]
         sidebarOrder = []
+        collaborationThreadIDs = []
         dismissedThreads = []
         previousNativeSelection = nil
         browser.openProject(next)
@@ -588,6 +626,7 @@ final class Workspace: ObservableObject {
                 existing.session.collaborationWorkspaceMode = collaborationWorkspaceMode
                 existing.session.collaborationFileWriteMode = collaborationFileWriteMode
                 existing.session.collaborationContext = collaborationContext
+                if collaborationContext != nil { markCollaborationSession(existing.id) }
                 return existing
             }
             let session = Session()
@@ -597,7 +636,11 @@ final class Workspace: ObservableObject {
             let target = resumeThreadID.map {
                 SessionThread(id: $0, title: "任务协作室 Agent", updatedAt: nil, cwd: workingDirectory.path)
             }
-            return openSlot(target: target, using: session, select: false, projectOverride: workingDirectory)
+            let slot = openSlot(target: target, using: session, select: false,
+                                projectOverride: workingDirectory,
+                                collaborationAgent: collaborationContext != nil)
+            if collaborationContext != nil, let slot { markCollaborationSession(slot.id) }
+            return slot
         case .claude:
             guard let projectURL else { return nil }
             let session = ClaudeSession(projectURL: projectURL)
@@ -1129,20 +1172,24 @@ final class Workspace: ObservableObject {
     }
 
     @discardableResult
-    private func openSlot(target: SessionThread?, select: Bool = true) -> WorkspaceSlot? {
-        openSlot(target: target, using: Session(), select: select)
+    private func openSlot(target: SessionThread?, select: Bool = true,
+                          collaborationAgent: Bool = false) -> WorkspaceSlot? {
+        openSlot(target: target, using: Session(), select: select,
+                 collaborationAgent: collaborationAgent)
     }
 
     @discardableResult
     private func openSlot(target: SessionThread?, using client: Session, select: Bool = true,
-                          projectOverride: URL? = nil) -> WorkspaceSlot? {
+                          projectOverride: URL? = nil, collaborationAgent: Bool = false) -> WorkspaceSlot? {
         guard let projectURL else { return nil }
         let workingProject = projectOverride?.standardizedFileURL.resolvingSymlinksInPath() ?? projectURL
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: workingProject.path, isDirectory: &isDirectory),
               isDirectory.boolValue else { return nil }
         sequence += 1
-        let slot = WorkspaceSlot(id: UUID(), session: client, target: target, sequence: sequence)
+        var slot = WorkspaceSlot(id: UUID(), session: client, target: target, sequence: sequence)
+        slot.isCollaborationAgent = collaborationAgent
+        if collaborationAgent, let threadID = target?.id { collaborationThreadIDs.insert(threadID) }
         addSlot(slot)
         client.onOpenCodexTUI = { [weak self, weak client] command in
             guard let self, let client, self.selectedSlot?.session === client else { return }
@@ -1152,12 +1199,23 @@ final class Workspace: ObservableObject {
             let slotID = slot.id
             client.threadDidStart = { [weak self] id in
                 guard let self else { return }
-                // A closed row still owns its position until thread/start returns.
-                self.sidebarOrder.removeAll { $0 == id }
-                if let position = self.sidebarOrder.firstIndex(of: slotID.uuidString) { self.sidebarOrder[position] = id }
+                let collaborationAgent = self.slots.first(where: { $0.id == slotID })?.isCollaborationAgent
+                    ?? self.retiringSlots[slotID]?.isCollaborationAgent
+                    ?? false
+                if collaborationAgent {
+                    self.collaborationThreadIDs.insert(id)
+                } else {
+                    // A closed row still owns its position until thread/start returns.
+                    self.sidebarOrder.removeAll { $0 == id }
+                    if let position = self.sidebarOrder.firstIndex(of: slotID.uuidString) {
+                        self.sidebarOrder[position] = id
+                    }
+                }
                 if self.retiringSlots[slotID] != nil {
                     self.retiringSlots[slotID]?.createdThreadID = id
-                    if !self.slots.contains(where: { $0.nativeID == id }) { self.dismissThread(id) }
+                    if !collaborationAgent, !self.slots.contains(where: { $0.nativeID == id }) {
+                        self.dismissThread(id)
+                    }
                     return
                 }
                 guard let index = self.slots.firstIndex(where: { $0.id == slotID }) else { return }
@@ -1201,6 +1259,39 @@ final class Workspace: ObservableObject {
            let target = slot.target, let projectURL {
             slot.session.openProject(projectURL, destination: .resume(target))
         }
+    }
+
+    func openCollaborationSession(threadID: String, workingDirectory: String? = nil) {
+        guard !threadID.isEmpty else { return }
+        collaborationThreadIDs.insert(threadID)
+        if let index = slots.firstIndex(where: { $0.nativeID == threadID }) {
+            slots[index].isCollaborationAgent = true
+            let slotID = slots[index].id
+            let sidebarID = slots[index].sidebarID
+            sidebarOrder.removeAll { $0 == threadID || $0 == sidebarID }
+            selectSlot(slotID)
+            objectWillChange.send()
+            return
+        }
+        guard let projectURL else { return }
+        let directory = workingDirectory.flatMap { raw -> URL? in
+            let candidate = URL(fileURLWithPath: raw).standardizedFileURL.resolvingSymlinksInPath()
+            let projectRoot = projectURL.standardizedFileURL.resolvingSymlinksInPath()
+            let managedRoot = AppDataDirectory.activeDirectory
+                .appendingPathComponent("collaboration-worktrees", isDirectory: true)
+                .standardizedFileURL.resolvingSymlinksInPath()
+            let roots = [projectRoot.path, managedRoot.path]
+            guard roots.contains(where: { root in
+                candidate.path == root || candidate.path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+            })
+            else { return nil }
+            return candidate
+        }
+        let target = assignedThreads[threadID] ?? historyByID[threadID]
+            ?? SessionThread(id: threadID, title: "任务协作室 Agent", updatedAt: nil,
+                             cwd: directory?.path ?? projectURL.path)
+        _ = openSlot(target: target, using: Session(), select: true,
+                     projectOverride: directory, collaborationAgent: true)
     }
 
     private func dismissThread(_ id: String) {

@@ -71,6 +71,7 @@ struct CollaborationTask: Codable, Identifiable, Hashable {
 struct CollaborationAgent: Codable, Identifiable, Hashable {
     let id: String
     let workspaceID: String
+    let scopeTaskID: String?
     let role: String
     let name: String
     let capability: String
@@ -79,8 +80,41 @@ struct CollaborationAgent: Codable, Identifiable, Hashable {
     let createdAt: String
 
     enum CodingKeys: String, CodingKey {
-        case id, workspaceID = "workspaceId", role, name, capability, status
+        case id, workspaceID = "workspaceId", scopeTaskID = "scopeTaskId", role, name, capability, status
         case policy = "policyJson", createdAt
+    }
+}
+
+struct CollaborationAgentTemplate: Codable, Identifiable, Hashable {
+    let id: String
+    let workspaceID: String
+    let role: String
+    let name: String
+    let capability: String
+    let isBuiltin: Bool
+    let createdAt: String
+    let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, workspaceID = "workspaceId", role, name, capability, isBuiltin, createdAt, updatedAt
+    }
+}
+
+struct CollaborationAgentProfile: Codable, Identifiable, Hashable {
+    let workspaceID: String
+    let taskID: String
+    let agentID: String
+    let role: String
+    let name: String
+    let capability: String
+    let templateID: String?
+    let updatedAt: String
+
+    var id: String { agentID }
+
+    enum CodingKeys: String, CodingKey {
+        case workspaceID = "workspaceId", taskID = "taskId", agentID = "agentId"
+        case role, name, capability, templateID = "templateId", updatedAt
     }
 }
 
@@ -88,6 +122,7 @@ struct CollaborationMessage: Codable, Identifiable, Hashable {
     let id: String
     let taskID: String
     let replyToID: String?
+    let sessionThreadID: String?
     let senderID: String
     let recipientID: String?
     let messageType: String
@@ -98,9 +133,11 @@ struct CollaborationMessage: Codable, Identifiable, Hashable {
     let dueAt: String?
     let evidence: JSONValue
     let createdAt: String
+    let mentionedAgentIDs: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case id, taskID = "taskId", replyToID = "replyToId", senderID = "senderId"
+        case id, taskID = "taskId", replyToID = "replyToId", sessionThreadID = "sessionThreadId"
+        case mentionedAgentIDs = "mentionedAgentIds", senderID = "senderId"
         case recipientID = "recipientId", messageType, status, content, expectedAction
         case priority, dueAt, evidence, createdAt
     }
@@ -197,6 +234,8 @@ struct CollaborationSnapshot {
     var workspace: CollaborationWorkspace?
     var tasks: [CollaborationTask] = []
     var agents: [CollaborationAgent] = []
+    var agentTemplates: [CollaborationAgentTemplate] = []
+    var taskAgentProfiles: [CollaborationAgentProfile] = []
     var relations: [JSONValue] = []
     var messages: [JSONValue] = []
     var artifacts: [JSONValue] = []
