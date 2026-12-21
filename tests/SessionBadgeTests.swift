@@ -42,6 +42,44 @@ import SwiftUI
         precondition(tracker.estimated, "Text-only sources must be marked as estimated")
     }
 
+    private static func verifyTranscriptTokens() async {
+        let index = TranscriptTokenIndex()
+        var rows = [SessionMessage(id: "1", role: "user", text: "ab"),
+                    SessionMessage(id: "2", role: "assistant", text: "cd")]
+        await index.refresh(rows)
+        precondition(index.total == 2, "Round each message independently")
+        let revision = index.revision
+        for delta in ["e", "f", "中\u{200b}", "🌊\u{0}", " e\u{301}"] {
+            rows[1].text += delta
+            index.invalidate(from: 1, delta: delta)
+            let reference = rows.reduce(0) { sum, message in
+                let estimate = message.text.unicodeScalars.reduce(0.0) { count, scalar in
+                    count + (CharacterSet.whitespacesAndNewlines.contains(scalar) ? 0 : scalar.isASCII ? 0.25 : 1)
+                }
+                return sum + Int(estimate.rounded())
+            }
+            precondition(index.total == reference && index.revision == revision, "Count only the new delta")
+        }
+        rows[1].text = "a"
+        index.invalidate(from: 1)
+        await index.refresh(rows)
+        precondition(index.total == 1)
+        rows.removeLast()
+        index.invalidate(from: 1)
+        await index.refresh(rows)
+        precondition(index.total == 1)
+        index.invalidate(from: 0)
+        let cancelled = Task { await index.refresh(rows) }
+        cancelled.cancel()
+        await cancelled.value
+        precondition(index.total == nil, "A cancelled snapshot cannot publish")
+        await index.refresh([])
+        precondition(index.total == 0)
+        let reported = SessionBadgeMetrics(total: 50).withTokenFallback(1)
+        precondition(reported.total == 50 && !reported.totalIsEstimated)
+        print("PASS Rust token estimates, streamed fractions, replacement, cancellation and reported usage")
+    }
+
     nonisolated private static func serveCodex() throws {
         typealias Packet = [String: Any]
         let project = CommandLine.arguments.last!
@@ -388,6 +426,7 @@ import SwiftUI
         Task { @MainActor in
             do {
                 let stage = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+                await verifyTranscriptTokens()
                 try TerminalBadgeTests.isolateLaunchers(in: stage)
                 try await DashboardIndexBadgeTests.run(in: stage)
                 try await SessionAnimationTests.run()

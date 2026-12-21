@@ -384,95 +384,61 @@ private struct CodexTUISwitchControl: View {
     }
 }
 
-private struct LiveTerminal: View {
+private struct TranscriptTail: Equatable {
+    let id: String
+    let length: Int
+    let webPreviews: [URL]
+
+    init(_ message: SessionMessage) {
+        id = message.id
+        length = message.text.utf8.count
+        webPreviews = message.webPreviews
+    }
+}
+
+struct TranscriptViewport<Rows: RandomAccessCollection, Placeholder: View>: View where Rows.Element == TranscriptRow {
+    let rows: Rows
+    let reconnect: CodexReconnectStatus?
+    let error: String?
+    @Binding var follow: Bool
+    var horizontalInset: CGFloat = 20
+    var topInset: CGFloat = 18
+    @ViewBuilder var placeholder: () -> Placeholder
+    @State private var expandedGroups = Set<String>()
     @Environment(\.nativeTerminalType) private var typography
     private var pointSize: CGFloat { typography.pointSize }
-    @ObservedObject var session: Session
-    @Binding var draft: String
-    let onNew: () -> Void
-    let canOpenThread: Bool
-    @State private var follow = true
-    @State private var isAtLatest = true
-    @State private var showPrompts = false
-    @State private var showWarnings = false
-    @State private var warningIndex = 0
-    @State private var pendingSubmit: String?
-    @State private var submitInFlight = false
-    @StateObject private var skillCompletion = TerminalSkillCompletion()
-    @Environment(\.isEnabled) private var enabled
+
+    private var last: SessionMessage? {
+        switch rows.last {
+        case .message(let message): return message
+        case .work(let messages): return messages.last
+        case nil: return nil
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ScrollViewReader { reader in
-                ZStack(alignment: .bottom) {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: max(8, pointSize * 0.60 + typography.lineSpacing(size: pointSize))) {
-                        if session.messages.isEmpty && session.errorMessage == nil && session.isResumingHistory {
-                            HistoryLoadingRow(projectName: session.projectURL?.lastPathComponent)
-                                .accessibilityIdentifier("history-loading-placeholder")
-                        } else if session.messages.isEmpty && session.errorMessage == nil && !session.isReadOnly {
-                            VStack(alignment: .leading, spacing: 12) {
-                                HStack(spacing: 12) {
-                                    SignalDisplay(animate: false).frame(width: 100, height: 61)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text("新建对话").font(.system(size: 22, weight: .semibold))
-                                        Text(session.projectURL?.lastPathComponent ?? "Codex").lineLimit(1)
-                                            .font(NWInk.mono(11)).foregroundStyle(TerminalInk.subtle)
-                                    }
-                                }
-                                ViewThatFits(in: .horizontal) {
-                                    HStack(spacing: 8) { composerHints }
-                                    VStack(alignment: .leading, spacing: 6) { composerHints }
-                                }
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 9)
-                        }
-                        ForEach(session.transcriptRows) { row in
-                            TranscriptRowView(row: row)
-                        }
-                        if let reconnect = session.reconnectStatus {
-                            CodexReconnectRow(status: reconnect)
-                                .id(reconnect.id)
-                                .padding(.horizontal, 10)
-                        } else if let error = session.errorMessage {
-                            TerminalError(message: error).padding(.horizontal, 10)
-                        }
-                        Color.clear.frame(height: 18).id("output-end")
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.top, 18)
-                        .background {
-                            TranscriptScrollObserver { isAtLatest in
-                                self.isAtLatest = isAtLatest
-                                if follow != isAtLatest { follow = isAtLatest }
-                            }.frame(width: 0, height: 0)
-                        }
-                }
-                .onAppear {
-                    guard !session.messages.isEmpty else { return }
-                    scrollToEnd(reader)
-                }
-                .onChange(of: session.messages.last?.id) { _ in
-                    if follow { scrollToEnd(reader) }
-                }
-                .onChange(of: session.messages.last?.text.utf8.count) { _ in
-                    if follow { scrollToEnd(reader, animated: true) }
-                }
-                .onChange(of: session.messages.last?.webPreviews) { _ in
-                    if follow { scrollToEnd(reader) }
-                }
-                .onChange(of: session.reconnectStatus?.id) { id in
-                    guard id != nil, follow else { return }
-                    scrollToEnd(reader)
-                }
-                .onChange(of: typography) { _ in
-                    if follow { scrollToEnd(reader) }
-                }
-                .onChange(of: follow) { enabled in
-                    if enabled { scrollToEnd(reader) }
-                }
-                if !isAtLatest && !session.messages.isEmpty {
+        ScrollViewReader { reader in
+            ZStack(alignment: .bottom) {
+                transcript
+                    .transcriptAnchor(follow: follow) {
+                        if !rows.isEmpty { scrollToEnd(reader) }
+                    }
+                    .onChange(of: last.map(TranscriptTail.init)) { _ in
+                        if follow { scrollToEnd(reader) }
+                    }
+                    .onChange(of: reconnect?.id) { id in
+                        guard id != nil, follow else { return }
+                        scrollToEnd(reader)
+                    }
+                    .onChange(of: typography) { _ in
+                        if follow { scrollToEnd(reader) }
+                    }
+                    .onChange(of: follow) { enabled in
+                        if enabled { scrollToEnd(reader, animated: true) }
+                    }
+                if !follow && !rows.isEmpty {
                     Button {
-                        isAtLatest = true
                         follow = true
-                        scrollToEnd(reader, animated: true)
                     } label: {
                         Label("回到最新", systemImage: "arrow.down")
                             .font(typography.font(size: pointSize * 0.78, weight: .semibold))
@@ -485,6 +451,108 @@ private struct LiveTerminal: View {
                     .padding(.bottom, 14).transition(.move(edge: .bottom).combined(with: .opacity))
                     .accessibilityIdentifier("transcript-return-to-latest")
                 }
+            }
+        }
+    }
+
+    private var transcript: some View {
+        let gap = max(8, pointSize * 0.60 + typography.lineSpacing(size: pointSize))
+        // Lay out the latest row and the end marker outside the estimated history.
+        // A command or prompt may immediately follow a very tall Markdown reply.
+        let tailCount = last?.role == "assistant" ? 1 : 2
+        return ScrollView {
+            VStack(alignment: .leading, spacing: gap) {
+                if rows.isEmpty { placeholder() }
+                if rows.count > tailCount {
+                    LazyVStack(alignment: .leading, spacing: gap) {
+                        ForEach(rows.dropLast(tailCount), content: rowView)
+                    }
+                }
+                ForEach(rows.suffix(tailCount), content: rowView)
+                if let reconnect {
+                    CodexReconnectRow(status: reconnect)
+                        .id(reconnect.id)
+                        .padding(.horizontal, 10)
+                } else if let error {
+                    TerminalError(message: error).padding(.horizontal, 10)
+                }
+                Color.clear.frame(height: 18).id("output-end")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, horizontalInset).padding(.top, topInset)
+            .background {
+                TranscriptScrollObserver(follow: follow) { latest in
+                    if follow != latest { follow = latest }
+                }.frame(width: 0, height: 0)
+            }
+        }
+    }
+
+    // A group can move from the live tail into lazy history as new replies arrive.
+    private func rowView(_ row: TranscriptRow) -> TranscriptRowView {
+        let id = row.id
+        return TranscriptRowView(row: row, expanded: Binding(
+            get: { expandedGroups.contains(id) },
+            set: { if $0 { expandedGroups.insert(id) } else { expandedGroups.remove(id) } }
+        ))
+    }
+
+    private func scrollToEnd(_ reader: ScrollViewProxy, animated: Bool = false) {
+        if animated { withAnimation(.easeOut(duration: 0.22)) { reader.scrollTo("output-end", anchor: .bottom) } }
+        else { reader.scrollTo("output-end", anchor: .bottom) }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func transcriptAnchor(follow: Bool, onAppear: @escaping () -> Void) -> some View {
+        if #available(macOS 15.0, *) {
+            defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(follow ? .bottom : nil, for: .sizeChanges)
+        } else {
+            self.onAppear(perform: onAppear)
+        }
+    }
+}
+
+private struct LiveTerminal: View {
+    @Environment(\.nativeTerminalType) private var typography
+    private var pointSize: CGFloat { typography.pointSize }
+    @ObservedObject var session: Session
+    @Binding var draft: String
+    let onNew: () -> Void
+    let canOpenThread: Bool
+    @State private var follow = true
+    @State private var showPrompts = false
+    @State private var showWarnings = false
+    @State private var warningIndex = 0
+    @State private var pendingSubmit: String?
+    @State private var submitInFlight = false
+    @StateObject private var skillCompletion = TerminalSkillCompletion()
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            TranscriptViewport(rows: session.transcriptRows, reconnect: session.reconnectStatus,
+                               error: session.errorMessage, follow: $follow) {
+                if session.messages.isEmpty && session.errorMessage == nil && session.isResumingHistory {
+                    HistoryLoadingRow(projectName: session.projectURL?.lastPathComponent)
+                        .accessibilityIdentifier("history-loading-placeholder")
+                } else if session.messages.isEmpty && session.errorMessage == nil && !session.isReadOnly {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 12) {
+                            SignalDisplay(animate: false).frame(width: 100, height: 61)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("新建对话").font(.system(size: 22, weight: .semibold))
+                                Text(session.projectURL?.lastPathComponent ?? "Codex").lineLimit(1)
+                                    .font(NWInk.mono(11)).foregroundStyle(TerminalInk.subtle)
+                            }
+                        }
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) { composerHints }
+                            VStack(alignment: .leading, spacing: 6) { composerHints }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 9)
                 }
             }
             if session.phase == .running, let started = session.runningSince, session.reconnectStatus == nil {
@@ -844,15 +912,6 @@ private struct LiveTerminal: View {
         .padding(.horizontal, 14)
     }
 
-    private func scrollToEnd(_ reader: ScrollViewProxy, animated: Bool = false) {
-        if animated { withAnimation(.easeOut(duration: 0.22)) { reader.scrollTo("output-end", anchor: .bottom) } }
-        else { reader.scrollTo("output-end", anchor: .bottom) }
-        DispatchQueue.main.async {
-            if animated { withAnimation(.easeOut(duration: 0.22)) { reader.scrollTo("output-end", anchor: .bottom) } }
-            else { reader.scrollTo("output-end", anchor: .bottom) }
-        }
-    }
-
     private func send() {
         guard !submitInFlight else { return }
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1005,13 +1064,14 @@ private struct WarningReviewPanel: View {
 }
 
 private struct TranscriptScrollObserver: NSViewRepresentable {
+    let follow: Bool
     let changed: (Bool) -> Void
 
     final class ObserverView: NSView {
         var changed: ((Bool) -> Void)?
         private weak var observedScrollView: NSScrollView?
         private var tokens: [NSObjectProtocol] = []
-        private var following = true
+        var following = true
         private var userScrolling = false
         private var updateScheduled = false
 
@@ -1056,11 +1116,12 @@ private struct TranscriptScrollObserver: NSViewRepresentable {
                 ? document.bounds.maxY - visible.maxY
                 : visible.minY - document.bounds.minY
             if userInitiated || userScrolling {
-                following = bottomGap <= 28
-            } else if bottomGap <= 28 {
-                following = true
+                let latest = bottomGap <= 28
+                if following != latest {
+                    following = latest
+                    changed?(latest)
+                }
             }
-            changed?(following)
             // Layout growth is not a request to leave the latest message. Wait for
             // the current layout pass before moving the clip view to its new end.
             guard following, !userScrolling, bottomGap > 1, !updateScheduled else { return }
@@ -1091,9 +1152,16 @@ private struct TranscriptScrollObserver: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> ObserverView {
-        let view = ObserverView(); view.changed = changed; return view
+        let view = ObserverView()
+        view.following = follow
+        view.changed = changed
+        return view
     }
-    func updateNSView(_ view: ObserverView, context: Context) { view.changed = changed; view.attach() }
+    func updateNSView(_ view: ObserverView, context: Context) {
+        view.following = follow
+        view.changed = changed
+        view.attach()
+    }
 }
 
 private struct TerminalFunctionKeyHandler: NSViewRepresentable {

@@ -19,6 +19,8 @@ final class ClaudeSession: ObservableObject {
     let projectURL: URL
     @Published private(set) var sessionID: String?
     @Published private(set) var messages: [SessionMessage] = []
+    private(set) var publishingStream = false
+    let tokenIndex = TranscriptTokenIndex()
     private var ledger = ClaudeUsageLedger()
     var model: String? { ledger.model }
     func badgeMetrics(customPricing: Data, sub2APIMultiplier: Double? = nil) -> SessionBadgeMetrics {
@@ -36,7 +38,10 @@ final class ClaudeSession: ObservableObject {
         case ready = "Ready", working = "Working", permission = "等待授权", stopping = "正在中断", stopped = "已中断"
         case missing = "未安装", launchFailed = "启动失败", failed = "运行失败"
     }
-    @Published private var status: Status = .ready
+    private(set) var runVersion: UInt = 0
+    @Published private var status: Status = .ready {
+        didSet { if status == .working && oldValue != .working { runVersion &+= 1 } }
+    }
     var statusText: String { status.rawValue }
     var badgeStatusText: String {
         if loading { return "载入中" }
@@ -111,6 +116,7 @@ final class ClaudeSession: ObservableObject {
             self.restoreBuffer = buffer
             for row in rows { self.restore(row) }
             self.messages = buffer.messages
+            self.tokenIndex.invalidate(from: 0)
             self.restoreBuffer = nil
             self.lastUpdatedAt = self.restoreTimestamp
             self.restoreTimestamp = nil
@@ -393,6 +399,8 @@ final class ClaudeSession: ObservableObject {
             approval = queue.first
             if approval == nil && !canceled { status = .working }
         case "stream_event":
+            publishingStream = true
+            defer { publishingStream = false }
             if let stream = row["event"] as? Packet { streamEvent(stream) }
         case "assistant":
             if let message = row["message"] as? Packet { fullAssistant(message) }
@@ -438,14 +446,17 @@ final class ClaudeSession: ObservableObject {
                     tool(block)
                 }
             }
+            var appended: String?
             if let delta = event["delta"] as? Packet, delta["type"] as? String == "text_delta",
                 let value = delta["text"] as? String
             {
+                if event["content_block"] == nil { appended = value }
                 textBlocks[index, default: ""] += value
                 _ = outputTPSTracker.record(value)
             }
             if let text = textBlocks[index], !text.isEmpty {
-                put(SessionMessage(id: assistantID + ":text:" + String(index), role: "assistant", text: text))
+                put(SessionMessage(id: assistantID + ":text:" + String(index), role: "assistant", text: text),
+                    delta: appended)
                 receivedAssistantText = true
             }
         default: break
@@ -526,7 +537,7 @@ final class ClaudeSession: ObservableObject {
         return String(decoding: bytes, as: UTF8.self)
     }
     private func notice(_ message: String) { put(SessionMessage(id: UUID().uuidString, role: "system", text: message)) }
-    private func put(_ row: SessionMessage) {
+    private func put(_ row: SessionMessage, delta: String? = nil) {
         if row.role == "assistant" { receivedAssistantReply = true }
         if let restoreBuffer {
             if let i = applied[row.id] {
@@ -537,9 +548,11 @@ final class ClaudeSession: ObservableObject {
             }
         } else if let i = applied[row.id] {
             messages[i] = row
+            tokenIndex.invalidate(from: i, delta: i == messages.count - 1 ? delta : nil)
         } else {
             applied[row.id] = messages.count
             messages.append(row)
+            tokenIndex.invalidate(from: messages.count - 1)
         }
     }
     private nonisolated static func readLines(_ file: FileHandle, stream: Bool = false, consume: (Packet) -> Void) {

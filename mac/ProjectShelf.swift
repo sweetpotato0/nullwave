@@ -54,70 +54,58 @@ struct SessionStatusCounts: Equatable {
     }
 }
 
-private struct SessionStatusSnapshot {
-    let phase: SessionPhase
-}
-
 /// Owns the workspaces for one window. Activating a project only changes the
 /// visible selection; its sessions and transports belong to the workspace.
 @MainActor
 final class ProjectShelf: ObservableObject {
     @Published private(set) var projects: [Workspace] = []
     @Published private(set) var archivedProjects: [SavedProject] = []
-    @Published private(set) var unreadCompletedSessionIDs = Set<String>()
     @Published private var selected: Workspace?
     @Published private var branches: [ObjectIdentifier: String] = [:]
     private let empty = Workspace()
     private var observers: [ObjectIdentifier: AnyCancellable] = [:]
     private var pendingBranches: [ObjectIdentifier: Task<Void, Never>] = [:]
-    private var sessionStatusSnapshots: [String: SessionStatusSnapshot] = [:]
+    private let statusIndex = nw_sessions_create()
+    private var dirtyWorkspaces = [ObjectIdentifier: Workspace]()
 
     var current: Workspace { selected ?? empty }
 
     var sessionStatusCounts: SessionStatusCounts {
-        let slots = projects.flatMap(\.slots)
-        return SessionStatusCounts(total: slots.count,
-                                   running: slots.filter { $0.phase == .running }.count,
-                                   needsAttention: slots.filter { $0.attention != nil }.count,
-                                   failed: slots.filter { $0.phase == .failed }.count,
-                                   unreadCompleted: unreadCompletedSessionIDs.count)
+        synchronizeStatus()
+        let counts = nw_sessions_counts(statusIndex)
+        return SessionStatusCounts(total: counts.total, running: counts.running,
+                                   needsAttention: counts.attention, failed: counts.failed,
+                                   unreadCompleted: counts.unread)
     }
 
     func markCompletionSeen(_ slot: WorkspaceSlot, in workspace: Workspace) {
-        var unread = unreadCompletedSessionIDs
-        guard unread.remove(Self.sessionStatusKey(slot, in: workspace)) != nil else { return }
-        unreadCompletedSessionIDs = unread
+        synchronizeStatus()
+        var id = slot.id.uuid
+        if nw_sessions_unread(statusIndex, UInt(bitPattern: ObjectIdentifier(workspace)), &id, true) {
+            objectWillChange.send()
+        }
     }
 
     func isCompletionUnread(_ slot: WorkspaceSlot, in workspace: Workspace) -> Bool {
-        unreadCompletedSessionIDs.contains(Self.sessionStatusKey(slot, in: workspace))
+        synchronizeStatus()
+        var id = slot.id.uuid
+        return nw_sessions_unread(statusIndex, UInt(bitPattern: ObjectIdentifier(workspace)), &id, false)
     }
 
-    private static func sessionStatusKey(_ slot: WorkspaceSlot, in workspace: Workspace) -> String {
-        (workspace.projectURL?.path ?? "") + "\n" + slot.sidebarID
-    }
-
-    private func refreshSessionStatus(for workspace: Workspace, detectCompletions: Bool = true) {
-        let prefix = (workspace.projectURL?.path ?? "") + "\n"
-        let slots = workspace.slots
-        let currentKeys = Set(slots.map { Self.sessionStatusKey($0, in: workspace) })
-        sessionStatusSnapshots = sessionStatusSnapshots.filter { !($0.key.hasPrefix(prefix) && !currentKeys.contains($0.key)) }
-        var unread = unreadCompletedSessionIDs.filter { !$0.hasPrefix(prefix) || currentKeys.contains($0) }
-
-        for slot in slots {
-            let key = Self.sessionStatusKey(slot, in: workspace)
-            let snapshot = SessionStatusSnapshot(phase: slot.phase)
-            if detectCompletions, let previous = sessionStatusSnapshots[key],
-               previous.phase == .running, slot.isCompleted,
-               current !== workspace || workspace.selectedID != slot.id {
-                unread.insert(key)
+    // Workspace coalesces streaming updates. An immediate approval read must
+    // also see changes made before that scheduled UI notification arrives.
+    private func synchronizeStatus() {
+        guard !dirtyWorkspaces.isEmpty else { return }
+        for (key, workspace) in dirtyWorkspaces {
+            let slots = workspace.slots.map { slot in
+                let run = slot.terminal?.runVersion ?? slot.claude?.runVersion ?? slot.session.runVersion
+                return NWSessionSlot(id: slot.id.uuid, run: UInt64(run), running: slot.phase == .running,
+                                     attention: slot.attention != nil, failed: slot.phase == .failed,
+                                     completed: slot.isCompleted, visible: current === workspace && workspace.selectedID == slot.id)
             }
-            if slot.phase == .running || slot.phase == .failed || slot.attention != nil {
-                unread.remove(key)
-            }
-            sessionStatusSnapshots[key] = snapshot
+            nw_sessions_replace(statusIndex, UInt(bitPattern: key), slots, slots.count)
         }
-        if unread != unreadCompletedSessionIDs { unreadCompletedSessionIDs = unread }
+        dirtyWorkspaces.removeAll(keepingCapacity: true)
     }
 
     private static let saveKey = "oneWorkspace.v1"
@@ -181,13 +169,14 @@ final class ProjectShelf: ObservableObject {
         for saved in previous.projects {
             let url = normalized(saved.path)
             guard !projects.contains(where: { $0.projectURL == url }) else { continue }
-            open(url)
-            if current.projectURL == url { current.prepareRestoration(saved, stamp: stamp) }
+            open(url, select: false)
+            projects.last(where: { $0.projectURL == url })?.prepareRestoration(saved, stamp: stamp)
         }
-        if let path = previous.selectedProject,
-           let target = projects.first(where: { $0.projectURL == normalized(path) }) {
-            activate(target)
+        let target = previous.selectedProject.flatMap { path in
+            let url = normalized(path)
+            return projects.first { $0.projectURL == url }
         }
+        if let workspace = target ?? projects.last { activate(workspace) }
     }
 
     private func loadData(fileName: String, key: String, defaults: UserDefaults) -> Data? {
@@ -224,12 +213,15 @@ final class ProjectShelf: ObservableObject {
         let workspace = Workspace()
         workspace.openProject(directory)
         let id = ObjectIdentifier(workspace)
-        observers[id] = workspace.objectWillChange.sink { [weak self, weak workspace] _ in
-            if let workspace { self?.refreshSessionStatus(for: workspace) }
+        workspace.setCurrentProject(false)
+        workspace.statusInvalidated = { [weak self, weak workspace] in
+            self?.dirtyWorkspaces[id] = workspace
+        }
+        dirtyWorkspaces[id] = workspace
+        observers[id] = workspace.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
         projects.append(workspace)
-        refreshSessionStatus(for: workspace, detectCompletions: false)
         if select { activate(workspace) }
     }
 
@@ -289,12 +281,13 @@ final class ProjectShelf: ObservableObject {
             archivedProjects.append(saved)
         }
         let wasSelected = selected === workspace
+        let key = ObjectIdentifier(workspace)
+        observers[key] = nil
+        workspace.statusInvalidated = nil
+        dirtyWorkspaces[key] = nil
+        nw_sessions_replace(statusIndex, UInt(bitPattern: key), nil, 0)
         workspace.closeForArchiving()
-        let prefix = (workspace.projectURL?.path ?? "") + "\n"
-        unreadCompletedSessionIDs = unreadCompletedSessionIDs.filter { !$0.hasPrefix(prefix) }
-        sessionStatusSnapshots = sessionStatusSnapshots.filter { !$0.key.hasPrefix(prefix) }
         projects.removeAll { $0 === workspace }
-        observers[ObjectIdentifier(workspace)] = nil
         branches[ObjectIdentifier(workspace)] = nil
         pendingBranches[ObjectIdentifier(workspace)]?.cancel()
         pendingBranches[ObjectIdentifier(workspace)] = nil
@@ -406,5 +399,8 @@ final class ProjectShelf: ObservableObject {
         objectWillChange.send()
     }
 
-    deinit { pendingBranches.values.forEach { $0.cancel() } }
+    deinit {
+        pendingBranches.values.forEach { $0.cancel() }
+        nw_sessions_free(statusIndex)
+    }
 }

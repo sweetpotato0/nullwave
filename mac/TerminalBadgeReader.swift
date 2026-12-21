@@ -1,5 +1,4 @@
 import Foundation
-import SQLite3
 import CryptoKit
 
 enum TerminalTurnState {
@@ -113,84 +112,41 @@ actor TerminalBadgeReader {
         return prefix
     }
 
-    func resolveCodexThreadID(prefix: String, project: URL) -> String? {
-        let files = (try? FileManager.default.contentsOfDirectory(at: codexHome, includingPropertiesForKeys: nil)) ?? []
-        let databases = files.filter {
-            $0.lastPathComponent.range(of: #"^state_[0-9]+\.sqlite$"#, options: .regularExpression) != nil
-        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
-        guard let database = databases.first else { return nil }
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
-            sqlite3_close(db)
-            return nil
+    private struct CodexRecord: Decodable {
+        let id: String
+        let path, model, effort: String?
+        let total, created, updated: Int?
+    }
+
+    private func codexRecord(prefix: String, project: URL, metrics: Bool) -> CodexRecord? {
+        struct Lookup: Encodable {
+            let operation = "codexThread"
+            let home, project, prefix: String
+            let metrics: Bool
         }
-        defer { sqlite3_close(db) }
+        let query = Lookup(home: codexHome.path, project: project.path, prefix: prefix, metrics: metrics)
+        return try? ProjectCore.request(JSONEncoder().encode(query))
+    }
 
-        var statement: OpaquePointer?
-        let query = "SELECT id,cwd FROM threads WHERE id GLOB ? LIMIT 2"
-        guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(statement) }
-        let pattern = prefix + "*"
-        guard pattern.withCString({
-            sqlite3_bind_text(statement, 1, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        }) == SQLITE_OK,
-              sqlite3_step(statement) == SQLITE_ROW,
-              let rawID = sqlite3_column_text(statement, 0),
-              let rawDirectory = sqlite3_column_text(statement, 1) else { return nil }
-        let id = String(cString: rawID).lowercased()
-        let cwd = URL(fileURLWithPath: String(cString: rawDirectory), isDirectory: true)
-            .standardizedFileURL.resolvingSymlinksInPath()
-        guard UUID(uuidString: id) != nil, sqlite3_step(statement) == SQLITE_DONE else { return nil }
-
-        guard isCodexDirectory(cwd, in: project) else { return nil }
-        return id
+    func resolveCodexThreadID(prefix: String, project: URL) -> String? {
+        codexRecord(prefix: prefix, project: project, metrics: false)?.id
     }
 
     func latestCodexThreadID(project: URL, in threadIDs: Set<String>) -> String? {
         guard !threadIDs.isEmpty else { return nil }
-        let files = (try? FileManager.default.contentsOfDirectory(at: codexHome, includingPropertiesForKeys: nil)) ?? []
-        let databases = files.filter {
-            $0.lastPathComponent.range(of: #"^state_[0-9]+\.sqlite$"#, options: .regularExpression) != nil
-        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
-        guard let database = databases.first else { return nil }
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
-            sqlite3_close(db)
-            return nil
+        struct Lookup: Encodable {
+            let operation = "latestCodex"
+            let home, project: String
+            let known: Set<String>
         }
-        defer { sqlite3_close(db) }
-
-        var statement: OpaquePointer?
-        let query = "SELECT id,cwd,updated_at FROM threads WHERE source='cli' AND archived=0 ORDER BY updated_at DESC LIMIT 50"
-        guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(statement) }
-
-        var match: String?
-        var newestTimestamp: Int64?
-        var hasNewestTie = false
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let rawID = sqlite3_column_text(statement, 0),
-                  let rawDirectory = sqlite3_column_text(statement, 1) else { continue }
-            let id = String(cString: rawID).lowercased()
-            guard threadIDs.contains(id), UUID(uuidString: id) != nil else { continue }
-            let cwd = URL(fileURLWithPath: String(cString: rawDirectory), isDirectory: true)
-                .standardizedFileURL.resolvingSymlinksInPath()
-            guard isCodexDirectory(cwd, in: project) else { continue }
-            let timestamp = sqlite3_column_int64(statement, 2)
-            if let newestTimestamp {
-                if timestamp == newestTimestamp { hasNewestTie = true }
-                continue
-            }
-            match = id
-            newestTimestamp = timestamp
-        }
-        return hasNewestTie ? nil : match
+        let query = Lookup(home: codexHome.path, project: project.path, known: threadIDs)
+        return try? ProjectCore.request(JSONEncoder().encode(query))
     }
 
-    private func isCodexDirectory(_ directory: URL, in project: URL) -> Bool {
-        let projectRoot = project.standardizedFileURL.resolvingSymlinksInPath()
-        let worktreeRoots = (try? WorktreeDevelopment.worktreeRoots(in: projectRoot)) ?? []
-        return ([projectRoot] + worktreeRoots).contains { WorktreeDevelopment.isWithin(directory, root: $0) }
+    func hasClaudeTranscript(id: UUID, project: URL) -> Bool {
+        let query = ["operation": "claudeTranscript", "home": claudeProjects.deletingLastPathComponent().path,
+                     "project": project.path, "id": id.uuidString.lowercased()]
+        return (try? ProjectCore.request(JSONEncoder().encode(query))) ?? false
     }
 
     func claudeEvent(observer: URL, project: URL, initial: String) -> (id: String, state: TerminalTurnState?)? {
@@ -281,42 +237,12 @@ actor TerminalBadgeReader {
     }
 
     private func codex(prefix: String, project: URL) async -> TerminalBadgeReport? {
-        // Read the CLI's own index by identity. A prefix must resolve uniquely across *all* projects.
-        let files = (try? FileManager.default.contentsOfDirectory(at: codexHome, includingPropertiesForKeys: nil)) ?? []
-        let databases = files.filter { $0.lastPathComponent.range(of: #"^state_[0-9]+\.sqlite$"#, options: .regularExpression) != nil }
-            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
-        guard let database = databases.first else { return nil }
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
-            sqlite3_close(db); return nil
-        }
-        defer { sqlite3_close(db) }
-        var stmt: OpaquePointer?
-        let query = "SELECT id,cwd,rollout_path,model,reasoning_effort,tokens_used,created_at,updated_at FROM threads WHERE id GLOB ? LIMIT 2"
-        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(stmt) }
-        let pattern = prefix + "*"
-        guard pattern.withCString({ sqlite3_bind_text(stmt, 1, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }) == SQLITE_OK,
-              sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        func string(_ i: Int32) -> String? { sqlite3_column_text(stmt, i).map { String(cString: $0) } }
-        func integer(_ i: Int32) -> Int? { sqlite3_column_type(stmt, i) == SQLITE_INTEGER ? Int(exactly: sqlite3_column_int64(stmt, i)) : nil }
-        guard let id = string(0), UUID(uuidString: id) != nil, let cwd = string(1),
-              URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath().path == project.path else { return nil }
-        let rawPath = string(2), model = string(3), effort = string(4)
-        let indexedTotal = integer(5).flatMap { $0 >= 0 ? $0 : nil }
-        let started = integer(6).map { Date(timeIntervalSince1970: Double($0)) }
-        let updated = integer(7)
-        guard sqlite3_step(stmt) == SQLITE_DONE else { return nil }
-        let root = codexHome.standardizedFileURL.resolvingSymlinksInPath()
-        let path = rawPath.flatMap { path -> String? in
-            let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
-            guard url.lastPathComponent.lowercased().hasSuffix(id.lowercased() + ".jsonl"),
-                  ["sessions","archived_sessions"].contains(where: { url.pathComponents.starts(with: root.appendingPathComponent($0).pathComponents) })
-            else { return nil }
-            return url.path
-        }
+        guard let record = codexRecord(prefix: prefix, project: project, metrics: true) else { return nil }
+        let id = record.id, model = record.model, effort = record.effort
+        let indexedTotal = record.total, updated = record.updated
+        let started = record.created.map { Date(timeIntervalSince1970: Double($0)) }
         let thread = SessionThread(id: id, title: "", updatedAt: updated.map { Date(timeIntervalSince1970: Double($0)) },
-                                   createdAt: started, rolloutPath: path, model: model)
+                                   createdAt: started, rolloutPath: record.path, model: model)
         let log = await DashboardIndex.shared.read([thread])[id]
         let version = [id, model ?? "", effort ?? "", String(indexedTotal ?? -1), String(updated ?? -1),
                        String(log?.totalUsage?.total ?? -1), log?.latestModel ?? "", log?.latestEffort ?? "",

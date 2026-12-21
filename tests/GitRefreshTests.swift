@@ -50,6 +50,17 @@ struct GitRefreshTests {
         let a = root.appendingPathComponent("a"), b = root.appendingPathComponent("b")
         for p in [a, b] { try fm.createDirectory(at: p, withIntermediateDirectories: true) }
         defer { try? fm.removeItem(at: root) }
+        let search = root.appendingPathComponent("search")
+        try fm.createDirectory(at: search, withIntermediateDirectories: true)
+        try "Test\nTEST\n".write(to: search.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        try "test\n".write(to: search.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
+        let matched = try await GitChanges.searchFiles("txt", in: search)
+        let results = try await GitChanges.searchContent("test", in: search)
+        precondition(matched == ["a.txt", "b.txt"] && results.count == 3 && results.groups.map(\.path) == matched)
+        precondition(results.groups[0].hits.map(\.line) == [1, 2] && results.groups[1].hits[0].text == "test")
+        let counts = DiffLineCounts("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n… 差异较长，此处仅显示前 512 KiB。\n")
+        precondition(counts.added == 1 && counts.removed == 1 && counts.hunks == 1 && counts.label.hasPrefix("可见"))
+        print("PASS in-process search groups hits by path and Rust counts only the visible diff hunks")
         func count(_ p: URL) -> Int {
             (try! fm.contentsOfDirectory(atPath: p.path)).filter { $0.hasPrefix("git-status-") }.count
         }

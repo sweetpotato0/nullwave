@@ -1,8 +1,6 @@
 import Foundation
 
-// Run from the repository root:
-// swiftc mac/OneMarkdown.swift tests/TerminalMarkdownTests.swift -o /tmp/terminal-markdown-tests
-// /tmp/terminal-markdown-tests
+// tests/run-macos-tests.sh markdown-parser [--benchmark-stream]
 @main
 struct TerminalMarkdownTests {
     static func main() {
@@ -29,6 +27,9 @@ struct TerminalMarkdownTests {
         ])
         expect("Windows and classic Mac line endings", "# Heading\r\nFirst\r\nSecond\r\n\rThird", [
             .heading(level: 1, text: "Heading"), .text("First\nSecond"), .spacing, .text("Third")
+        ])
+        expect("quote indentation, embedded NUL and UTF-8", ">  \t继续\0🌊\n---", [
+            .quote("继续\0🌊"), .separator
         ])
         expect("ordered and nested unordered list markers", "3. First\n   - Nested\n4. Second", [
             .list(marker: "3.", indentation: 0, text: "First"),
@@ -104,11 +105,21 @@ struct TerminalMarkdownTests {
             "A | B", "\n--- | ---", "x", "\r", "\n", "\nName | Value", "\r", "\n--- | ---",
             "\r", "\nA | 1", "\n", "\n```swift", "\nlet number = 1\n```", "not finished",
             "\n```\n", "- row 1\n- row 2", "\n", "\n**inline", " emphasis**", "\n", "😀",
-            "\n\n", "表格 | 字段\n--- | ---\na | b\n"
+            "\n\n", "表格 | 字段\n--- | ---\na | b\n", "c | d\n", "\nEnd\n", "\nA | B\n-- | --\nE | F"
         ]
         for chunk in chunks {
             let source = snapshot.source + chunk
             let next = TerminalMarkdownParser.snapshot(source, reusing: snapshot)
+            var row = 0
+            for (block, item) in next.blocks.enumerated() {
+                let count: Int
+                if case .table(let rows, _) = item { count = rows.count } else { count = 1 }
+                for offset in 0..<count {
+                    precondition(next.row(at: row) == (block, offset))
+                    row += 1
+                }
+            }
+            precondition(next.rowCount == row)
             guard next.reusedBlockCount > 0,
                   next.blocks.prefix(next.reusedBlockCount).elementsEqual(snapshot.blocks.prefix(next.reusedBlockCount)),
                   next.blocks == TerminalMarkdownParser.parse(source) else {

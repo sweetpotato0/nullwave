@@ -148,6 +148,31 @@ enum TerminalBadgeTests {
         print("PASS Codex terminal restores its saved CLI session ID")
     }
 
+    @MainActor private static func checkDeferredRestore(in project: URL) throws {
+        let shells = (1...8).map { SavedTerminal(id: UUID(), tool: .shell, name: "Shell \($0)") }
+        let selected = shells[0].id
+        let workspace = Workspace()
+        workspace.openProject(project)
+        workspace.setCurrentProject(false)
+        workspace.prepareRestoration(SavedProject(path: project.path, threads: [], selectedThread: nil,
+                                                  terminals: shells, selectedTerminal: selected), stamp: nil)
+        defer { workspace.closeForArchiving() }
+        let terminals = workspace.slots.compactMap(\.terminal)
+        precondition(terminals.count == shells.count && terminals.allSatisfy { !$0.isRunning && !$0.isStarting && $0.badgePhase == .idle })
+        precondition(workspace.savedProject?.terminals?.map(\.id) == shells.map(\.id))
+        workspace.setCurrentProject(true)
+        precondition(terminals.filter(\.isRunning).count == 1 && workspace.selectedSlot?.terminal === terminals[0])
+        let launch = terminals[0].launchVersion
+        workspace.prepareSplitShell()
+        precondition(workspace.splitTerminal === terminals[1] && terminals[1].isRunning)
+        workspace.prepareBackgroundAgent(workspace.slots[2])
+        precondition(terminals[2].isRunning && workspace.selectedID == selected)
+        workspace.selectSlot(shells[3].id)
+        workspace.selectSlot(selected)
+        precondition(terminals.filter(\.isRunning).count == 4 && terminals[0].launchVersion == launch)
+        print("PASS eight restored terminals launch zero in a background project, one on activation and only requested tabs thereafter")
+    }
+
     @MainActor private static func checkKimiResumeLaunch(in project: URL) async throws {
         let sessionID = "session_01234567-89ab-7cde-8fab-abcdef123456"
         let terminalID = UUID()
@@ -266,6 +291,7 @@ enum TerminalBadgeTests {
         defer { try? fm.removeItem(at: home) }
         let root = home.standardizedFileURL.resolvingSymlinksInPath()
         try await checkTerminalConversationIDs(in: root)
+        try await checkDeferredRestore(in: root)
         try await checkAntigravityRestore(in: root)
         try await checkCodexResumeLaunch(in: root)
         try await checkKimiResumeLaunch(in: root)

@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var preferencesObserver: AnyCancellable?
     var hasActiveWork: () -> Bool = { false }
     var sessionStatusProvider: () -> SessionStatusCounts = { .init() }
+    private var statusRefreshPending = false
     private var confirmingTermination = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -37,10 +38,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func refreshSessionStatus() {
+        guard !statusRefreshPending else { return }
+        statusRefreshPending = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let counts = self.sessionStatusProvider()
-            NSApp.dockTile.badgeLabel = counts.actionable > 0 ? String(min(99, counts.actionable)) : nil
+            self.statusRefreshPending = false
+            let count = self.sessionStatusProvider().actionable
+            let label = count > 0 ? String(min(99, count)) : nil
+            guard NSApp.dockTile.badgeLabel != label else { return }
+            NSApp.dockTile.badgeLabel = label
             NSApp.dockTile.display()
         }
     }

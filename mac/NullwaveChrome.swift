@@ -92,28 +92,29 @@ struct StationStatus: View {
     @Environment(\.isEnabled) private var enabled
 
     var body: some View {
+        let sessionStatus = shelf.sessionStatusCounts
         HStack(spacing: 4) {
             Button { showingDetails.toggle() } label: { statusLabel }
                 .buttonStyle(StationInteraction(tint: NWInk.cyan, radius: 13))
                 .accessibilityLabel("本机资源与进程")
                 .accessibilityIdentifier("system-resource-badge")
-                .accessibilityValue(shelf.sessionStatusCounts.accessibilityText + "，CPU \(cpuText)，内存 \(memoryText)，上传 \(spokenRate(upload))，下载 \(spokenRate(download))")
+                .accessibilityValue(sessionStatus.accessibilityText + "，CPU \(cpuText)，内存 \(memoryText)，上传 \(spokenRate(upload))，下载 \(spokenRate(download))")
                 .accessibilityAddTraits(showingDetails ? .isSelected : [])
                 .help("↑ 整机上传速度，↓ 整机下载速度。点击查看资源曲线和进程排行。")
                 .usagePopover(isPresented: showingDetails && enabled, dismiss: { showingDetails = false }) {
                     SystemResourceMonitor(telemetry: telemetry, windowVisible: windowVisible)
                 }
 
-            if shelf.sessionStatusCounts.needsAttention > 0 {
-                sessionCountButton(shelf.sessionStatusCounts.needsAttention, symbol: "hand.raised.fill",
+            if sessionStatus.needsAttention > 0 {
+                sessionCountButton(sessionStatus.needsAttention, symbol: "hand.raised.fill",
                                    label: "待处理", tint: NWInk.amber, kind: .attention)
             }
-            if shelf.sessionStatusCounts.failed > 0 {
-                sessionCountButton(shelf.sessionStatusCounts.failed, symbol: "exclamationmark.triangle.fill",
+            if sessionStatus.failed > 0 {
+                sessionCountButton(sessionStatus.failed, symbol: "exclamationmark.triangle.fill",
                                    label: "出错", tint: NWInk.amber, kind: .failed)
             }
-            if shelf.sessionStatusCounts.unreadCompleted > 0 {
-                sessionCountButton(shelf.sessionStatusCounts.unreadCompleted, symbol: "checkmark.circle.fill",
+            if sessionStatus.unreadCompleted > 0 {
+                sessionCountButton(sessionStatus.unreadCompleted, symbol: "checkmark.circle.fill",
                                    label: "新完成", tint: NWInk.emerald, kind: .completed)
             }
         }
@@ -177,7 +178,8 @@ struct StationStatus: View {
     }
 
     private var statusLabel: some View {
-        Group {
+        let sessionStatus = shelf.sessionStatusCounts
+        return Group {
             if compact {
                 VStack(alignment: .leading, spacing: 0) {
                     networkRow("arrow.up", rate: upload)
@@ -185,7 +187,7 @@ struct StationStatus: View {
                 }
             } else {
                 HStack(spacing: showsChart ? 7 : 5) {
-                    Text(verbatim: "\(shelf.sessionStatusCounts.total) 会话")
+                    Text(verbatim: "\(sessionStatus.total) 会话")
                     separator
                     if showsChart {
                         cpuLabel

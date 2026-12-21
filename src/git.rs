@@ -1,19 +1,57 @@
 use std::error::Error;
 use std::fs;
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
-use std::thread;
+use std::time::{Duration, Instant};
 
 const STATUS_LIMIT: usize = 4 * 1024 * 1024;
 const DIFF_LIMIT: usize = 512 * 1024;
 const BLAME_LIMIT: usize = 32 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 2 * 1024 * 1024;
 const FILE_LIMIT: u64 = 8 * 1024 * 1024;
-const O_NOFOLLOW: i32 = 0x0100;
+const TRUNCATED: &str = "… 差异较长，此处仅显示前 512 KiB。";
 pub type GitResult<T> = Result<T, Box<dyn Error>>;
+
+#[derive(Default)]
+#[repr(C)]
+pub struct DiffCounts {
+    added: usize,
+    removed: usize,
+    hunks: usize,
+    partial: bool,
+}
+
+/// # Safety
+/// The input is a borrowed UTF-8 patch, valid for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn nw_diff_counts(data: *const u8, len: usize) -> DiffCounts {
+    let mut counts = DiffCounts::default();
+    if data.is_null() || len > 8 * DIFF_LIMIT {
+        return counts;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    let mut in_hunk = false;
+    for line in bytes.split(|&b| b == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            in_hunk = false;
+        } else if line.starts_with(b"@@ ") {
+            in_hunk = true;
+            counts.hunks += 1;
+        } else if in_hunk && line.starts_with(b"+") {
+            counts.added += 1;
+        } else if in_hunk && line.starts_with(b"-") {
+            counts.removed += 1;
+        } else if line == TRUNCATED.as_bytes() {
+            counts.partial = true;
+        }
+    }
+    counts
+}
 
 fn append_field(output: &mut Vec<u8>, field: &[u8]) {
     output.extend_from_slice(field.len().to_string().as_bytes());
@@ -49,7 +87,7 @@ fn length_prefixed_fields(input: &[u8]) -> GitResult<Vec<Vec<u8>>> {
     Ok(fields)
 }
 
-fn command(project: &Path) -> Command {
+pub(crate) fn command(project: &Path) -> Command {
     let mut cmd = Command::new("/usr/bin/git");
     cmd.current_dir(project)
         .args([
@@ -69,6 +107,14 @@ fn command(project: &Path) -> Command {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_PREFIX")
+        .env_remove("GIT_NAMESPACE")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     cmd
 }
@@ -218,40 +264,117 @@ fn resolve_commit(project: &Path, revision: &str) -> GitResult<String> {
     Ok(resolved)
 }
 
-// Read both pipes concurrently. Stop Git when a large repository or diff reaches the cap.
+// Poll both streams on the calling worker. A ready pipe wakes poll immediately,
+// so short-lived Git processes need neither a reader thread nor a sleep per call.
+pub(crate) fn read_git(
+    cmd: &mut Command,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> GitResult<Vec<u8>> {
+    capture(cmd, limit, false, false, Some(cancelled))
+}
+
 fn run(cmd: &mut Command, limit: usize, diff: bool, no_index: bool) -> GitResult<Vec<u8>> {
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let stderr = child.stderr.take().unwrap();
-    let errors = thread::spawn(move || {
-        let mut buffer = Vec::new();
-        stderr
-            .take(16 * 1024)
-            .read_to_end(&mut buffer)
-            .map(|_| buffer)
-    });
-    let mut output = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .unwrap()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut output);
-    let truncated = output.len() > limit;
-    if truncated || read.is_err() {
-        let _ = child.kill();
+    capture(cmd, limit, diff, no_index, None)
+}
+
+fn capture(
+    cmd: &mut Command,
+    limit: usize,
+    diff: bool,
+    no_index: bool,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> GitResult<Vec<u8>> {
+    if cancelled.is_some_and(|check| check()) {
+        return Err("已取消".into());
     }
-    let exit = child.wait()?;
-    let stderr = errors
-        .join()
-        .map_err(|_| io::Error::other("读取 Git 错误信息失败"))??;
-    read?;
-    if truncated {
-        if !diff {
-            return Err("Git 输出超过大小上限。".into());
+    let mut child = cmd
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let start = Instant::now();
+    let mut output = Vec::new();
+    let mut stderr = Vec::new();
+    let mut truncated = false;
+    let result = (|| -> GitResult<_> {
+        let mut out = child.stdout.take().unwrap();
+        let mut err = child.stderr.take().unwrap();
+        let mut pipes = [out.as_raw_fd(), err.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let mut buf = [0u8; 32768];
+        loop {
+            if let Some(check) = cancelled {
+                if check() {
+                    return Err("已取消".into());
+                }
+                if start.elapsed() > Duration::from_secs(30) {
+                    return Err("读取 Git 状态超时。".into());
+                }
+            }
+            let drained = pipes.iter().all(|p| p.fd < 0);
+            if drained {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+            }
+            // SAFETY: two live pollfd entries refer to these owned pipes. A
+            // negative descriptor is ignored once its pipe has reached EOF.
+            let n = unsafe { libc::poll(pipes.as_mut_ptr(), 2, if drained { 1 } else { 50 }) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e.into());
+            }
+            for (index, pipe) in pipes.iter_mut().enumerate() {
+                if pipe.revents == 0 {
+                    continue;
+                }
+                let (read, dst, cap) = if index == 0 {
+                    (out.read(&mut buf), &mut output, limit)
+                } else {
+                    (err.read(&mut buf), &mut stderr, 64 * 1024)
+                };
+                let size = match read {
+                    Ok(0) => {
+                        pipe.fd = -1;
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    other => other?,
+                };
+                let keep = size.min(cap - dst.len());
+                dst.extend_from_slice(&buf[..keep]);
+                if keep < size {
+                    truncated = index == 0 && diff;
+                    return Err("Git 输出超过大小上限。".into());
+                }
+            }
         }
-        output.truncate(limit);
-        output.extend_from_slice("\n… 差异较长，此处仅显示前 512 KiB。\n".as_bytes());
-    } else if !(exit.success() || no_index && exit.code() == Some(1)) {
+    })();
+    let exit = match result {
+        Ok(exit) => exit,
+        Err(error) => {
+            // SAFETY: this unreaped child leads a private process group. Stop
+            // helpers holding inherited pipe ends as well, then reap the leader.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            child.wait()?;
+            if truncated {
+                output.extend_from_slice(format!("\n{TRUNCATED}\n").as_bytes());
+                return Ok(output);
+            }
+            return Err(error);
+        }
+    };
+    if !(exit.success() || no_index && exit.code() == Some(1)) {
         let message = String::from_utf8_lossy(&stderr);
         if message.contains("not a git repository")
             || message.contains("must be run in a work tree")
@@ -471,12 +594,18 @@ pub fn nested_repository(project: &Path, path: &Path) -> GitResult<Vec<u8>> {
 }
 
 pub fn status(project: &Path) -> GitResult<Vec<u8>> {
-    // Porcelain v1 paths are always repository-relative, even when using -C or a pathspec.
-    let prefix = prefix(project)?;
+    relative_status(project, &prefix(project)?)
+}
+
+fn relative_status(project: &Path, prefix: &[u8]) -> GitResult<Vec<u8>> {
+    // Porcelain v1 reports repository-relative paths, including in subdirectories.
     let entries = status_entries(project, Path::new("."))?;
+    if prefix.is_empty() {
+        return Ok(entries);
+    }
     let mut result = Vec::with_capacity(entries.len());
     for entry in entries.split(|b| *b == 0).filter(|entry| entry.len() > 3) {
-        if let Some(rel) = entry[3..].strip_prefix(prefix.as_slice()) {
+        if let Some(rel) = entry[3..].strip_prefix(prefix) {
             result.extend_from_slice(&entry[..3]);
             result.extend_from_slice(rel);
             result.push(0);
@@ -485,40 +614,43 @@ pub fn status(project: &Path) -> GitResult<Vec<u8>> {
     Ok(result)
 }
 
-/// Return status, relative path, additions, and deletions as length-prefixed fields.
-/// A dash marks a binary or oversized file whose line totals are unavailable.
-pub fn status_with_stats(project: &Path) -> GitResult<Vec<u8>> {
-    let entries = status(project)?;
-    let mut files = Vec::new();
-    for entry in entries
-        .split(|byte| *byte == 0)
+fn status_rows(entries: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    entries
+        .split(|&b| b == 0)
         .filter(|entry| entry.len() > 3)
-    {
-        let status = entry[..2].to_vec();
-        let path = entry[3..].to_vec();
-        files.push((status, path));
-    }
-    if files.is_empty() {
-        return Ok(Vec::new());
-    }
+        .map(|entry| (&entry[..2], &entry[3..]))
+}
 
-    let mut head = command(project);
-    head.args(["rev-parse", "--verify", "--quiet", "HEAD"]);
-    let has_head = head
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?
-        .success();
-    let base = if has_head {
-        "HEAD".to_owned()
+fn status_and_numstat(project: &Path) -> GitResult<(Vec<u8>, Vec<u8>)> {
+    // --revs-only omits an unborn HEAD. A nonempty prefix ends in '/', so
+    // only the last line can be an object id even if the prefix contains LF.
+    let mut cmd = command(project);
+    cmd.args(["rev-parse", "--show-prefix", "--revs-only", "HEAD"]);
+    let raw = run(&mut cmd, 16 * 1024, false, false)?;
+    let raw = raw.strip_suffix(b"\n").unwrap_or(&raw);
+    let (prefix, head) = match raw.iter().rposition(|&b| b == b'\n') {
+        Some(i)
+            if matches!(raw.len() - i - 1, 40 | 64)
+                && raw[i + 1..].iter().all(u8::is_ascii_hexdigit) =>
+        {
+            (&raw[..i], Some(std::str::from_utf8(&raw[i + 1..])?))
+        }
+        _ => (raw, None),
+    };
+    let entries = relative_status(project, prefix)?;
+    if !status_rows(&entries).any(|(state, _)| state != b"??") {
+        return Ok((entries, Vec::new()));
+    }
+    // hash-object without -w writes nothing and respects the repo's hash format.
+    let empty_tree;
+    let base = if let Some(id) = head {
+        id
     } else {
         let mut empty = command(project);
         empty.args(["hash-object", "-t", "tree", "--stdin"]);
-        String::from_utf8(run(&mut empty, 128, false, false)?)?
-            .trim()
-            .to_owned()
+        empty_tree = run(&mut empty, 128, false, false)?;
+        std::str::from_utf8(&empty_tree)?.trim()
     };
-
     let mut cmd = command(project);
     cmd.args([
         "diff",
@@ -528,171 +660,104 @@ pub fn status_with_stats(project: &Path) -> GitResult<Vec<u8>> {
         "--no-ext-diff",
         "--no-textconv",
         "--relative",
-        &base,
+        base,
         "--",
         ".",
     ]);
-    let numbers = run(&mut cmd, STATUS_LIMIT, false, false)?;
-    let mut counts = std::collections::HashMap::<Vec<u8>, (Option<u64>, Option<u64>)>::new();
-    for (path, additions, deletions) in parse_numstat_records(&numbers)? {
-        counts.insert(path, (additions, deletions));
-    }
+    Ok((entries, run(&mut cmd, STATUS_LIMIT, false, false)?))
+}
 
-    let mut output = Vec::new();
-    for (status, path) in files {
-        let (additions, deletions) = if status == b"??" {
-            untracked_line_counts(project, &path).unwrap_or((None, None))
+type Counts = (Option<u64>, Option<u64>);
+
+// --no-renames -z gives one NUL-terminated record per file, with two
+// leading tab-separated numbers. Path bytes may include tabs and newlines.
+fn numstat_rows(input: &[u8]) -> impl Iterator<Item = GitResult<(&[u8], Counts)>> {
+    input
+        .split(|&b| b == 0)
+        .filter(|row| !row.is_empty())
+        .map(|row| {
+            let mut fields = row.splitn(3, |&b| b == b'\t');
+            let mut number = || -> GitResult<Option<u64>> {
+                let field = fields.next().ok_or("Git 返回了无效的 numstat 记录")?;
+                if field == b"-" {
+                    Ok(None)
+                } else {
+                    Ok(Some(std::str::from_utf8(field)?.parse()?))
+                }
+            };
+            let counts = (number()?, number()?);
+            let path = fields
+                .next()
+                .filter(|p| !p.is_empty())
+                .ok_or("Git 返回了无效的 numstat 路径")?;
+            Ok((path, counts))
+        })
+}
+
+/// Return status, relative path, additions, and deletions as length-prefixed fields.
+/// A dash marks a binary or oversized file whose line totals are unavailable.
+pub fn status_with_stats(project: &Path) -> GitResult<Vec<u8>> {
+    let (entries, numbers) = status_and_numstat(project)?;
+    let counts = numstat_rows(&numbers).collect::<GitResult<std::collections::HashMap<_, _>>>()?;
+    let mut output = Vec::with_capacity(entries.len());
+    let mut buffer = [0u8; 32 * 1024];
+    for (state, path) in status_rows(&entries) {
+        let (additions, deletions) = if state == b"??" {
+            untracked_line_counts(project, path, &mut buffer).unwrap_or((None, None))
         } else {
-            counts.get(&path).copied().unwrap_or((None, None))
+            counts.get(path).copied().unwrap_or((None, None))
         };
-        append_field(&mut output, &status);
-        append_field(&mut output, &path);
-        append_field(
-            &mut output,
-            additions
-                .map_or_else(|| b"-".to_vec(), |value| value.to_string().into_bytes())
-                .as_slice(),
-        );
-        append_field(
-            &mut output,
-            deletions
-                .map_or_else(|| b"-".to_vec(), |value| value.to_string().into_bytes())
-                .as_slice(),
-        );
+        append_field(&mut output, state);
+        append_field(&mut output, path);
+        for count in [additions, deletions] {
+            match count {
+                Some(value) => append_field(&mut output, value.to_string().as_bytes()),
+                None => append_field(&mut output, b"-"),
+            }
+        }
     }
     Ok(output)
 }
 
-fn parse_numstat(field: &[u8]) -> GitResult<Option<u64>> {
-    if field == b"-" {
-        Ok(None)
-    } else {
-        Ok(Some(std::str::from_utf8(field)?.parse()?))
-    }
-}
-
-fn parse_numstat_records(input: &[u8]) -> GitResult<Vec<(Vec<u8>, Option<u64>, Option<u64>)>> {
-    let mut records = Vec::new();
-    let mut cursor = 0;
-    while cursor < input.len() {
-        let additions_end = input[cursor..]
-            .iter()
-            .position(|&byte| byte == b'\t')
-            .map(|offset| cursor + offset)
-            .ok_or("Git 返回了无效的 numstat 记录")?;
-        let additions = parse_numstat(&input[cursor..additions_end])?;
-        cursor = additions_end + 1;
-
-        let deletions_end = input[cursor..]
-            .iter()
-            .position(|&byte| byte == b'\t')
-            .map(|offset| cursor + offset)
-            .ok_or("Git 返回了无效的 numstat 记录")?;
-        let deletions = parse_numstat(&input[cursor..deletions_end])?;
-        cursor = deletions_end + 1;
-
-        let path_end = input[cursor..]
-            .iter()
-            .position(|&byte| byte == 0)
-            .map(|offset| cursor + offset)
-            .ok_or("Git 返回了无效的 numstat 路径")?;
-        let path = if path_end == cursor {
-            cursor = path_end + 1;
-            let path_end = input[cursor..]
-                .iter()
-                .position(|&byte| byte == 0)
-                .map(|offset| cursor + offset)
-                .ok_or("Git 返回了无效的 numstat 路径")?;
-            let path = input[cursor..path_end].to_vec();
-            cursor = path_end + 1;
-            path
-        } else {
-            let path = input[cursor..path_end].to_vec();
-            cursor = path_end + 1;
-            path
-        };
-        records.push((path, additions, deletions));
-    }
-    Ok(records)
-}
-
-fn untracked_line_counts(project: &Path, path: &[u8]) -> Option<(Option<u64>, Option<u64>)> {
-    use std::os::unix::ffi::OsStrExt;
-
+fn untracked_line_counts(project: &Path, path: &[u8], buffer: &mut [u8]) -> Option<Counts> {
     let relative = Path::new(std::ffi::OsStr::from_bytes(path));
     validate_path(project, relative).ok()?;
-    let metadata = fs::symlink_metadata(project.join(relative)).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > FILE_LIMIT {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    std::fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(project.join(relative))
-        .ok()?
-        .take(FILE_LIMIT + 1)
-        .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > FILE_LIMIT || bytes.contains(&0) {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > FILE_LIMIT {
         return None;
     }
-    let lines = bytes.iter().filter(|&&byte| byte == b'\n').count() as u64
-        + u64::from(bytes.last().is_some_and(|byte| *byte != b'\n'));
-    Some((Some(lines), Some(0)))
+    let mut input = file.take(FILE_LIMIT + 1);
+    let mut lines = 0;
+    let mut partial = false;
+    loop {
+        let len = input.read(buffer).ok()?;
+        if len == 0 {
+            break;
+        }
+        let chunk = &buffer[..len];
+        if input.limit() == 0 || chunk.contains(&0) {
+            return None;
+        }
+        lines += chunk.iter().filter(|&&byte| byte == b'\n').count() as u64;
+        partial = chunk.last() != Some(&b'\n');
+    }
+    Some((Some(lines + u64::from(partial)), Some(0)))
 }
 
-// File count includes untracked paths. As in git diff --numstat HEAD, line totals
-// describe the net tracked change (a staged edit reverted in the worktree counts once).
+// Untracked paths count towards the file count but not tracked line totals.
 pub fn summary(project: &Path) -> GitResult<Vec<u8>> {
-    let entries = status(project)?;
-    let count = entries.iter().filter(|&&b| b == 0).count();
-    if count == 0 {
-        return Ok(b"0 0 0".to_vec());
-    }
-    let mut head = command(project);
-    head.args(["rev-parse", "--verify", "--quiet", "HEAD"]);
-    let has_head = head
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?
-        .success();
-    // An unborn branch has no parent tree. Compute the empty tree's id with
-    // the repository's hash algorithm; hash-object without -w writes nothing.
-    let base = if has_head {
-        "HEAD".to_owned()
-    } else {
-        let mut empty = command(project);
-        empty.args(["hash-object", "-t", "tree", "--stdin"]);
-        String::from_utf8(run(&mut empty, 128, false, false)?)?
-            .trim()
-            .to_owned()
-    };
-    let mut cmd = command(project);
-    cmd.args([
-        "diff",
-        "--numstat",
-        "-z",
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--relative",
-        &base,
-        "--",
-        ".",
-    ]);
-    let numbers = run(&mut cmd, STATUS_LIMIT, false, false)?;
-    let mut additions: u64 = 0;
-    let mut deletions: u64 = 0;
-    for row in numbers.split(|&b| b == 0).filter(|row| !row.is_empty()) {
-        // A third field may contain literal tabs, newlines or non-UTF-8 bytes.
-        let mut fields = row.splitn(3, |&b| b == b'\t');
-        for total in [&mut additions, &mut deletions] {
-            let field = fields.next().ok_or("Git 返回了无效的 numstat 记录")?;
-            if field != b"-" {
-                *total += std::str::from_utf8(field)?.parse::<u64>()?;
-            }
-        }
+    let (entries, numbers) = status_and_numstat(project)?;
+    let count = status_rows(&entries).count();
+    let (mut additions, mut deletions) = (0u64, 0u64);
+    for result in numstat_rows(&numbers) {
+        let (_, (added, deleted)) = result?;
+        additions += added.unwrap_or(0);
+        deletions += deleted.unwrap_or(0);
     }
     Ok(format!("{count} {additions} {deletions}").into_bytes())
 }
@@ -957,6 +1022,57 @@ mod tests {
         );
         assert!(resolve_commit(&repo.0, "--help").is_err());
         assert!(validate_path(&repo.0, Path::new("../escape")).is_err());
+    }
+
+    #[test]
+    fn status_scopes_unborn_and_committed_changes_to_a_subdirectory() {
+        let repo = Fixture::new();
+        repo.git(&["init", "--quiet"]);
+        repo.git(&["config", "user.name", "Status Test"]);
+        repo.git(&["config", "user.email", "status@example.invalid"]);
+        let dir = repo.0.join("prefix\nwith-tab\t");
+        fs::create_dir(&dir).unwrap();
+        fs::write(repo.0.join("outside"), "outside\n").unwrap();
+        fs::write(dir.join("staged"), "a\nb\n").unwrap();
+        assert_eq!(summary(&dir).unwrap(), b"1 0 0");
+        repo.git(&["add", "."]);
+        assert_eq!(summary(&dir).unwrap(), b"1 2 0");
+        assert_eq!(summary(&repo.0).unwrap(), b"2 3 0");
+        repo.commit("initial");
+        assert_eq!(summary(&repo.0).unwrap(), b"0 0 0");
+        fs::write(dir.join("staged"), "a\n").unwrap();
+        fs::write(dir.join("untracked"), format!("{}\nend", "x".repeat(32767))).unwrap();
+        fs::write(repo.0.join("outside"), "outside\nchange\n").unwrap();
+        assert_eq!(summary(&dir).unwrap(), b"2 0 1");
+        assert_eq!(summary(&repo.0).unwrap(), b"3 1 1");
+        let rows = length_prefixed_fields(&status_with_stats(&dir).unwrap()).unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[1], b"staged");
+        assert_eq!(rows[3], b"1");
+        assert_eq!(rows[5], b"untracked");
+        assert_eq!(rows[6], b"2");
+    }
+
+    #[test]
+    fn capture_drains_both_pipes_and_cancels_process_groups() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf first; printf error >&2; printf second"]);
+        assert_eq!(read_git(&mut cmd, 11, &|| false).unwrap(), b"firstsecond");
+        for script in ["exec /usr/bin/yes", "exec /usr/bin/yes >&2"] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script]);
+            let err = read_git(&mut cmd, 32, &|| false).unwrap_err();
+            assert!(err.to_string().contains("超过大小上限"));
+        }
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "/bin/sleep 8 & wait"]);
+        let start = Instant::now();
+        let err = read_git(&mut cmd, 16, &|| {
+            start.elapsed() > Duration::from_millis(75)
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "已取消");
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 
     #[test]

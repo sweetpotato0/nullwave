@@ -92,24 +92,9 @@ final class OneTelemetry: ObservableObject {
 
 func branchName(at project: URL) async -> String? {
     guard project.isFileURL, !Task.isCancelled else { return nil }
-    let result = await Task.detached(priority: .utility) { () -> String? in
-        func git(_ arguments: [String]) -> String? {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            process.arguments = ["-C", project.path] + arguments
-            let output = Pipe()
-            process.standardOutput = output
-            process.standardInput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            do { try process.run() } catch { return nil }
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            let value = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
-            return value.isEmpty ? nil : value
-        }
-        if let branch = git(["symbolic-ref", "--quiet", "--short", "HEAD"]) { return branch }
-        return git(["rev-parse", "--verify", "--short", "HEAD"]).map { "HEAD · " + $0 }
-    }.value
-    return Task.isCancelled ? nil : result
+    let worker = Task.detached(priority: .utility) { try? WorktreeDevelopment.branch(in: project) }
+    return await withTaskCancellationHandler {
+        let value = await worker.value
+        return Task.isCancelled ? nil : value
+    } onCancel: { worker.cancel() }
 }

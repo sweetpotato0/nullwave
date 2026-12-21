@@ -334,11 +334,16 @@ final class ToolTerminal: ObservableObject {
     private var outputTPSTracker = OutputTPSTracker()
     var outputTPS: Double { outputTPSTracker.rate() }
     var outputTPSIsEstimated: Bool { outputTPSTracker.estimated }
-    private var estimatedTokenTotal = 0.0
+    private var estimate = NWTerminalEstimate()
+    private(set) var publishingStream = false
     @Published private(set) var estimatedTokenCount = 0
     private var input = Data()
     private var inFlight = false
     private var started = false
+    private var deferredLaunch = false
+    private var legacyThreadIDs: Set<String>?
+    private var launchLookup: Task<Void, Never>?
+    var isStarting: Bool { launchLookup != nil }
     private var closed = false
     private var ready = false
     private(set) var launchVersion = UUID()
@@ -346,6 +351,7 @@ final class ToolTerminal: ObservableObject {
     private(set) var lastTerminalOutput: Date?
     private let sessionToken = UUID().uuidString
     private var renderer: ToolScreen?
+    private var screenRequested = false
     private var pendingInput: [(text: String, submit: Bool)] = []
     private var typography = TerminalTypography()
     private var recoveringScreen = false
@@ -365,14 +371,52 @@ final class ToolTerminal: ObservableObject {
         self.codexTUICommandHint = codexTUICommandHint
     }
 
-    func start(initialPrompt: String? = nil, restoring: Bool = false) {
+    func deferLaunch(legacyThreadIDs: Set<String>? = nil) {
         guard !started, !closed else { return }
+        deferredLaunch = true
+        self.legacyThreadIDs = legacyThreadIDs
+        statusText = "未启动"
+    }
+
+    func startIfDeferred() {
+        if deferredLaunch { start() }
+    }
+
+    func start(initialPrompt: String? = nil, restoring: Bool = false) {
+        guard !started, !closed, !isStarting else { return }
         if restoring {
             statusText = codexSessionID == nil ? "正在恢复 Codex 会话" : "等待启动"
             return
         }
+        deferredLaunch = false
+        guard tool == .claude || legacyThreadIDs != nil else {
+            launch(initialPrompt: initialPrompt, resumeClaude: false)
+            return
+        }
+        // A terminal may be closed while its saved identity is being checked.
+        // Leave the PTY and WebKit unallocated until the lookup completes.
+        let legacy = legacyThreadIDs
+        legacyThreadIDs = nil
+        launchLookup = Task { [weak self, badgeReader, projectURL, id] in
+            var codexID: String?
+            var resumeClaude = false
+            if let legacy {
+                codexID = await badgeReader.latestCodexThreadID(project: projectURL, in: legacy)
+            } else {
+                resumeClaude = await badgeReader.hasClaudeTranscript(id: id, project: projectURL)
+            }
+            guard !Task.isCancelled, let self, !self.closed else { return }
+            self.launchLookup = nil
+            if legacy != nil { self.codexSessionID = codexID }
+            self.launch(initialPrompt: initialPrompt, resumeClaude: resumeClaude)
+        }
+        badgePhase = .connecting
+        statusText = "正在恢复会话"
+    }
+
+    private func launch(initialPrompt: String?, resumeClaude: Bool) {
         started = true
-        estimatedTokenTotal = 0
+        estimate = NWTerminalEstimate()
         estimatedTokenCount = 0
         guard let command = tool.executableURL else {
             badgePhase = .failed
@@ -445,7 +489,7 @@ final class ToolTerminal: ObservableObject {
                     env["NULLWAVE_CLAUDE_PLUGIN"] = resources.appendingPathComponent("session-observer").path
                 }
                 env["NULLWAVE_CLAUDE_ID"] = id.uuidString.lowercased()
-                env["NULLWAVE_CLAUDE_MODE"] = hasClaudeTranscript() ? "--resume" : "--session-id"
+                env["NULLWAVE_CLAUDE_MODE"] = resumeClaude ? "--resume" : "--session-id"
             }
             arguments += [shell, "-lic", #"exec "$NULLWAVE_AGENT_RUNNER""#]
         }
@@ -494,7 +538,7 @@ final class ToolTerminal: ObservableObject {
         source.setCancelHandler { Darwin.close(observed) }
         source.setEventHandler { [weak self] in self?.readAvailable() }
         source.resume()
-        renderer = ToolScreen(owner: self, directory: resources)
+        if screenRequested { attachScreen() }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var status: Int32 = 0
             var result: pid_t
@@ -504,49 +548,17 @@ final class ToolTerminal: ObservableObject {
         }
     }
 
-    func restoreCodexSession(_ sessionID: String?) {
-        guard tool == .codex, !closed, !started else { return }
-        codexSessionID = sessionID.flatMap { UUID(uuidString: $0)?.uuidString.lowercased() }
-        start()
-    }
-
-    /// Claude uses project-scoped transcripts. Only look up this tab's own UUID.
-    private func hasClaudeTranscript() -> Bool {
-        let fm = FileManager.default
-        let base = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].map { URL(fileURLWithPath: $0) }
-            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
-        let projects = base.appendingPathComponent("projects", isDirectory: true)
-        let name = id.uuidString.lowercased() + ".jsonl"
-        let directories = (try? fm.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil)) ?? []
-        for directory in directories {
-            let file = directory.appendingPathComponent(name)
-            guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
-            defer { try? handle.close() }
-            // Session metadata is stored near the head. Avoid parsing an entire large
-            // conversation on the UI thread when an unrelated archive lacks metadata.
-            var pending = Data()
-            var remaining = 2 * 1_048_576
-            while remaining > 0, let chunk = try? handle.read(upToCount: min(remaining, 32_768)), !chunk.isEmpty {
-                remaining -= chunk.count
-                pending.append(chunk)
-                while let end = pending.firstIndex(of: 10) {
-                    let line = Data(pending[..<end])
-                    pending.removeSubrange(...end)
-                    guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                          row["sessionId"] as? String == id.uuidString.lowercased(),
-                          let cwd = row["cwd"] as? String else { continue }
-                    return URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath().path == projectURL.path
-                }
-                // Conversation data may contain very large embedded tool payloads.
-                // Skip an oversized line instead of allocating the entire record.
-                if pending.count > 1_048_576 { pending.removeAll() }
-            }
-        }
-        return false
+    func attachScreen() {
+        screenRequested = true
+        guard started, !closed, renderer == nil,
+              let resources = Bundle.main.resourceURL?.appendingPathComponent("Terminal"),
+              FileManager.default.fileExists(atPath: resources.appendingPathComponent("index.html").path) else { return }
+        objectWillChange.send()
+        renderer = ToolScreen(owner: self, directory: resources)
     }
 
     func restart() {
-        guard !closed, !isRunning, child == 0 else { return }
+        guard !closed, !isRunning, !isStarting, child == 0 else { return }
         localInputVersion = UUID()
         lastTerminalOutput = nil
         launchVersion = UUID()
@@ -560,8 +572,6 @@ final class ToolTerminal: ObservableObject {
         kimiSessionEnded = false
         kimiToken = UUID().uuidString + UUID().uuidString
         kimiOutputTail.removeAll()
-        estimatedTokenTotal = 0
-        estimatedTokenCount = 0
         codexIdentityLookup?.cancel()
         codexIdentityLookup = nil
         codexIdentity = nil
@@ -593,6 +603,9 @@ final class ToolTerminal: ObservableObject {
     func close() {
         guard !closed else { return }
         closed = true
+        launchLookup?.cancel()
+        launchLookup = nil
+        legacyThreadIDs = nil
         codexIdentityLookup?.cancel()
         codexIdentityLookup = nil
         if child > 0 {
@@ -602,11 +615,14 @@ final class ToolTerminal: ObservableObject {
         }
         stopIO()
         stopActivityObservation()
+        output = Data()
+        pendingInput = []
+        screenRequested = false
+        renderer = nil
         isRunning = false
         turnStatus = nil
         badgePhase = .idle
         statusText = "已关闭"
-        renderer = nil
     }
 
     private func exited(_ pid: pid_t, status: Int32) {
@@ -640,20 +656,13 @@ final class ToolTerminal: ObservableObject {
 
     private func readAvailable() {
         guard master >= 0 else { return }
+        let previous = estimate.quarters
         var bytes = [UInt8](repeating: 0, count: 32_768)
         while output.count < 256 * 1024 {
             let count = Darwin.read(master, &bytes, bytes.count)
             if count > 0 {
                 lastTerminalOutput = Date()
-                let text = String(decoding: bytes[..<count], as: UTF8.self)
-                let withoutANSI = text.replacingOccurrences(of: #"\x{1B}\[[0-?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
-                let visibleScalars = withoutANSI.unicodeScalars.filter { $0.properties.generalCategory != .control }
-                if !visibleScalars.isEmpty {
-                    let visible = String(String.UnicodeScalarView(visibleScalars))
-                    _ = outputTPSTracker.record(visible)
-                    estimatedTokenTotal += OutputTPSTracker.estimatedTokens(in: visible)
-                    estimatedTokenCount = Int(estimatedTokenTotal.rounded())
-                }
+                estimate = nw_terminal_estimate(estimate, bytes, count)
                 if tool == .kimi, kimiSessionID == nil, !kimiSessionEnded {
                     // Kimi can immediately redraw its TUI after /new or /resume. Observe
                     // its lifecycle notice before the renderer coalesces that output.
@@ -676,6 +685,18 @@ final class ToolTerminal: ObservableObject {
             break
         }
         if output.count >= 256 * 1024, !paused, let readSource { readSource.suspend(); paused = true }
+        if estimate.quarters > previous {
+            _ = outputTPSTracker.record(estimatedTokens: Double(estimate.quarters - previous) / 4)
+            let total = Int((Double(estimate.quarters) / 4).rounded())
+            if total != estimatedTokenCount {
+                publishingStream = true
+                estimatedTokenCount = total
+                publishingStream = false
+            }
+        }
+        // An unseen tab still needs xterm to drain output, deliver status
+        // events and resume the PTY when the bounded output queue fills.
+        if !output.isEmpty, renderer == nil { attachScreen() }
         flushOutput()
     }
 
@@ -823,6 +844,12 @@ final class ToolTerminal: ObservableObject {
     }
 
     private func stage(_ text: String, submitted: Bool) {
+        startIfDeferred()
+        if isStarting {
+            pendingInput.append((text, submitted))
+            screenRequested = true
+            return
+        }
         guard isRunning else {
             if !closed, !text.isEmpty { launchDraft = (launchDraft ?? "") + text }
             return
@@ -832,13 +859,17 @@ final class ToolTerminal: ObservableObject {
         let safe = tool == .shell ? filtered.components(separatedBy: .newlines).joined(separator: " ").replacingOccurrences(of: "\t", with: " ") : filtered
         guard ready else {
             pendingInput.append((safe, submitted))
+            if renderer == nil { attachScreen() }
             return
         }
         renderer?.web.callAsyncJavaScript("window.stageText(value, submitted)", arguments: ["value": safe, "submitted": submitted], in: nil, in: .page, completionHandler: nil)
     }
 
     fileprivate func acceptPreview(_ value: String) {
-        if preview != value { preview = value }
+        guard preview != value else { return }
+        publishingStream = true
+        preview = value
+        publishingStream = false
     }
 
     fileprivate func recordCommand(_ text: String) {
@@ -859,6 +890,8 @@ final class ToolTerminal: ObservableObject {
     fileprivate var webView: WKWebView? { renderer?.web }
 
     deinit {
+        launchLookup?.cancel()
+        codexIdentityLookup?.cancel()
         activityRefresh?.cancel()
         activitySource?.cancel()
         if let claudeObserver { try? FileManager.default.removeItem(at: claudeObserver) }
@@ -950,7 +983,9 @@ struct ToolTerminalView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if terminal.webView != nil {
+            if terminal.isStarting {
+                ProgressView(terminal.statusText).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if terminal.webView != nil {
                 ToolWebHost(terminal: terminal, typography: typography, isPrimary: isPrimary)
                 if !terminal.isRunning {
                     HStack {
@@ -959,6 +994,14 @@ struct ToolTerminalView: View {
                         Button("重新启动") { terminal.restart() }.controlSize(.small)
                     }.font(.caption).padding(.horizontal, 10).padding(.vertical, 5)
                 }
+            } else if terminal.isRunning {
+                VStack(spacing: 12) {
+                    Image(systemName: "terminal").font(.system(size: 30)).foregroundColor(phosphor)
+                    Text(terminal.statusText).font(.headline)
+                    Text("终端进程仍在运行，正在准备显示画面。")
+                        .foregroundStyle(.secondary)
+                    Button("重新连接画面") { terminal.attachScreen() }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "terminal").font(.system(size: 30)).foregroundColor(phosphor)
@@ -1014,6 +1057,7 @@ struct ToolTerminalView: View {
         }
         .background(surface)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear { terminal.attachScreen() }
     }
 
 }

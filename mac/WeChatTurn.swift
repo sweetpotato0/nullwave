@@ -62,6 +62,10 @@ final class WeChatTurn {
             guard slot.phase != .running else { return "会话忙，本次消息未发送。" }
             target.project.resolve(in: shelf)?.prepareBackgroundAgent(slot)
             if let terminal = slot.terminal {
+                if terminal.isStarting {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    continue
+                }
                 guard terminal.isRunning, terminal.badgePhase != .failed else { return "终端不可用，请在 Mac 检查或重启。" }
                 if terminal.agentScreenReady, let last = terminal.lastTerminalOutput, Date().timeIntervalSince(last) > 0.6,
                    let frame = await terminal.agentFrame(), !frame.lines.isEmpty {

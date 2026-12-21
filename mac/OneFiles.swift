@@ -670,7 +670,7 @@ struct OneFiles: View {
     @State private var searchMode = 0
     @State private var searchQuery = ""
     @State private var fileMatches: [String] = []
-    @State private var contentMatches: [(path: String, line: Int, text: String)] = []
+    @State private var contentMatches = ProjectSearchResults.empty
     @State private var searchError: String?
     @State private var searchRevision = UUID()
     @State private var searchTask: Task<Void, Never>?
@@ -785,6 +785,10 @@ struct OneFiles: View {
         }
         .onChange(of: searchQuery) { _ in runSearch() }
         .onChange(of: searchMode) { _ in runSearch() }
+        .onChange(of: project) { _ in
+            collapsedSearchPaths.removeAll()
+            runSearch()
+        }
         .onDisappear { searchTask?.cancel() }
         .foregroundColor(palette.text)
         .quickLookPreview($quickLookURL)
@@ -1012,11 +1016,6 @@ struct OneFiles: View {
         .padding(.vertical, 6)
     }
 
-    private var contentPaths: [String] {
-        var seen = Set<String>()
-        return contentMatches.compactMap { seen.insert($0.path).inserted ? $0.path : nil }
-    }
-
     private var quickOpenPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
             PaletteSearch(query: $searchQuery, move: { delta in
@@ -1069,7 +1068,7 @@ struct OneFiles: View {
             }
             if !searchQuery.isEmpty {
                 if searchMode == 1 {
-                    Text("\(contentPaths.count) 个文件，\(contentMatches.count) 处匹配（最多 200 行）")
+                    Text("\(contentMatches.groups.count) 个文件，\(contentMatches.count) 处匹配（最多 200 行）")
                         .font(.system(size: 10)).foregroundStyle(fileMuted)
                 }
                 ScrollView {
@@ -1083,10 +1082,11 @@ struct OneFiles: View {
                                 }.buttonStyle(.plain)
                             }
                         } else {
-                            ForEach(contentPaths, id: \.self) { path in
+                            ForEach(contentMatches.groups, id: \.path) { group in
+                                let path = group.path
                                 DisclosureGroup(isExpanded: Binding(get: { !collapsedSearchPaths.contains(path) }, set: { if $0 { collapsedSearchPaths.remove(path) } else { collapsedSearchPaths.insert(path) } })) {
-                                    ForEach(Array(contentMatches.filter { $0.path == path }.enumerated()), id: \.offset) { _, hit in
-                                        Button { openSearchHit(hit) } label: {
+                                    ForEach(group.hits, id: \.line) { hit in
+                                        Button { openSearchHit(path, hit) } label: {
                                             HStack(alignment: .top, spacing: 5) {
                                                 Text("\(hit.line)").foregroundStyle(palette.blue)
                                                 Text(hit.text).lineLimit(2)
@@ -1099,7 +1099,7 @@ struct OneFiles: View {
                             }
                         }
                         if searchError == nil && searchMode == 0 && fileMatches.isEmpty { Text("没有匹配文件").font(.system(size: 10)).foregroundStyle(fileMuted).padding(6) }
-                        if searchError == nil && searchMode == 1 && contentMatches.isEmpty { Text("没有内容匹配").font(.system(size: 10)).foregroundStyle(fileMuted).padding(6) }
+                        if searchError == nil && searchMode == 1 && contentMatches.count == 0 { Text("没有内容匹配").font(.system(size: 10)).foregroundStyle(fileMuted).padding(6) }
                     }
                 }.frame(maxHeight: searchMode == 1 ? .infinity : 180)
             }
@@ -1108,7 +1108,7 @@ struct OneFiles: View {
 
     private func runSearch() {
         searchTask?.cancel(); let revision = UUID(); searchRevision = revision
-        fileMatches = []; contentMatches = []; searchError = nil
+        fileMatches = []; contentMatches = .empty; searchError = nil
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty || quickOpen else { return }
         let root = project, mode = searchMode
@@ -1122,7 +1122,7 @@ struct OneFiles: View {
                 } else {
                     let result = try await GitChanges.searchContent(query, in: root)
                     guard !Task.isCancelled, searchRevision == revision else { return }
-                    contentMatches = result.map { (path: $0.0, line: $0.1, text: $0.2) }
+                    contentMatches = result
                 }
             } catch {
                 guard !Task.isCancelled, searchRevision == revision else { return }
@@ -1138,12 +1138,12 @@ struct OneFiles: View {
         }
     }
 
-    private func openSearchHit(_ hit: (path: String, line: Int, text: String)) {
+    private func openSearchHit(_ path: String, _ hit: ProjectSearchResults.Hit) {
         navigate {
             browser.showingDiff = false; rootOpen = true
             browser.markdownSource = true
             browser.documentPosition.requestedLine = hit.line
-            browser.revealFile(hit.path, root: project)
+            browser.revealFile(path, root: project)
         }
     }
 

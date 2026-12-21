@@ -95,8 +95,20 @@ struct WorkspaceSlot: Identifiable {
 }
 
 @MainActor
+private protocol StreamingSession: ObservableObject {
+    var publishingStream: Bool { get }
+}
+
+extension Session: StreamingSession {}
+extension ClaudeSession: StreamingSession {}
+extension ToolTerminal: StreamingSession {}
+
+@MainActor
 final class Workspace: ObservableObject {
-    @Published private(set) var slots: [WorkspaceSlot] = []
+    var statusInvalidated: (() -> Void)?
+    @Published private(set) var slots: [WorkspaceSlot] = [] {
+        didSet { statusInvalidated?() }
+    }
     @Published private(set) var selectedID: UUID?
     @Published private(set) var splitTerminalID: UUID?
     @Published private(set) var codexTUISwitchState: CodexTUISwitchState = .idle
@@ -127,16 +139,28 @@ final class Workspace: ObservableObject {
     private var isCurrentProject = true
     private var previousNativeSelection: String?
     private var uiUpdateScheduled = false
+    private var previewUpdate: Task<Void, Never>?
     private var codexTUISwitchTask: Task<Void, Never>?
     private var codexTUISlotID: UUID?
     private var codexTUICommandHint: CodexTUICommandHint?
 
-    // Child sessions can publish many times while a streamed response or PTY
-    // output is arriving. Coalesce those notifications into one SwiftUI
-    // invalidation per main run-loop turn so sidebar, top bar, and terminal do
-    // not all rebuild for every packet.
-    private func scheduleUIUpdate() {
+    // Live transcripts observe their session directly. Share one trailing
+    // preview refresh across background streams. Any prompt, approval or other
+    // state change refreshes the whole workspace on the next run-loop turn.
+    private func scheduleUIUpdate(backgroundStream: Bool = false) {
         guard !uiUpdateScheduled else { return }
+        if backgroundStream {
+            guard previewUpdate == nil else { return }
+            previewUpdate = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.previewUpdate = nil
+                self.objectWillChange.send()
+            }
+            return
+        }
+        previewUpdate?.cancel()
+        previewUpdate = nil
         uiUpdateScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -198,6 +222,7 @@ final class Workspace: ObservableObject {
 
     var projectURL: URL? { browser.projectURL }
     var history: [SessionThread] { historyIndex ?? [] }
+    func historyThread(id: String) -> SessionThread? { historyByID[id] }
     var sidebarLoadError: String? {
         browser.historyLoadError ?? (browser.phase == .failed ? browser.errorMessage : nil)
     }
@@ -425,25 +450,15 @@ final class Workspace: ObservableObject {
             if spec.tool == .claude, spec.presentation != .console, let id = spec.sessionID, UUID(uuidString: id) != nil {
                 restoreClaudeTranscript(spec, sessionID: id)
             } else {
-                // Restored terminals are live workspace items. Start them as
-                // soon as the project is available so their rows never sit in
-                // a manual "waiting to launch" state.
+                // Recreate the row and session identity now. A dormant tab
+                // needs neither a CLI process nor a WebKit renderer.
                 let recoverLegacyCodex = spec.tool == .codex && spec.codexSessionID == nil
                     && codexTerminals.count == 1 && saved.selectedTerminal == spec.id
                 openTerminal(spec.tool, id: spec.id, name: spec.name, codexSessionID: spec.codexSessionID,
                              antigravitySessionID: spec.antigravitySessionID,
                              kimiSessionID: spec.kimiSessionID,
-                             select: false, restoring: recoverLegacyCodex)
-                if recoverLegacyCodex, let terminal = slots.first(where: { $0.id == spec.id })?.terminal,
-                   let projectURL {
-                    let savedThreadIDs = Set(saved.historyIndex?.map(\.id) ?? [])
-                    Task { [weak terminal] in
-                        let sessionID = await Task.detached(priority: .utility) {
-                            await TerminalBadgeReader().latestCodexThreadID(project: projectURL, in: savedThreadIDs)
-                        }.value
-                        terminal?.restoreCodexSession(sessionID)
-                    }
-                }
+                             select: false, deferred: true,
+                             legacyThreadIDs: recoverLegacyCodex ? Set(saved.historyIndex?.map(\.id) ?? []) : nil)
             }
         }
         if let chosen = saved.selectedTerminal { selectSlot(chosen) }
@@ -589,7 +604,7 @@ final class Workspace: ObservableObject {
             sequence += 1
             let slot = WorkspaceSlot(id: UUID(), session: Session(), target: nil, sequence: sequence, claude: session)
             addSlot(slot)
-            observers[slot.id] = session.objectWillChange.sink { [weak self] _ in self?.scheduleUIUpdate() }
+            observers[slot.id] = observe(session, for: slot.id)
             return slot
         default: return nil
         }
@@ -598,7 +613,7 @@ final class Workspace: ObservableObject {
     func prepareBackgroundAgent(_ slot: WorkspaceSlot) {
         guard let projectURL, slots.contains(where: { $0.id == slot.id && $0.session === slot.session }) else { return }
         if let terminal = slot.terminal {
-            if terminal.statusText == "等待启动" { terminal.start() }
+            terminal.startIfDeferred()
         } else if slot.session.isRestoredTab, slot.session.canNavigate, let target = slot.target {
             slot.session.openProject(projectURL, destination: .resume(target))
         }
@@ -620,9 +635,7 @@ final class Workspace: ObservableObject {
                                             resumeID: task.conversationID ?? existing.claude?.sessionID)
                 slots[index].claude = session
                 slots[index].customTitle = "定时 · " + task.name
-                observers[existing.id] = session.objectWillChange.sink { [weak self] _ in
-                    self?.scheduleUIUpdate()
-                }
+                observers[existing.id] = observe(session, for: existing.id)
                 return slots[index]
             }
             if existing.claude == nil, (existing.session.phase == .failed || existing.session.phase == .idle) {
@@ -659,7 +672,7 @@ final class Workspace: ObservableObject {
                                      claude: session, customTitle: title)
             addSlot(slot)
             slots[slots.count - 1].scheduledTaskID = task.id
-            observers[slot.id] = session.objectWillChange.sink { [weak self] _ in self?.scheduleUIUpdate() }
+            observers[slot.id] = observe(session, for: slot.id)
             return slots.last
         }
     }
@@ -681,9 +694,7 @@ final class Workspace: ObservableObject {
             let slot = WorkspaceSlot(id: UUID(), session: Session(), target: nil,
                                      sequence: sequence, claude: session, customTitle: name)
             addSlot(slot)
-            observers[slot.id] = session.objectWillChange.sink { [weak self] _ in
-                self?.scheduleUIUpdate()
-            }
+            observers[slot.id] = observe(session, for: slot.id)
             selectSlot(slot.id)
         }
     }
@@ -831,9 +842,7 @@ final class Workspace: ObservableObject {
                 }
                 self.slots[index].terminal = terminal
                 self.slots[index].isCodexTUI = true
-                self.codexTUITerminalObservers[slotID] = terminal.objectWillChange.sink { [weak self] _ in
-                    self?.scheduleUIUpdate()
-                }
+                self.codexTUITerminalObservers[slotID] = self.observe(terminal, for: slotID)
                 terminal.start()
                 guard terminal.isRunning else {
                     self.codexTUITerminalObservers[slotID] = nil
@@ -988,6 +997,7 @@ final class Workspace: ObservableObject {
     func openTerminal(_ tool: WorkbenchTool, id: UUID = UUID(), name: String? = nil, codexSessionID: String? = nil,
                       antigravitySessionID: String? = nil, kimiSessionID: String? = nil,
                       select: Bool = true, initialPrompt: String? = nil, restoring: Bool = false,
+                      deferred: Bool = false, legacyThreadIDs: Set<String>? = nil,
                       reviewsUncommittedChanges: Bool = false) -> UUID? {
         guard let projectURL else { return nil }
         sequence += 1
@@ -997,9 +1007,10 @@ final class Workspace: ObservableObject {
         let slot = WorkspaceSlot(id: id, session: Session(), target: nil, sequence: sequence,
                                  terminal: terminal, customTitle: name)
         addSlot(slot)
-        observers[id] = terminal.objectWillChange.sink { [weak self] _ in self?.scheduleUIUpdate() }
+        observers[id] = observe(terminal, for: id)
+        if deferred { terminal.deferLaunch(legacyThreadIDs: legacyThreadIDs) }
         if select { selectSlot(id) }
-        terminal.start(initialPrompt: initialPrompt, restoring: restoring)
+        if !deferred { terminal.start(initialPrompt: initialPrompt, restoring: restoring) }
         return id
     }
 
@@ -1008,8 +1019,12 @@ final class Workspace: ObservableObject {
     }
 
     func prepareSplitShell() {
-        if let splitTerminalID, splitTerminalID != selectedID, splitTerminal != nil { return }
+        if let splitTerminalID, splitTerminalID != selectedID, let splitTerminal {
+            splitTerminal.startIfDeferred()
+            return
+        }
         if let existing = slots.first(where: { $0.id != selectedID && $0.terminal?.tool == .shell }) {
+            existing.terminal?.startIfDeferred()
             splitTerminalID = existing.id
         } else {
             splitTerminalID = openTerminal(.shell, select: false)
@@ -1023,6 +1038,7 @@ final class Workspace: ObservableObject {
             selectedID = slots.first(where: { $0.id != id })?.id
             attachRestoredSelection()
         }
+        slot.terminal?.startIfDeferred()
         splitTerminalID = id
     }
 
@@ -1032,7 +1048,7 @@ final class Workspace: ObservableObject {
         let claude = ClaudeSession(projectURL: projectURL, resumeID: sessionID)
         addSlot(WorkspaceSlot(id: spec.id, session: Session(), target: nil, sequence: sequence,
                               claude: claude, customTitle: spec.name))
-        observers[spec.id] = claude.objectWillChange.sink { [weak self] _ in self?.scheduleUIUpdate() }
+        observers[spec.id] = observe(claude, for: spec.id)
     }
 
     func newCodexSession(whenReady action: @escaping (Session) -> Void) {
@@ -1103,9 +1119,12 @@ final class Workspace: ObservableObject {
     }
 
     @discardableResult
-    private func observe(_ session: Session, for id: UUID) -> AnyCancellable {
-        session.objectWillChange.sink { [weak self] _ in
-            self?.scheduleUIUpdate()
+    private func observe<S: StreamingSession>(_ session: S, for id: UUID) -> AnyCancellable {
+        session.objectWillChange.sink { [weak self, weak session] _ in
+            guard let self, let session else { return }
+            if !session.publishingStream { self.statusInvalidated?() }
+            let background = !self.isCurrentProject || self.selectedID != id
+            self.scheduleUIUpdate(backgroundStream: background && session.publishingStream)
         }
     }
 
@@ -1163,7 +1182,9 @@ final class Workspace: ObservableObject {
     }
 
     private func attachRestoredSelection() {
-        guard isCurrentProject, let slot = selectedSlot, slot.session.isRestoredTab,
+        guard isCurrentProject, let slot = selectedSlot else { return }
+        slot.terminal?.startIfDeferred()
+        guard slot.session.isRestoredTab,
               let target = slot.target, let projectURL else { return }
         guard promoteBrowser(browser, into: slot.id, target: target) else {
             slot.session.openProject(projectURL, destination: .resume(target))
@@ -1176,11 +1197,6 @@ final class Workspace: ObservableObject {
         previousNativeSelection = selectedSlot?.nativeID ?? previousNativeSelection
         selectedID = id
         attachRestoredSelection()
-        // A restored terminal from an older saved layout may still carry the
-        // pre-launch marker. Selecting it should attach immediately.
-        if let terminal = slot.terminal, terminal.statusText == "等待启动" {
-            terminal.start()
-        }
         if slot.session.phase == .failed, slot.session.threadID == nil,
            let target = slot.target, let projectURL {
             slot.session.openProject(projectURL, destination: .resume(target))
@@ -1361,7 +1377,7 @@ final class Workspace: ObservableObject {
         guard projectURL != nil else { return }
         openTerminal(terminal.tool, id: terminal.id, name: terminal.name, codexSessionID: terminal.codexSessionID,
                      antigravitySessionID: terminal.antigravitySessionID, kimiSessionID: terminal.kimiSessionID,
-                     select: true, restoring: terminal.tool == .codex)
+                     select: true)
         objectWillChange.send()
     }
 

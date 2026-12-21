@@ -21,9 +21,14 @@ struct SessionThread: Identifiable, Codable, Equatable {
     var cliVersion: String? = nil
     var cwd: String? = nil
 
-    var workingDirectory: URL? {
+    // Sidebar scans resolve paths in Rust, off the main actor.
+    var recordedDirectory: URL? {
         guard let cwd, !cwd.isEmpty else { return nil }
-        return URL(fileURLWithPath: cwd, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+        return URL(fileURLWithPath: cwd, isDirectory: true)
+    }
+
+    var workingDirectory: URL? {
+        recordedDirectory?.standardizedFileURL.resolvingSymlinksInPath()
     }
 }
 
@@ -87,11 +92,13 @@ struct OutputTPSTracker {
     }
 
     mutating func record(_ text: String, at date: Date = Date()) -> Double? {
+        record(estimatedTokens: Self.estimatedTokens(in: text), at: date)
+    }
+
+    mutating func record(estimatedTokens: Double, at date: Date = Date()) -> Double? {
         guard finishedAt == nil else { return nil }
-        // Estimate English at roughly four visible characters per token and
-        // count non-ASCII scalars individually, which better fits CJK output.
         if startedAt == nil { begin(at: date) }
-        tokenCount += Self.estimatedTokens(in: text)
+        tokenCount += estimatedTokens
         guard let startedAt else { return nil }
         let elapsed = date.timeIntervalSince(startedAt)
         guard elapsed >= 0.25 else { return nil }
@@ -99,10 +106,7 @@ struct OutputTPSTracker {
     }
 
     static func estimatedTokens(in text: String) -> Double {
-        text.unicodeScalars.reduce(into: 0.0) { count, scalar in
-            guard !CharacterSet.whitespacesAndNewlines.contains(scalar) else { return }
-            count += scalar.value < 128 ? 0.25 : 1
-        }
+        Double(NWTokenEstimate().adding(text).last_quarters) / 4
     }
 
     func rate(at date: Date = Date()) -> Double {
@@ -706,9 +710,12 @@ final class Session: ObservableObject {
     @Published private(set) var projectURL: URL?
     @Published private(set) var workingDirectory: URL?
     @Published private(set) var relatedWorktreeDirectories: [URL] = []
+    private var liveDirectories: WorktreeDevelopment.Scanner?
     @Published private(set) var worktreeScanRevision = 0
     @Published private(set) var threads: [SessionThread] = []
     @Published private(set) var messages: [SessionMessage] = []
+    private(set) var publishingStream = false
+    let tokenIndex = TranscriptTokenIndex()
     @Published private(set) var warnings: [CodexTUIEvent] = []
     func transcriptMessage(id: String) -> SessionMessage? {
         guard let index = messageIndex[id], messages.indices.contains(index), messages[index].id == id else { return nil }
@@ -722,7 +729,10 @@ final class Session: ObservableObject {
         return cachedTranscriptRows
     }
     @Published private(set) var threadID: String?
-    @Published private(set) var phase: SessionPhase = .idle
+    private(set) var runVersion: UInt = 0
+    @Published private(set) var phase: SessionPhase = .idle {
+        didSet { if phase == .running && oldValue != .running { runVersion &+= 1 } }
+    }
     @Published private(set) var reconnectStatus: CodexReconnectStatus?
     private(set) var readyStatusText = "就绪"
     @Published private(set) var errorMessage: String?
@@ -928,6 +938,7 @@ final class Session: ObservableObject {
     private var collaborationCountedNativeItems = Set<String>()
     private var messageIndex: [String: Int] = [:]
     private var listRevision = 0
+    private var historyLookup: Task<Void, Never>?
     private var historyRequestInFlight = false
     @Published private(set) var historyLoadError: String?
     var historyWillLoad: (() -> Void)?
@@ -936,8 +947,9 @@ final class Session: ObservableObject {
     var onOpenCodexTUI: ((String) -> Void)?
     var mcpOAuthLoginDidComplete: ((String, String?, String?, Bool, String?) -> Void)?
 
-    private func markTranscriptChanged(from index: Int) {
+    private func markTranscriptChanged(from index: Int, delta: String? = nil) {
         transcriptDirtyFrom = min(transcriptDirtyFrom ?? index, index)
+        tokenIndex.invalidate(from: index, delta: index == messages.count - 1 ? delta : nil)
     }
 
     private func synchronizeTranscriptRows() {
@@ -1194,18 +1206,18 @@ final class Session: ObservableObject {
 
     func refreshThreads() {
         guard connected, let path = projectURL?.path else { return }
+        historyLookup?.cancel()
         listRevision += 1
         let revision = listRevision
         historyRequestInFlight = true
         historyWillLoad?()
         if let historyLoadError, errorMessage == historyLoadError { errorMessage = nil }
         historyLoadError = nil
-        Task { [weak self] in
-            let worktrees = await Task.detached(priority: .utility) {
-                (try? WorktreeDevelopment.worktreeRoots(in: URL(fileURLWithPath: path, isDirectory: true))) ?? []
-            }.value
-            guard let self, self.listRevision == revision, self.projectURL?.path == path else { return }
-            self.readThreads(in: [path] + worktrees.map(\.path), revision: revision)
+        historyLookup = Task(priority: .utility) { [weak self] in
+            let roots: [String] = (try? await ProjectCore.query(["operation": "roots", "project": path])) ?? []
+            guard !Task.isCancelled, let self, self.listRevision == revision, self.projectURL?.path == path else { return }
+            self.historyLookup = nil
+            self.readThreads(in: [path] + roots, revision: revision)
         }
     }
 
@@ -1223,25 +1235,31 @@ final class Session: ObservableObject {
                     self.reportHistoryError(problem ?? "Codex 返回的会话列表不完整。")
                     return
                 }
-                for item in page {
-                    guard let cwd = item["cwd"] as? String,
-                          directories.contains(where: { directory in
-                              URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath().path ==
-                                  URL(fileURLWithPath: directory).standardizedFileURL.resolvingSymlinksInPath().path
-                          }),
-                          let summary = Self.summary(item), seen.insert(summary.id).inserted else { continue }
-                    rows.append(summary)
-                }
-                if let cursor = result?["nextCursor"], !(cursor is NSNull) {
-                    guard let next = cursor as? String, !next.isEmpty, cursors.insert(next).inserted else {
-                        self.reportHistoryError("Codex 返回的分页游标无效或重复。")
+                let cursor = result?["nextCursor"]
+                self.historyLookup = Task(priority: .utility) { [weak self] in
+                    let indices = try? await ProjectCore.historyIndices(directories: directories,
+                                                                       candidates: page.map { $0["cwd"] as? String })
+                    guard !Task.isCancelled, let self, self.listRevision == revision else { return }
+                    self.historyLookup = nil
+                    guard let indices else {
+                        self.reportHistoryError("无法核对会话所属项目。")
                         return
                     }
-                    readPage(next)
-                } else {
-                    self.historyRequestInFlight = false
-                    self.threads = rows
-                    self.historyDidLoad?(rows)
+                    for index in indices where page.indices.contains(index) {
+                        guard let summary = Self.summary(page[index]), seen.insert(summary.id).inserted else { continue }
+                        rows.append(summary)
+                    }
+                    if let cursor, !(cursor is NSNull) {
+                        guard let next = cursor as? String, !next.isEmpty, cursors.insert(next).inserted else {
+                            self.reportHistoryError("Codex 返回的分页游标无效或重复。")
+                            return
+                        }
+                        readPage(next)
+                    } else {
+                        self.historyRequestInFlight = false
+                        self.threads = rows
+                        self.historyDidLoad?(rows)
+                    }
                 }
             }
         }
@@ -2612,9 +2630,11 @@ final class Session: ObservableObject {
 
     private func appendText(_ text: String, key: String) {
         guard !text.isEmpty else { return }
+        publishingStream = true
+        defer { publishingStream = false }
         if let i = messageIndex[key] {
             messages[i].text += text
-            markTranscriptChanged(from: i)
+            markTranscriptChanged(from: i, delta: text)
         } else if !text.allSatisfy(\.isWhitespace) {
             upsert(SessionMessage(id: key, role: "assistant", text: text))
         }
@@ -2659,23 +2679,9 @@ final class Session: ObservableObject {
 
     private func recordWorktreeDirectories(from item: Object) {
         guard ["commandexecution", "filechange"].contains((item["type"] as? String ?? "").lowercased()) else { return }
-        var directories = [URL]()
-        let commandDirectory = (item["cwd"] as? String).map(WorktreeDevelopment.directory(fromRecordedPath:))
-            ?? workingDirectory ?? projectURL
-        directories.append(contentsOf: WorktreeDevelopment.directories(fromRecordedCommand: item["command"],
-                                                                       workingDirectory: commandDirectory))
-        if let commandDirectory { directories.append(commandDirectory) }
-        for change in item["changes"] as? [Object] ?? [] {
-            guard let path = change["path"] as? String else { continue }
-            directories.append(URL(fileURLWithPath: path, relativeTo: commandDirectory).standardizedFileURL)
-        }
-
-        var known = Set(relatedWorktreeDirectories.map(\.path))
-        for directory in directories {
-            let canonical = directory.standardizedFileURL.resolvingSymlinksInPath()
-            if known.insert(canonical.path).inserted { relatedWorktreeDirectories.append(canonical) }
-        }
-        worktreeScanRevision += 1
+        let cwd = item["cwd"] as? String ?? workingDirectory?.path ?? projectURL?.path
+        let changes = (item["changes"] as? [Object] ?? []).suffix(256).compactMap { $0["path"] as? String }
+        updateWorktreeDirectories(command: item["command"], cwd: cwd, changes: changes)
     }
 
     private func handleDynamicToolCall(_ rpcID: Any, params: Object, threadID: String, turnID: String) {
@@ -2704,12 +2710,14 @@ final class Session: ObservableObject {
     }
 
     private func recordWorktreeDirectory(_ directory: URL) {
-        let canonical = directory.standardizedFileURL.resolvingSymlinksInPath()
-        guard !relatedWorktreeDirectories.contains(where: {
-            $0.standardizedFileURL.resolvingSymlinksInPath().path == canonical.path
-        }) else { return }
-        relatedWorktreeDirectories.append(canonical)
-        worktreeScanRevision += 1
+        updateWorktreeDirectories(command: nil, cwd: directory.path, changes: [])
+    }
+
+    private func updateWorktreeDirectories(command: Any?, cwd: String?, changes: [String]) {
+        if liveDirectories == nil { liveDirectories = WorktreeDevelopment.Scanner() }
+        if let directories = liveDirectories?.record(command: command, cwd: cwd, changes: changes) {
+            relatedWorktreeDirectories = directories
+        }
     }
 
     private func notify(_ method: String, _ params: Object) {
@@ -2851,7 +2859,7 @@ final class Session: ObservableObject {
             retryPendingSteersIfPossible()
         case "item/agentMessage/delta", "item/plan/delta":
             guard let id = params["itemId"] as? String, let delta = params["delta"] as? String else { return }
-            reconnectStatus = nil
+            if reconnectStatus != nil { reconnectStatus = nil }
             _ = outputTPSTracker.record(delta)
             let key = turnID + ":" + id
             enqueueText(delta, key: key)
@@ -2863,7 +2871,9 @@ final class Session: ObservableObject {
         case "item/commandExecution/outputDelta", "item/mcpToolCall/progress":
             guard let id = params["itemId"] as? String,
                   let chunk = (params["delta"] ?? params["message"]) as? String, !chunk.isEmpty else { return }
-            reconnectStatus = nil
+            if reconnectStatus != nil { reconnectStatus = nil }
+            publishingStream = true
+            defer { publishingStream = false }
             let key = turnID + ":" + id
             let old = messageIndex[key].map { messages[$0] }
             let label = method.contains("commandExecution") ? "命令" : "工具调用"
@@ -3544,6 +3554,7 @@ final class Session: ObservableObject {
         ownsWriter = false
         threadID = nil
         workingDirectory = nil
+        liveDirectories = nil
         relatedWorktreeDirectories = []
         queuedSubmissions = []
         queueReadRevision += 1
@@ -3616,6 +3627,8 @@ final class Session: ObservableObject {
         generation = UUID()
         connected = false
         listRevision += 1
+        historyLookup?.cancel()
+        historyLookup = nil
         callbacks = [:]
         historyRequestInFlight = false
         activeTurn = nil

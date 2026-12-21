@@ -11,24 +11,30 @@ struct TerminalAnswer: View {
         let document = cursor.document(for: source)
         Group {
             // Large answers may contain hundreds of rows. Only lay out visible rows in the transcript.
-            if document.blocks.count > 64 {
-                LazyVStack(alignment: .leading, spacing: 0) { rows(document) }
+            if document.needsLazyLayout {
+                // Measure the final line even if the history stack overestimates its height.
+                let last = document.rowCount - 1
+                VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 0) { rows(document, 0..<last) }
+                    rows(document, last..<document.rowCount)
+                }
             } else {
-                VStack(alignment: .leading, spacing: 0) { rows(document) }
+                VStack(alignment: .leading, spacing: 0) { rows(document, 0..<document.rowCount) }
             }
         }
         .textSelection(.enabled)
         .onDisappear { cursor.remember() }
     }
 
-    private func rows(_ document: TranscriptMarkdownDocument) -> some View {
-        ForEach(document.blocks.indices, id: \.self) { index in
-            render(document.blocks[index])
+    private func rows(_ document: TranscriptMarkdownDocument, _ range: Range<Int>) -> some View {
+        ForEach(range, id: \.self) { index in
+            let row = document.snapshot.row(at: index)
+            render(document.blocks[row.block], tableRow: row.offset)
         }
     }
 
     @ViewBuilder
-    private func render(_ block: TerminalMarkdownBlock) -> some View {
+    private func render(_ block: TerminalMarkdownBlock, tableRow: Int) -> some View {
         switch block {
         case .text(let source):
             inline(source)
@@ -78,7 +84,7 @@ struct TerminalAnswer: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(TerminalInk.prompt, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         case .table(let rows, let alignments):
-            table(rows, alignments)
+            table(rows, alignments, rowIndex: tableRow)
         }
     }
 
@@ -90,26 +96,25 @@ struct TerminalAnswer: View {
         } else { TranscriptInlineText(value: value) }
     }
 
-    private func table(_ rows: [[String]], _ alignments: [TerminalMarkdownAlignment]) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            ForEach(rows.indices, id: \.self) { rowIndex in
-                HStack(alignment: .top, spacing: 1) {
-                    ForEach(alignments.indices, id: \.self) { columnIndex in
-                        let alignment = alignments[columnIndex]
-                        inline(rows[rowIndex][columnIndex])
-                            .font(typography.font(size: typography.pointSize * 0.9, weight: rowIndex == 0 ? .semibold : .regular))
-                            .multilineTextAlignment(textAlignment(alignment))
-                            .frame(maxWidth: .infinity, alignment: frameAlignment(alignment))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 9).padding(.vertical, 6)
-                            .background(rowIndex == 0 ? TerminalInk.prompt : TerminalInk.raised.opacity(rowIndex.isMultiple(of: 2) ? 0.32 : 0.12))
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+    private func table(_ rows: [[String]], _ alignments: [TerminalMarkdownAlignment], rowIndex: Int) -> some View {
+        let top: CGFloat = rowIndex == 0 ? 8 : 0
+        let bottom: CGFloat = rowIndex == rows.count - 1 ? 8 : 0
+        return MarkdownTableRowLayout {
+            ForEach(alignments.indices, id: \.self) { columnIndex in
+                let alignment = alignments[columnIndex]
+                inline(rows[rowIndex][columnIndex])
+                    .font(typography.font(size: typography.pointSize * 0.9, weight: rowIndex == 0 ? .semibold : .regular))
+                    .multilineTextAlignment(textAlignment(alignment))
+                    .frame(maxWidth: .infinity, alignment: frameAlignment(alignment))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 9).padding(.vertical, 6)
+                    .background(rowIndex == 0 ? TerminalInk.prompt : TerminalInk.raised.opacity(rowIndex.isMultiple(of: 2) ? 0.32 : 0.12))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .clipShape(UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: bottom,
+                                          bottomTrailingRadius: bottom, topTrailingRadius: top))
+        .padding(.bottom, bottom == 0 ? 1 : 0)
     }
 
     private func textAlignment(_ alignment: TerminalMarkdownAlignment) -> TextAlignment {
@@ -128,6 +133,37 @@ struct TerminalAnswer: View {
         }
     }
 
+}
+
+// Each row uses the same column widths. Avoid asking every styled cell for
+// its minimum, ideal and maximum widths before measuring wrapped text.
+private struct MarkdownTableRowLayout: Layout {
+    private func cellWidth(_ width: CGFloat, count: Int) -> CGFloat {
+        max(0, (width + 1) / CGFloat(count) - 1)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let width: CGFloat
+        if let proposed = proposal.width, proposed.isFinite {
+            width = proposed
+        } else {
+            let ideal = subviews.reduce(CGFloat.zero) { max($0, $1.sizeThatFits(.unspecified).width) }
+            width = (ideal + 1) * CGFloat(subviews.count) - 1
+        }
+        let cell = ProposedViewSize(width: cellWidth(width, count: subviews.count), height: nil)
+        let height = subviews.reduce(CGFloat.zero) { max($0, $1.sizeThatFits(cell).height) }
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let width = cellWidth(bounds.width, count: subviews.count)
+        for (column, view) in subviews.enumerated() {
+            view.place(at: CGPoint(x: bounds.minX + CGFloat(column) * (width + 1), y: bounds.minY),
+                       anchor: .topLeading, proposal: ProposedViewSize(width: width, height: nil))
+        }
+    }
 }
 
 /// Text links keep their normal click behavior through OpenURLAction. A context
@@ -193,6 +229,8 @@ private final class TranscriptMarkdownCursor {
 final class TranscriptMarkdownDocument {
     fileprivate let snapshot: TerminalMarkdownParser.Snapshot
     fileprivate var blocks: [TerminalMarkdownBlock] { snapshot.blocks }
+    fileprivate var rowCount: Int { snapshot.rowCount }
+    fileprivate var needsLazyLayout: Bool { rowCount > (snapshot.hasTables ? 32 : 64) }
 
     private init(_ source: String, previous: TranscriptMarkdownDocument?) {
         snapshot = TerminalMarkdownParser.snapshot(source, reusing: previous?.snapshot)
@@ -207,7 +245,7 @@ final class TranscriptMarkdownDocument {
 
     fileprivate func cache() {
         Self.documents.setObject(self, forKey: snapshot.source as NSString,
-                                 cost: snapshot.source.utf8.count * 2 + blocks.count * 128)
+                                 cost: snapshot.source.utf8.count * 2 + rowCount * 128)
     }
 
     fileprivate static func resolve(_ source: String, previous: TranscriptMarkdownDocument?) -> TranscriptMarkdownDocument {

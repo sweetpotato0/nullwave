@@ -1,9 +1,8 @@
 mod agents;
 mod codex;
 mod collaboration;
-mod git;
+use workbench_core::{git, search};
 mod rollout;
-mod search;
 
 use std::error::Error;
 use std::ffi::OsStr;

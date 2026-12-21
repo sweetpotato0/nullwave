@@ -142,8 +142,15 @@ import Foundation
         let required: Set<String> = ["create_worktree", "get_worktree_creation_status", "list_worktrees",
                                      "list_threads", "list_archived_threads", "read_thread", "wait_threads",
                                      "send_message_to_thread", "create_thread", "fork_thread", "set_thread_title",
-                                     "set_thread_archived"]
-        guard registered == required else { throw Failure(description: "Codex TUI dynamic tool inventory is incomplete") }
+                                     "set_thread_archived", "create_subtask", "invite_collaboration_agent",
+                                     "send_collaboration_message", "respond_collaboration_message", "ack_collaboration_message",
+                                     "submit_collaboration_artifact", "revise_collaboration_artifact", "review_collaboration_artifact",
+                                     "read_collaboration_artifact", "propose_project_memory", "read_collaboration_snapshot",
+                                     "bind_collaboration_worktree", "create_collaboration_worktree", "cleanup_collaboration_worktree",
+                                     "request_collaboration_action"]
+        guard registered == required else {
+            throw Failure(description: "Unexpected Codex TUI tool inventory. Missing \(required.subtracting(registered).sorted()), extra \(registered.subtracting(required).sorted())")
+        }
 
         let shelf = ProjectShelf()
         shelf.open(project)

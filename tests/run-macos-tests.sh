@@ -23,13 +23,14 @@ case "${1:-}" in
     file-resources) tests=("$repo/tests/FileResourceTests.swift") ;;
     file-preview) tests=("$repo/tests/FileSelectionTests.swift" "$repo/tests/FileImagePreviewTests.swift") ;;
     composer-images) tests=("$repo/tests/ComposerImageTests.swift") ;;
+    markdown-parser) tests=("$repo/tests/TerminalMarkdownTests.swift") ;;
     markdown-first-frame) tests=("$repo/tests/MarkdownFirstFrameTests.swift") ;;
     codex-presentation) tests=("$repo/tests/CodexPresentationTests.swift") ;;
     codex-tui-events) tests=("$repo/tests/CodexTUIEventPresentationTests.swift") ;;
     transcript-work) tests=("$repo/tests/TranscriptWorkTests.swift") ;;
     sidebar-launch) tests=("$repo/tests/SidebarLaunchTests.swift") ;;
     wechat) tests=("$repo/tests/WeChatTests.swift") ;;
-    *) echo "Usage: $0 {agent-launch|antigravity-launch|kimi-launch|app-lifecycle|agent-management|collaboration-agent-adapters|agent-permissions|conversation-inspector|child-polling|overview-scroll|overview-filter|session-badge|session-input|scheduled-tasks|transcript-images|file-resources|file-preview|composer-images|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events|transcript-work|wechat} [arguments ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {agent-launch|antigravity-launch|kimi-launch|app-lifecycle|agent-management|collaboration-agent-adapters|agent-permissions|conversation-inspector|child-polling|overview-scroll|overview-filter|session-badge|session-input|scheduled-tasks|transcript-images|file-resources|file-preview|composer-images|markdown-parser|markdown-first-frame|sidebar-launch|codex-presentation|codex-tui-events|transcript-work|wechat} [arguments ...]" >&2; exit 2 ;;
 esac
 suite="$1"
 shift
@@ -37,6 +38,7 @@ stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 sources=()
 for file in "$repo"/mac/*.swift; do
+    if [[ "$suite" == markdown-parser && "$file" != */OneMarkdown.swift ]]; then continue; fi
     if [[ "$file" == */WorkbenchApp.swift ]]; then
         sed '/^@main$/d' "$file" > "$stage/WorkbenchApp.swift"
         sources+=("$stage/WorkbenchApp.swift")
@@ -143,6 +145,8 @@ if [[ "$suite" == session-badge || "$suite" == wechat ]]; then
     fi
     set -- "$stage" "$@"
 fi
-xcrun swiftc "$optimization" -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
+source "$repo/script/build_core.sh"
+build_workbench_core "$repo" --lib
+xcrun swiftc "${swift_core_args[@]}" "$optimization" -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
     "${sources[@]}" "${tests[@]}" -o "$executable"
 "$executable" "$@"

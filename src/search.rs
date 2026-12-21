@@ -1,6 +1,9 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::error::Error;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 type SearchResult<T> = Result<T, Box<dyn Error>>;
@@ -8,77 +11,94 @@ const FILE_LIMIT: usize = 100;
 const CONTENT_LIMIT: usize = 200;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_VISITED: usize = 250_000;
+const MAX_CONTENT_OUTPUT: usize = 8 * 1024 * 1024;
+const MAX_CONTENT_LINE_BYTES: usize = 16 * 1024;
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "build", "dist", ".build"];
 
-fn ignored(path: &Path) -> bool {
-    path.components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .any(|part| SKIP_DIRS.contains(&part))
-}
-
-fn collect(
+fn walk_files<F>(
     root: &Path,
     dir: &Path,
-    query: &str,
-    output: &mut Vec<(i64, String)>,
     visited: &mut usize,
-) -> SearchResult<()> {
-    if *visited >= MAX_VISITED {
-        return Ok(());
+    cancel: &dyn Fn() -> bool,
+    callback: &mut F,
+) -> SearchResult<bool>
+where
+    F: FnMut(&Path, &str) -> SearchResult<bool>,
+{
+    if cancel() {
+        return Err("已取消搜索".into());
     }
-    let mut entries = fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .collect::<Vec<_>>();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
+    // Charge each entry once, before allocating even when one directory has
+    // hundreds of thousands of children. Keep the same lexical DFS order.
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)?.take(MAX_VISITED - *visited).flatten() {
         *visited += 1;
-        if *visited > MAX_VISITED {
-            break;
+        if *visited % 256 == 0 && cancel() {
+            return Err("已取消搜索".into());
         }
-        let path = entry.path();
-        let relative = path
-            .strip_prefix(root)?
-            .to_string_lossy()
-            .replace('\\', "/");
         let ty = entry.file_type()?;
-        if ty.is_symlink() || ignored(&path) {
+        if !ty.is_file() && !ty.is_dir() {
             continue;
         }
-        if ty.is_dir() {
-            collect(root, &path, query, output, visited)?;
+        let name = entry.file_name();
+        if ty.is_dir() && name.to_str().is_some_and(|s| SKIP_DIRS.contains(&s)) {
             continue;
         }
-        if !ty.is_file() {
-            continue;
+        entries.push((name, ty.is_dir()));
+    }
+    entries.sort_unstable();
+    for (index, (name, directory)) in entries.into_iter().enumerate() {
+        if index % 128 == 0 && cancel() {
+            return Err("已取消搜索".into());
         }
-        if !query.is_empty() {
-            let Some(score) = fuzzy_score(&relative, query) else {
-                continue;
-            };
-            output.push((score, relative));
+        let path = dir.join(name);
+        if directory {
+            if *visited < MAX_VISITED && !walk_files(root, &path, visited, cancel, callback)? {
+                return Ok(false);
+            }
         } else {
-            output.push((0, relative));
+            let relative = path.strip_prefix(root)?.to_string_lossy();
+            if !callback(&path, &relative)? {
+                return Ok(false);
+            }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
+// Lowercase ASCII in one reusable buffer. Preserve Rust's full contextual
+// Unicode lowercase rules for non-ASCII lines and filenames.
+fn lowercase<'a>(text: &'a str, scratch: &'a mut String) -> &'a str {
+    if !text.is_ascii() {
+        *scratch = text.to_lowercase();
+    } else if text.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        scratch.clear();
+        scratch.push_str(text);
+        scratch.make_ascii_lowercase();
+    } else {
+        return text;
+    }
+    scratch
+}
+
+#[cfg(test)]
 fn fuzzy_score(candidate: &str, query: &str) -> Option<i64> {
     let c = candidate.to_lowercase();
     let q = query.to_lowercase();
+    fuzzy_score_lowered(&c, &q)
+}
+
+fn fuzzy_score_lowered(candidate: &str, query: &str) -> Option<i64> {
+    let c = candidate;
+    let q = query;
     let mut ci = 0usize;
-    let mut last = None;
     let mut score = 0i64;
     for ch in q.chars() {
         let found = c[ci..]
             .char_indices()
             .find(|(_, v)| *v == ch)
             .map(|(i, _)| ci + i)?;
-        score += if last.map(|p| found == p + 1).unwrap_or(false) {
-            12
-        } else {
-            1
-        };
+        score += if ci > 0 && found == ci { 12 } else { 1 };
         if found == 0
             || c.as_bytes()
                 .get(found.wrapping_sub(1))
@@ -86,10 +106,20 @@ fn fuzzy_score(candidate: &str, query: &str) -> Option<i64> {
         {
             score += 5;
         }
-        last = Some(found);
         ci = found + ch.len_utf8();
     }
     Some(score - c.len() as i64 / 20)
+}
+
+fn source_offset_for_lowered(haystack: &str, lowered_offset: usize) -> usize {
+    let mut offset = 0;
+    for (source_offset, character) in haystack.char_indices() {
+        offset += character.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if offset > lowered_offset {
+            return source_offset;
+        }
+    }
+    haystack.len()
 }
 
 fn field(out: &mut Vec<u8>, value: &[u8]) {
@@ -99,52 +129,101 @@ fn field(out: &mut Vec<u8>, value: &[u8]) {
 }
 
 pub fn files(root: &Path, query: &str) -> SearchResult<Vec<u8>> {
-    if query.len() > 1024 {
-        return Err("搜索内容过长。".into());
-    }
-    let mut rows = Vec::new();
-    let mut visited = 0;
-    collect(root, root, query.trim(), &mut rows, &mut visited)?;
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut out = Vec::new();
-    for (_, path) in rows.into_iter().take(FILE_LIMIT) {
+    for path in matched_paths(root, query, &|| false)? {
         field(&mut out, path.as_bytes());
     }
     Ok(out)
 }
 
+pub(crate) fn matched_paths(
+    root: &Path,
+    query: &str,
+    cancel: &dyn Fn() -> bool,
+) -> SearchResult<Vec<String>> {
+    if query.len() > 1024 {
+        return Err("搜索内容过长。".into());
+    }
+    // Keep only the bounded result set while walking. The heap's first item
+    // is the lowest score, then the reverse lexical winner, so it is the
+    // candidate to evict when a better match arrives.
+    let mut rows = BinaryHeap::<Reverse<(i64, Reverse<String>)>>::with_capacity(FILE_LIMIT);
+    let mut scratch = String::new();
+    let mut visited = 0;
+    let query = query.trim().to_lowercase();
+    walk_files(root, root, &mut visited, cancel, &mut |_, relative| {
+        let score = if query.is_empty() {
+            0
+        } else {
+            let candidate = lowercase(relative, &mut scratch);
+            let Some(score) = fuzzy_score_lowered(candidate, &query) else {
+                return Ok(true);
+            };
+            score
+        };
+        if rows.len() == FILE_LIMIT {
+            let Reverse((worst, Reverse(path))) = rows.peek().unwrap();
+            if score < *worst || (score == *worst && relative >= path.as_str()) {
+                return Ok(true);
+            }
+            rows.pop();
+        }
+        rows.push(Reverse((score, Reverse(relative.to_owned()))));
+        Ok(true)
+    })?;
+    Ok(rows
+        .into_sorted_vec()
+        .into_iter()
+        .map(|Reverse((_, Reverse(path)))| path)
+        .collect())
+}
+
 pub fn content(root: &Path, query: &str) -> SearchResult<Vec<u8>> {
+    let mut out = Vec::new();
+    visit_content(root, query, &|| false, |path, line, text| {
+        field(&mut out, path.as_bytes());
+        field(&mut out, line.to_string().as_bytes());
+        field(&mut out, text.as_bytes());
+    })?;
+    Ok(out)
+}
+
+pub(crate) fn visit_content(
+    root: &Path,
+    query: &str,
+    cancel: &dyn Fn() -> bool,
+    mut emit: impl FnMut(&str, usize, &str),
+) -> SearchResult<()> {
     if query.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     if query.len() > 1024 {
         return Err("搜索内容过长。".into());
     }
-    let mut paths = Vec::new();
     let mut visited = 0;
-    collect(root, root, "", &mut paths, &mut visited)?;
     let needle = query.to_lowercase();
-    let mut out = Vec::new();
+    let mut output_bytes = 0usize;
     let mut count = 0;
-    'files: for (_, path) in paths {
-        if count >= CONTENT_LIMIT {
-            break;
+    let mut line = Vec::new();
+    let mut scratch = String::new();
+    walk_files(root, root, &mut visited, cancel, &mut |full, path| {
+        if cancel() {
+            return Err("已取消搜索".into());
         }
-        let full = root.join(&path);
-        let meta = match fs::symlink_metadata(&full) {
-            Ok(m) => m,
-            Err(_) => continue,
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(full)
+        else {
+            return Ok(true);
         };
-        if meta.len() > MAX_FILE_BYTES {
-            continue;
+        if !file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES)
+        {
+            return Ok(true);
         }
-        let file = match File::open(&full) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-        let reader = BufReader::new(file);
-        let mut limited = reader.take(MAX_FILE_BYTES);
-        let mut line = Vec::new();
+        let mut limited = BufReader::new(file.take(MAX_FILE_BYTES));
         let mut line_no = 0usize;
         loop {
             line.clear();
@@ -153,22 +232,53 @@ pub fn content(root: &Path, query: &str) -> SearchResult<Vec<u8>> {
                 Ok(_) => {}
             }
             line_no += 1;
-            if line.contains(&0) {
-                continue 'files;
+            if line_no % 512 == 0 && cancel() {
+                return Err("已取消搜索".into());
             }
-            let text = String::from_utf8_lossy(&line).trim_end().to_owned();
-            if text.to_lowercase().contains(&needle) {
-                field(&mut out, path.as_bytes());
-                field(&mut out, line_no.to_string().as_bytes());
-                field(&mut out, text.as_bytes());
-                count += 1;
-                if count >= CONTENT_LIMIT {
-                    break 'files;
+            if line.contains(&0) {
+                return Ok(true);
+            }
+            let decoded = String::from_utf8_lossy(&line);
+            let text = decoded.trim_end();
+            let Some(found) = lowercase(text, &mut scratch).find(&needle) else {
+                continue;
+            };
+            let excerpt;
+            let text = if text.len() > MAX_CONTENT_LINE_BYTES {
+                let match_start = if text.is_ascii() {
+                    found
+                } else {
+                    source_offset_for_lowered(text, found)
+                };
+                let mut start = match_start.saturating_sub(MAX_CONTENT_LINE_BYTES / 4);
+                while !text.is_char_boundary(start) {
+                    start += 1;
                 }
+                let prefix = if start > 0 { "…" } else { "" };
+                let mut end =
+                    (start + MAX_CONTENT_LINE_BYTES - prefix.len() - "…".len()).min(text.len());
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let suffix = if end < text.len() { "…" } else { "" };
+                excerpt = format!("{prefix}{}{suffix}", &text[start..end]);
+                &excerpt
+            } else {
+                text
+            };
+            output_bytes += path.len() + text.len() + 40;
+            if output_bytes > MAX_CONTENT_OUTPUT {
+                return Ok(false);
+            }
+            emit(path, line_no, text);
+            count += 1;
+            if count >= CONTENT_LIMIT {
+                return Ok(false);
             }
         }
-    }
-    Ok(out)
+        Ok(true)
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -229,5 +339,84 @@ mod tests {
     fn fuzzy_matching_requires_subsequence() {
         assert!(fuzzy_score("src/SomeFile.swift", "sfsw").is_some());
         assert!(fuzzy_score("abc", "az").is_none());
+        assert!(fuzzy_score("中文", "中文") > fuzzy_score("中x文", "中文"));
+    }
+
+    #[test]
+    fn file_search_keeps_the_best_hundred_in_stable_order() {
+        let f = Fixture::new();
+        for index in (0..125).rev() {
+            fs::write(f.0.join(format!("file-{index:03}.txt")), "").unwrap();
+        }
+        let names = fields(&files(&f.0, "").unwrap());
+        assert_eq!(names.len(), FILE_LIMIT);
+        assert_eq!(names.first().map(String::as_str), Some("file-000.txt"));
+        assert_eq!(names.last().map(String::as_str), Some("file-099.txt"));
+    }
+
+    #[test]
+    fn high_scoring_late_path_displaces_worst_match_and_ignores_links() {
+        let f = Fixture::new();
+        let root = f.0.join("build");
+        fs::create_dir_all(root.join("target")).unwrap();
+        for index in 0..120 {
+            fs::write(root.join(format!("a{index:03}z-i-p")), "").unwrap();
+        }
+        fs::write(root.join("zip"), "find").unwrap();
+        fs::write(root.join("target/zip"), "find").unwrap();
+        std::os::unix::fs::symlink(root.join("zip"), root.join("zip-link")).unwrap();
+        let names = fields(&files(&root, "zip").unwrap());
+        assert_eq!(names.len(), FILE_LIMIT);
+        assert_eq!(names[0], "zip");
+        assert_eq!(names.last().unwrap(), "a098z-i-p");
+        assert_eq!(
+            fields(&content(&root, "find").unwrap()),
+            ["zip", "1", "find"]
+        );
+    }
+
+    #[test]
+    fn unicode_excerpt_and_result_limit_preserve_complete_rows() {
+        let f = Fixture::new();
+        let text = format!(
+            "{}匹配{}\n{}",
+            "İ".repeat(24000),
+            "文".repeat(9000),
+            "匹配\n".repeat(220)
+        );
+        fs::write(f.0.join("多行.txt"), text).unwrap();
+        let hits = fields(&content(&f.0, "匹配").unwrap());
+        assert_eq!(hits.len(), CONTENT_LIMIT * 3);
+        assert!(hits[2].len() <= MAX_CONTENT_LINE_BYTES && hits[2].contains("匹配"));
+        assert_eq!(&hits[hits.len() - 3..], ["多行.txt", "200", "匹配"]);
+    }
+
+    #[test]
+    fn cancellation_during_a_single_file_stops_before_the_next_match() {
+        let f = Fixture::new();
+        fs::write(
+            f.0.join("log"),
+            format!("hit\n{}hit\n", "line\n".repeat(1024)),
+        )
+        .unwrap();
+        let hits = std::cell::Cell::new(0);
+        let result = visit_content(&f.0, "hit", &|| hits.get() > 0, |_, _, _| {
+            hits.set(hits.get() + 1)
+        });
+        assert!(result.is_err());
+        assert_eq!(hits.get(), 1);
+        assert!(matched_paths(&f.0, "", &|| true).is_err());
+    }
+
+    #[test]
+    fn content_search_keeps_long_match_summaries_bounded() {
+        let f = Fixture::new();
+        let text = format!("{}NEEDLE{}", "x".repeat(24_000), "y".repeat(24_000));
+        fs::write(f.0.join("long.txt"), text).unwrap();
+        let row = fields(&content(&f.0, "needle").unwrap());
+        assert_eq!(row.len(), 3);
+        assert!(row[2].len() <= MAX_CONTENT_LINE_BYTES);
+        assert!(row[2].contains("NEEDLE"));
+        assert!(row[2].starts_with('…') && row[2].ends_with('…'));
     }
 }

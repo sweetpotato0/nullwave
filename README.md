@@ -62,6 +62,12 @@ SwiftUI 和 AppKit 绘制桌面窗口。每个交互终端持有一个 macOS PTY
 
 Rust 核心负责 Codex 定位、Agent 扫描与版本探测、Git 操作、文件搜索和用量聚合。Agent 页面先由 Rust 快速返回路径，再由 Rust 在受限进程组中并发探测版本，单个 CLI 超时或输出过大不会拖住其他工具。原生 Codex 模式通过 `codex app-server --stdio` 协议管理会话、审批和实时通知。工作台和终端使用本机已安装的 CLI 及其账号配置。在 **设置 → Agents** 可查看工具路径。自定义安装可设置 `WORKBENCH_CODEX_BIN`、`WORKBENCH_CLAUDE_BIN`、`WORKBENCH_KIMI_BIN`、`WORKBENCH_GROK_BIN`、`WORKBENCH_ANTIGRAVITY_BIN` 或 `WORKBENCH_SHELL_BIN` 指向可执行文件。
 
+会话界面通过 `mac/WorkbenchCore.h` 直接调用 Rust 静态库。Rust 负责 Markdown 分块、表格解析、流式追加的重解析起点、Token 估算和终端计数时的控制序列过滤。调用只借用本次输入的 UTF-8 字节，逐行交付表格，无需为每段输出启动进程。SwiftUI 负责可见行的排版、文字选择和滚动。可用 `tests/run-macos-tests.sh markdown-parser --benchmark-stream` 测试解析，用 `tests/run-macos-tests.sh markdown-first-frame` 检查长会话首屏。
+
+恢复工作区时，工作台先还原终端标签、顺序和会话标识。选中标签、打开分屏或向终端提交任务时才启动对应进程。切换项目不会停止已启动的任务。每个打开的项目仍保留原生 Codex 历史连接。
+
+侧栏通过 Rust 增量读取会话记录，核对 Git 已登记的工作树。每份记录首次最多读取末尾 256 MiB，跳过超过 1 MiB 的行，最多保留 256 个不同的目录线索。文件名搜索返回排名最高的 100 个结果。内容搜索最多返回 200 行，每行保留匹配位置附近最多 16 KiB 的文字，点击结果仍可跳到源文件对应行。
+
 ## 构建
 
 在安装了 Xcode 命令行工具和 Rust 的 Mac 上运行：

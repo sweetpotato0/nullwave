@@ -181,11 +181,8 @@ struct OneSidebar: View {
         .foregroundStyle(NWInk.text)
         .background(NWInk.panel)
         }
-        .task {
-            await refreshWorktreeStatus()
-        }
-        .onChange(of: worktreeScanKey) { _ in
-            Task { await refreshWorktreeStatus() }
+        .task(id: worktreeScanRequests) {
+            await worktreeStatus.refresh(worktreeScanRequests)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await worktreeStatus.refresh(worktreeScanRequests) }
@@ -200,10 +197,10 @@ struct OneSidebar: View {
                 case .live(let slot):
                     var directories = [slot.workingDirectory].compactMap { $0 }
                     let cliThread = slot.terminal?.tool == .codex
-                        ? slot.terminal?.codexSessionID.flatMap { id in owner.history.first { $0.id == id } }
+                        ? slot.terminal?.codexSessionID.flatMap(owner.historyThread(id:))
                         : nil
                     if let terminal = slot.terminal, terminal.tool == .codex { directories.append(terminal.projectURL) }
-                    if let directory = cliThread?.workingDirectory { directories.append(directory) }
+                    if let directory = cliThread?.recordedDirectory { directories.append(directory) }
                     directories.append(contentsOf: slot.session.relatedWorktreeDirectories)
                     return WorktreeDevelopmentStore.SessionDirectory(
                         id: entry.id, directories: directories,
@@ -212,28 +209,13 @@ struct OneSidebar: View {
                     )
                 case .saved(let thread):
                     return WorktreeDevelopmentStore.SessionDirectory(
-                        id: entry.id, directories: [thread.workingDirectory].compactMap { $0 },
+                        id: entry.id, directories: [thread.recordedDirectory].compactMap { $0 },
                         rolloutPath: thread.rolloutPath, revision: 0
                     )
                 }
             }
             return WorktreeDevelopmentStore.ScanRequest(project: project, sessions: sessions)
         }
-    }
-
-    private var worktreeScanKey: String {
-        worktreeScanRequests.map { request in
-            let sessions = request.sessions.map { session in
-                [session.id, session.rolloutPath ?? "", String(session.revision)]
-                    .joined(separator: "\n") + "\n" + session.directories.map(\.path).sorted().joined(separator: "\n")
-            }
-            return request.project.path + "\n" + sessions.joined(separator: "\n---\n")
-        }.joined(separator: "\n---\n")
-    }
-
-    private func refreshWorktreeStatus() async {
-        let requests = worktreeScanRequests
-        await worktreeStatus.refresh(requests)
     }
 
     private func stepButton(_ action: Action, direction: Int) -> some View {
@@ -253,7 +235,7 @@ struct OneSidebar: View {
             switch entry {
             case .live(let slot):
                 let cliThread = slot.terminal?.tool == .codex
-                    ? slot.terminal?.codexSessionID.flatMap { id in owner.history.first { $0.id == id } }
+                    ? slot.terminal?.codexSessionID.flatMap(owner.historyThread(id:))
                     : nil
                 let model = slot.claude?.model ?? slot.session.model ?? slot.threadSummary?.model ?? cliThread?.model ?? slot.tool.title
                 let nativeDate = slot.threadSummary?.updatedAt

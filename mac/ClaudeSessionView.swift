@@ -5,27 +5,16 @@ struct ClaudeSessionView: View {
     @ObservedObject var session: ClaudeSession
     @Binding var draft: String
     @OneTypographyPreference private var typography
+    @State private var follow = true
     private var fontSize: CGFloat { typography.pointSize }
     private let quiet = OneStyle.ink(0x98a99e)
     private let orange = OneStyle.ink(0xefad7c)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ScrollViewReader { reader in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: fontSize * 0.5 + typography.lineSpacing(size: fontSize)) {
-                        ForEach(session.messages) { message in
-                            TerminalItem(message: message).id(message.id)
-                        }
-                        Color.clear.frame(height: 1).id("claude-end")
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
-                }
-                .onChange(of: typography) { _ in
-                    if session.isRunning { DispatchQueue.main.async { reader.scrollTo("claude-end", anchor: .bottom) } }
-                }
-                .onChange(of: session.messages.count) { _ in reader.scrollTo("claude-end", anchor: .bottom) }
-                .onChange(of: session.messages.last?.text) { _ in reader.scrollTo("claude-end", anchor: .bottom) }
-            }
+            TranscriptViewport(rows: session.messages.lazy.map(TranscriptRow.message),
+                               reconnect: nil, error: nil, follow: $follow,
+                               horizontalInset: 0, topInset: 8) { EmptyView() }
             if session.phase == .running, let start = session.runningSince {
                 TimelineView(.periodic(from: start, by: 1)) { time in
                     HStack(spacing: 6) {

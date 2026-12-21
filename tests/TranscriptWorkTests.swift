@@ -150,6 +150,8 @@ enum TranscriptWorkTests {
         let collectedRolloutAgent = ConversationSubagent.collect(from: [rolloutAgent, rolloutAgentDone])
         precondition(collectedRolloutAgent == [ConversationSubagent(threadID: "rollout-child", path: "reviewer", status: .completed)])
         precondition(!WorkSummary([activeAgent, interactedAgent, doneAgent]).running)
+        let expanded = WorkSummary([activeAgent, otherActiveAgent, interactedAgent, doneAgent], expanded: true)
+        precondition(expanded.running && expanded.superseded == IndexSet([0, 2]))
         precondition(WorkSummary([activeAgent, interactedAgent, doneAgent]).title == "调用了 1 个子代理",
                      "Completed agent summaries should include a count: \(WorkSummary([activeAgent, interactedAgent, doneAgent]).title)")
         precondition(WorkSummary([doneAgent, otherActiveAgent]).running)

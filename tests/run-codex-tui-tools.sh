@@ -18,7 +18,9 @@ for file in "$repo"/mac/*.swift; do
         sources+=("$file")
     fi
 done
-xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
+source "$repo/script/build_core.sh"
+build_workbench_core "$repo" --lib
+xcrun swiftc "${swift_core_args[@]}" -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
     "${sources[@]}" "$repo/tests/CodexTUIToolRuntimeTests.swift" -o "$executable"
 export CODEX_HOME="$stage/codex" CLAUDE_CONFIG_DIR="$stage/claude"
 "$executable" "$stage"

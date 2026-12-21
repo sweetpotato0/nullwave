@@ -79,7 +79,12 @@ import Foundation
                 }
                 try emit(["id": id, "result": result])
                 try event("turn/started", ["turn": ["id": turnID, "status": "inProgress"]])
-                if turnCount == 1 {
+                if prompt == "background stream" {
+                    for _ in 0..<18 {
+                        try event("item/agentMessage/delta", ["turnId": turnID, "itemId": "body", "delta": "abc"])
+                        Thread.sleep(forTimeInterval: 0.028)
+                    }
+                } else if turnCount == 1 {
                     try receipt(input, clientID: clientID, turnID: turnID, itemID: "initial-user")
                     try event("item/agentMessage/delta", ["turnId": turnID, "itemId": "blank", "delta": " "])
                     try event("item/completed", ["turnId": turnID, "item": ["id": "blank", "type": "agentMessage", "text": " "]])
@@ -140,6 +145,43 @@ import Foundation
         await withCheckedContinuation { continuation in
             action { continuation.resume(returning: $0) }
         }
+    }
+
+    private static func verifyBackgroundStreams(project: URL) async throws {
+        let workspace = Workspace()
+        defer {
+            workspace.browser.close(force: true)
+            for slot in workspace.slots { slot.session.close(force: true) }
+        }
+        workspace.openProject(project)
+        try await wait("Workspace did not open") { workspace.browser.phase == .ready }
+        let slots = (1...2).compactMap { i in
+            workspace.scheduledTaskSlot(for: ScheduledTask(projectPath: project.path, name: "输出 \(i)",
+                                                          prompt: "检查", newConversation: false))
+        }
+        guard slots.count == 2, slots.allSatisfy({ workspace.selectedID != $0.id }) else {
+            throw Failure(description: "Expected two unselected conversations")
+        }
+        try await wait("Background sessions did not open") { slots.allSatisfy { $0.session.canSend } }
+        for slot in slots { slot.session.send("background stream") }
+        try await wait("Missing first chunk") { slots.allSatisfy { $0.session.messages.last?.role == "assistant" } }
+        var updates = 0
+        var lastPreview = ""
+        let observation = workspace.objectWillChange.sink {
+            updates += 1
+            lastPreview = slots[0].session.messages.last?.text ?? ""
+        }
+        defer { observation.cancel() }
+        let expected = String(repeating: "abc", count: 18)
+        try await wait("Coalescing lost streamed data or the trailing preview") {
+            slots.allSatisfy { $0.session.messages.last?.text == expected } && lastPreview == expected
+        }
+        guard updates < 10 else { throw Failure(description: "Background packets caused \(updates) workspace updates") }
+        workspace.selectSlot(slots[0].id)
+        guard workspace.session.messages.last?.text == expected else {
+            throw Failure(description: "Selecting a background session showed stale output")
+        }
+        print("PASS background streams share preview updates and selection exposes the latest text")
     }
 
     private static func verifyScheduledTaskRetirement(project: URL) async throws {
@@ -270,5 +312,6 @@ import Foundation
         }
         print("PASS turn completion notification can precede turn/start response")
         try await verifyScheduledTaskRetirement(project: project)
+        try await verifyBackgroundStreams(project: project)
     }
 }

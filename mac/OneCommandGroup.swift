@@ -49,6 +49,8 @@ enum TranscriptRow: Identifiable {
 
 struct TranscriptRowView: View {
     let row: TranscriptRow
+    var expanded: Binding<Bool>?
+    @State private var localExpanded = false
 
     var body: some View {
         switch row {
@@ -59,7 +61,7 @@ struct TranscriptRowView: View {
                     TranscriptWebPreviewCard(url: url, showDestination: message.webPreviews.count > 1)
                 }
             }
-        case .work(let messages): WorkSummaryRow(messages: messages)
+        case .work(let messages): WorkSummaryRow(messages: messages, expanded: expanded ?? $localExpanded)
         }
     }
 }
@@ -78,79 +80,98 @@ struct WorkSummary {
     var icon: String { segments.first?.icon ?? "list.bullet" }
     var title: String { segments.map(\.title).joined(separator: " · ") }
 
-    init(_ messages: [SessionMessage]) {
-        let activeIndex = messages.indices.last { index in
-            Self.isRunning(messages[index], at: index, among: messages)
-        }
-        let active = activeIndex.map { messages[$0] }
-        running = activeIndex != nil
-        failed = messages.contains { $0.activity?.commandFailed == true }
+    let superseded: IndexSet
 
-        if let active, let action = active.actions.last {
-            let icon = active.activity?.kind == .subAgentActivity || active.activity?.kind == .collabAgentToolCall
-                ? "person.2" : action.icon(for: active.activity)
-            let title = active.activity?.kind == .subAgentActivity || active.activity?.kind == .collabAgentToolCall
-                ? "正在调用子代理" : active.label(for: action)
-            segments = [WorkSummarySegment(icon: icon, title: title, tint: NWInk.cyan)]
-            return
-        }
-
-        var toolNames = Set<String>()
-        var readFiles = Set<String>()
-        var searchCount = 0
-        var listedCount = 0
-        var commandCount = 0
-        var changedFiles: [FileChangeOperation: Set<String>] = [:]
-        var imageCount = 0
-        var webSearchCount = 0
-        var agentIDs = Set<String>()
-        var agentCountWithoutID = 0
-        var compactionCount = 0
-
-        func collectCommandActions(_ actions: [CommandAction]) {
-            for action in actions {
-                switch action {
-                case .read(let name): readFiles.insert(name)
-                case .search: searchCount += 1
-                case .list: listedCount += 1
-                case .run: commandCount += 1
-                case .tool: break
-                }
+    init(_ messages: [SessionMessage], expanded: Bool = false) {
+        let work = nw_work_create()
+        var hidden = IndexSet()
+        func add(_ kind: NWWorkKind, _ name: String? = nil, count: Int = 1) {
+            if var name {
+                name.withUTF8 { nw_work_add(work, kind, $0.baseAddress, $0.count, count) }
+            } else {
+                nw_work_add(work, kind, nil, 0, count)
             }
         }
-        func collectFileChanges(_ changes: [FileChangeReference]) {
-            for change in changes {
-                changedFiles[change.operation, default: []].insert(change.path)
-            }
-        }
-
-        for message in messages {
+        // Only bridge the row's metadata. Do not serialize outputs or images.
+        var hasActiveLabel = false
+        for index in messages.indices.reversed() {
+            let message = messages[index]
             guard let activity = message.activity else {
-                if message.imageViewTurn != nil { imageCount += message.images.count }
+                if message.imageViewTurn != nil { add(NWImage, count: message.images.count) }
                 continue
             }
-            if activity.kind != .fileChange, !activity.fileChanges.isEmpty {
-                collectFileChanges(activity.fileChanges)
+            var inProgress = activity.status == "inProgress"
+            if activity.kind == .subAgentActivity, let target = activity.agentTargets.first {
+                var turn = activity.groupTurn ?? "", id = target.id
+                let current = turn.withUTF8 { turn in
+                    id.withUTF8 { nw_work_target(work, turn.baseAddress, turn.count, $0.baseAddress, $0.count) }
+                }
+                if !current {
+                    if expanded { hidden.insert(index) }
+                    inProgress = false
+                }
+            } else if inProgress, activity.kind == .collabAgentToolCall, !activity.agentStates.isEmpty {
+                inProgress = activity.agentStates.values.contains { value in
+                    var state = value
+                    return state.withUTF8 { nw_agent_active($0.baseAddress, $0.count) }
+                }
+            }
+            if nw_work_message(work, index, inProgress, activity.commandFailed, activity.status == "interrupted") {
+                hasActiveLabel = message.actions.last != nil
+            }
+            if hasActiveLabel { continue }
+
+            for change in activity.fileChanges {
+                switch change.operation {
+                case .added: add(NWAdded, change.path)
+                case .modified: add(NWModified, change.path)
+                case .deleted: add(NWDeleted, change.path)
+                case .renamed: add(NWRenamed, change.path)
+                case .mixed: add(NWMixed, change.path)
+                }
             }
             switch activity.kind {
             case .mcpToolCall, .dynamicToolCall:
                 let name = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                toolNames.insert(name.isEmpty ? activity.toolTitle ?? "工具" : name)
-            case .commandExecution:
-                collectCommandActions(message.actions)
-            case .fileChange:
-                collectFileChanges(activity.fileChanges)
-            case .webSearch:
-                webSearchCount += 1
+                add(NWTool, name.isEmpty ? activity.toolTitle ?? "工具" : name)
+            case .commandExecution, nil:
+                if activity.kind != nil || activity.command != nil {
+                    for action in message.actions {
+                        switch action {
+                        case .read(let name): add(NWRead, name)
+                        case .search: add(NWSearch)
+                        case .list: add(NWList)
+                        case .run: add(NWRun)
+                        case .tool: break
+                        }
+                    }
+                }
+                if activity.kind == nil && message.imageViewTurn != nil { add(NWImage, count: message.images.count) }
+            case .fileChange: break
+            case .webSearch: add(NWWeb)
             case .subAgentActivity, .collabAgentToolCall:
-                let ids = activity.agentTargets.map(\.id).filter { !$0.isEmpty }
-                if ids.isEmpty { agentCountWithoutID += 1 }
-                else { agentIDs.formUnion(ids) }
-            case .contextCompaction:
-                compactionCount += 1
-            case nil:
-                if activity.command != nil { collectCommandActions(message.actions) }
-                if message.imageViewTurn != nil { imageCount += message.images.count }
+                var anonymous = true
+                for target in activity.agentTargets where !target.id.isEmpty {
+                    add(NWAgent, target.id)
+                    anonymous = false
+                }
+                if anonymous { add(NWAgent) }
+            case .contextCompaction: add(NWCompact)
+            }
+        }
+
+        let result = nw_work_finish(work)
+        superseded = hidden
+        running = result.active > 0
+        failed = result.failed
+        if running {
+            let active = messages[result.active - 1]
+            if let action = active.actions.last {
+                let agent = active.activity?.kind == .subAgentActivity || active.activity?.kind == .collabAgentToolCall
+                let icon = agent ? "person.2" : action.icon(for: active.activity)
+                let title = agent ? "正在调用子代理" : active.label(for: action)
+                segments = [WorkSummarySegment(icon: icon, title: title, tint: NWInk.cyan)]
+                return
             }
         }
 
@@ -158,26 +179,28 @@ struct WorkSummary {
             WorkSummarySegment(icon: icon, title: title, tint: tint)
         }
         var summaries = [WorkSummarySegment]()
-        if !toolNames.isEmpty { summaries.append(segment("wrench.and.screwdriver", "已加载 \(toolNames.count) 个工具", NWInk.cyan)) }
-        if !readFiles.isEmpty { summaries.append(segment("book.closed", "已读取 \(readFiles.count) 个文件", NWInk.green)) }
-        if searchCount > 0 { summaries.append(segment("magnifyingglass", "已搜索文件 \(searchCount) 次", NWInk.cyan)) }
-        if listedCount > 0 { summaries.append(segment("folder", listedCount == 1 ? "已列出文件" : "已列出文件 \(listedCount) 次", NWInk.amber)) }
-        if commandCount > 0 { summaries.append(segment("terminal", "执行了 \(commandCount) 条命令", NWInk.cyan)) }
-        for operation in [FileChangeOperation.added, .modified, .deleted, .renamed, .mixed] {
-            let paths = changedFiles[operation] ?? []
-            guard !paths.isEmpty else { continue }
-            let title = operation.summary(fileCount: paths.count)
+        if result.tools > 0 { summaries.append(segment("wrench.and.screwdriver", "已加载 \(result.tools) 个工具", NWInk.cyan)) }
+        if result.reads > 0 { summaries.append(segment("book.closed", "已读取 \(result.reads) 个文件", NWInk.green)) }
+        if result.searches > 0 { summaries.append(segment("magnifyingglass", "已搜索文件 \(result.searches) 次", NWInk.cyan)) }
+        if result.lists > 0 { summaries.append(segment("folder", result.lists == 1 ? "已列出文件" : "已列出文件 \(result.lists) 次", NWInk.amber)) }
+        if result.runs > 0 { summaries.append(segment("terminal", "执行了 \(result.runs) 条命令", NWInk.cyan)) }
+        let changes = result.changes
+        let operations: [(FileChangeOperation, Int)] = [
+            (.added, changes.0), (.modified, changes.1), (.deleted, changes.2),
+            (.renamed, changes.3), (.mixed, changes.4)
+        ]
+        for (operation, count) in operations where count > 0 {
+            let title = operation.summary(fileCount: count)
             let tint = operation == .deleted ? NWInk.amber : (operation == .added ? NWInk.emerald : NWInk.pink)
             summaries.append(segment(operation.icon, title, tint))
         }
-        if imageCount > 0 { summaries.append(segment("photo", "已查看 \(imageCount) 张图像", NWInk.emerald)) }
-        if webSearchCount > 0 { summaries.append(segment("globe", "已搜索网页 \(webSearchCount) 次", NWInk.cyan)) }
-        let agentCount = agentIDs.count + agentCountWithoutID
-        if agentCount > 0 { summaries.append(segment("person.2", "调用了 \(agentCount) 个子代理", NWInk.emerald)) }
-        if compactionCount > 0 { summaries.append(segment("rectangle.compress.vertical", "压缩上下文 \(compactionCount) 次", NWInk.muted)) }
+        if result.images > 0 { summaries.append(segment("photo", "已查看 \(result.images) 张图像", NWInk.emerald)) }
+        if result.web > 0 { summaries.append(segment("globe", "已搜索网页 \(result.web) 次", NWInk.cyan)) }
+        if result.agents > 0 { summaries.append(segment("person.2", "调用了 \(result.agents) 个子代理", NWInk.emerald)) }
+        if result.compact > 0 { summaries.append(segment("rectangle.compress.vertical", "压缩上下文 \(result.compact) 次", NWInk.muted)) }
 
         if summaries.isEmpty {
-            if messages.contains(where: { $0.activity?.status == "interrupted" }) {
+            if result.interrupted {
                 summaries = [segment("stop.circle", "操作已中断", NWInk.amber)]
             } else if failed {
                 summaries = [segment("exclamationmark.circle", "操作失败", NWInk.pink)]
@@ -187,44 +210,18 @@ struct WorkSummary {
         }
         segments = summaries
     }
-
-    private static func isRunning(_ message: SessionMessage, at index: Int, among messages: [SessionMessage]) -> Bool {
-        guard let activity = message.activity, activity.status == "inProgress" else { return false }
-        switch activity.kind {
-        case .subAgentActivity:
-            guard let target = activity.agentTargets.first else { return true }
-            return !messages.dropFirst(index + 1).contains { later in
-                guard later.activity?.kind == .subAgentActivity,
-                      later.activity?.groupTurn == activity.groupTurn,
-                      let laterTarget = later.activity?.agentTargets.first else { return false }
-                return laterTarget.id == target.id && later.activity?.status != "inProgress"
-            }
-        case .collabAgentToolCall:
-            return activity.agentStates.isEmpty || activity.agentStates.values.contains(where: isActiveAgentState)
-        default:
-            return true
-        }
-    }
-
-    private static func isActiveAgentState(_ state: String) -> Bool {
-        ["started", "interacted", "running", "active", "inprogress", "in_progress"].contains(state.lowercased())
-    }
 }
 
 private struct WorkSummaryRow: View {
     let messages: [SessionMessage]
+    @Binding var expanded: Bool
 
     // Combine adjacent image inspections only for display, not in the session's row cache.
-    private var details: [SessionMessage] {
+    private func details(excluding superseded: IndexSet) -> [SessionMessage] {
         var result = [SessionMessage]()
-        for (index, message) in messages.enumerated() {
-            if let activity = message.activity, activity.kind == .subAgentActivity,
-               let target = activity.agentTargets.first,
-               messages.dropFirst(index + 1).contains(where: { later in
-                   later.activity?.kind == .subAgentActivity
-                       && later.activity?.groupTurn == activity.groupTurn
-                       && later.activity?.agentTargets.first?.id == target.id
-               }) { continue }
+        result.reserveCapacity(messages.count - superseded.count)
+        for index in messages.indices where !superseded.contains(index) {
+            let message = messages[index]
             if message.imageViewTurn != nil, result.last?.imageViewTurn != nil {
                 result[result.count - 1].images.append(contentsOf: message.images)
             } else {
@@ -235,11 +232,11 @@ private struct WorkSummaryRow: View {
     }
 
     var body: some View {
-        let summary = WorkSummary(messages)
+        let summary = WorkSummary(messages, expanded: expanded)
         TranscriptDisclosure(icon: summary.icon, summary: summary.title, segments: summary.segments,
-                             running: summary.running, failed: summary.failed) {
+                             running: summary.running, failed: summary.failed, expanded: $expanded) {
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(details) { message in
+                ForEach(details(excluding: summary.superseded)) { message in
                     if message.imageViewTurn != nil {
                         TranscriptImageGallery(images: message.images, compact: true)
                     } else if message.activity?.fileChanges.isEmpty == false {
@@ -341,9 +338,9 @@ private struct TranscriptDisclosure<Details: View>: View {
     let segments: [WorkSummarySegment]
     var running = false
     var failed = false
+    @Binding var expanded: Bool
     @ViewBuilder let details: () -> Details
     @Environment(\.nativeTerminalType) private var typography
-    @State private var expanded = false
     private var size: CGFloat { typography.pointSize }
 
     var body: some View {

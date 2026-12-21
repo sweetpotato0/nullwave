@@ -80,6 +80,15 @@ struct WorktreeDevelopmentTests {
         precondition(relativeCommandDirectories == [historyWorktree.standardizedFileURL],
                      "file URL working directories should resolve relative worktree targets")
         print("PASS resolves live Codex command arrays and file URL working directories")
+        let live = WorktreeDevelopment.Scanner()
+        let command = ["/bin/zsh", "-lc", relativeRecordedScript]
+        let livePaths = live.record(command: command, cwd: repository.absoluteString, changes: ["folder/file.txt"])
+        precondition(livePaths?.map(\.standardizedFileURL) == [repository, historyWorktree, repository.appendingPathComponent("folder", isDirectory: true)].map(\.standardizedFileURL))
+        precondition(live.record(command: command, cwd: repository.absoluteString, changes: ["folder/file.txt"]) == nil)
+        let indices = try await ProjectCore.historyIndices(directories: [repository.path, worktree.path],
+            candidates: [repository.path, nil, temporaryRoot.path, worktree.path, repository.resolvingSymlinksInPath().path, "relative"])
+        precondition(indices == [0, 3, 4])
+        print("PASS live directory hints deduplicate and history stays scoped to exact roots")
         let commandExecutionEvent: [String: Any] = [
             "type": "event_msg",
             "payload": [
@@ -183,15 +192,30 @@ struct WorktreeDevelopmentTests {
         print("PASS shows new uncommitted work after merge")
 
         let directWorktree = temporaryRoot.appendingPathComponent("project-direct-worktree", isDirectory: true)
+        let directRequests = [WorktreeDevelopmentStore.ScanRequest(project: repository, sessions: [
+            .init(id: "new-worktree", directories: [directWorktree], rolloutPath: nil, revision: 0)
+        ])]
+        await store.refresh(directRequests)
+        precondition(store.snapshot(for: "new-worktree") == nil)
         _ = try git(repository, "worktree", "add", "-b", "feature/direct-merge", directWorktree.path)
+        await store.refresh(directRequests)
+        precondition(store.snapshot(for: "new-worktree")?.root == directWorktree.standardizedFileURL)
         try "direct merge\n".write(to: directWorktree.appendingPathComponent("direct-merge.txt"), atomically: true, encoding: .utf8)
         _ = try git(directWorktree, "add", "direct-merge.txt")
         _ = try git(directWorktree, "commit", "-m", "direct merge change")
+        await store.refresh(directRequests)
+        precondition(store.snapshot(for: "new-worktree")?.pendingCommits == 1)
         _ = try git(repository, "merge", "--no-ff", "-m", "merge feature branch", "feature/direct-merge")
         let directMerge = try WorktreeDevelopment.snapshot(sessionDirectory: directWorktree, project: repository)
         precondition(directMerge?.mergeState == .merged && directMerge?.shouldShowFolder == false,
                      "a direct merge into main should hide a clean worktree")
         print("PASS hides a clean worktree after a direct merge into main")
+        await store.refresh(directRequests)
+        precondition(store.snapshot(for: "new-worktree")?.mergeState == .merged)
+        _ = try git(repository, "worktree", "remove", directWorktree.path)
+        await store.refresh(directRequests)
+        precondition(store.snapshot(for: "new-worktree") == nil)
+        print("PASS one scanner invalidates on worktree add, commit, main merge and removal")
 
         try fileManager.createDirectory(at: unrelated, withIntermediateDirectories: true)
         _ = try git(temporaryRoot, "init", "--initial-branch=main", unrelated.path)

@@ -52,12 +52,125 @@ enum MarkdownFirstFrameTests {
         }
     }
 
+    private final class ScrollSettings: ObservableObject {
+        @Published var follow = true
+    }
+
+    private struct Conversation: View {
+        let rows: [TranscriptRow]
+        let id: Int
+        @ObservedObject var settings: ScrollSettings
+
+        var body: some View {
+            TranscriptViewport(rows: rows, reconnect: nil, error: nil, follow: $settings.follow) { Text("Loading") }
+                .id(id)
+                .frame(width: 960, height: 660)
+                .foregroundStyle(.white).background(Color.black)
+                .preferredColorScheme(.dark)
+        }
+    }
+
+    private static func verifyConversationSwitch(in window: NSWindow) async throws {
+        let table = """
+        ## 结果
+
+        | 排名 | 优化项目 | CPU 收益 | 内存收益 | 实现难度 |
+        | --- | --- | --- | --- | --- |
+        """ + String(repeating: "\n| 1 | 减少 SwiftUI 视图更新范围 | 高 | 中 | 中高 |", count: 10)
+        let text = String(repeating: table + "\n\n- **说明**\n\n", count: 8)
+        let marker = "\n\n```\n" + String(repeating: "█", count: 35) + "\n```"
+        var rows = (0..<300).map { i in
+            TranscriptRow.message(SessionMessage(id: "old-\(i)", role: i.isMultiple(of: 2) ? "user" : "assistant",
+                                                  text: i.isMultiple(of: 2) ? "请检查" : String(repeating: "## 标题\n\n较长的说明。\n\n", count: 16)))
+        }
+        var reply = SessionMessage(id: "reply", role: "assistant", text: text + marker)
+        rows.append(.message(reply))
+        let settings = ScrollSettings()
+        let host = NSHostingView(rootView: Conversation(rows: [], id: 0, settings: settings))
+        window.contentView = host
+        window.setContentSize(NSSize(width: 960, height: 660))
+        func display(_ data: [TranscriptRow], id: Int) {
+            host.rootView = Conversation(rows: data, id: id, settings: settings)
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+        }
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view.subviews {
+                if let scroll = scrollView(in: child) { return scroll }
+            }
+            return nil
+        }
+        // A zero scroll gap can still be a completely blank lazy stack. Require
+        // the solid text marker from the last code block in the visible bitmap.
+        func hasMarker() -> Bool {
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return false }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            guard let data = rep.bitmapData, rep.bitsPerSample == 8, rep.samplesPerPixel >= 3 else { return false }
+            let channel = rep.bitmapFormat.contains(.alphaFirst) ? 1 : 0
+            for y in stride(from: 0, to: rep.pixelsHigh, by: 2) {
+                var run = 0
+                for x in 0..<rep.pixelsWide {
+                    let i = y * rep.bytesPerRow + x * rep.samplesPerPixel + channel
+                    run = max(data[i], data[i+1], data[i+2]) > 140 ? run + 1 : 0
+                    if run > rep.pixelsWide / 6 { return true }
+                }
+            }
+            return false
+        }
+        display([], id: 0)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        precondition(!hasMarker())
+        let work = TranscriptRow.work([SessionMessage(id: "command", role: "tool", text: "pwd",
+                                                     activity: SessionActivity(kind: .commandExecution, status: "inProgress"))])
+        for (id, data) in [(1, rows), (2, rows + [work]), (3, rows)] {
+            if id == 3 {
+                display([], id: id) // History arrives after the scroll view has appeared.
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            display(data, id: id)
+            if #available(macOS 15.0, *) {
+                precondition(hasMarker(), "Missing reply end on first draw \(id)")
+            }
+            try await Task.sleep(nanoseconds: 300_000_000)
+            precondition(hasMarker(), "Transcript scrolled past the latest reply \(id)")
+        }
+
+        guard let scroll = scrollView(in: host), let document = scroll.documentView else {
+            fatalError("No transcript scroll view")
+        }
+        let clip = scroll.contentView
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+        let y = document.isFlipped ? document.bounds.maxY - 3 * clip.bounds.height : 2 * clip.bounds.height
+        clip.scroll(to: NSPoint(x: 0, y: y))
+        scroll.reflectScrolledClipView(clip)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+        try await Task.sleep(nanoseconds: 180_000_000)
+        precondition(!hasMarker(), "The user must be able to scroll away from the reply")
+        reply.text += "\n\nNew output" + marker
+        rows[rows.count - 1] = .message(reply)
+        display(rows, id: 3)
+        try await Task.sleep(nanoseconds: 350_000_000)
+        let gap = document.isFlipped ? document.bounds.maxY - document.visibleRect.maxY : document.visibleRect.minY
+        precondition(gap > clip.bounds.height && !hasMarker(), "Streaming pulled the reader back to the end")
+        settings.follow = true
+        try await Task.sleep(nanoseconds: 400_000_000)
+        precondition(hasMarker(), "Resuming follow must reveal the latest reply")
+        settings.follow = false
+        try await Task.sleep(nanoseconds: 120_000_000)
+        display(rows + [work], id: 3)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        precondition(!settings.follow, "Layout changes must not undo explicit pause")
+        print("PASS long conversation switch, running command, delayed history, manual scroll, resume and pause")
+    }
+
     static func main() async throws {
         NSApplication.shared.setActivationPolicy(.accessory)
         let linked = TranscriptMarkdownDocument.styled("""
             See [Full.swift:21](Full.swift:21), `mac/App.swift:3`, @src/lib.rs#L8-L10 and @"Sources/File Name.swift"#L2-L5.
             A [web link](https://example.test/No.swift) and `cat example.txt` keep their original behavior.
-            """)
+            """, theme: ThemeAppearance.shared.effectiveTheme)
         let local = linked.runs.compactMap { run -> TranscriptFileLink? in
             guard let url = run.link, let file = TranscriptFileLink(url: url) else { return nil }
             precondition(run.underlineStyle == .single, "Every file destination must have a visible underline")
@@ -147,5 +260,6 @@ enum MarkdownFirstFrameTests {
         verify("return to 30-table viewport", capture(large, messageID: 3, viewport: true), renderedPage)
 
         guard failures == 0 else { exit(1) }
+        try await verifyConversationSwitch(in: window)
     }
 }

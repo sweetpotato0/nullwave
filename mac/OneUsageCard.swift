@@ -138,10 +138,10 @@ struct SessionBadgeMetrics {
         return (totalIsEstimated ? "~" : "") + Self.compact(total)
     }
 
-    func withTokenFallback(_ fallback: @autoclosure () -> Int) -> Self {
-        guard total == nil else { return self }
+    func withTokenFallback(_ fallback: Int?) -> Self {
+        guard total == nil, let fallback else { return self }
         var copy = self
-        copy.total = fallback()
+        copy.total = fallback
         copy.totalIsEstimated = true
         return copy
     }
@@ -283,6 +283,21 @@ struct WorkspaceSessionBadge: View {
     }
 }
 
+private struct TranscriptUsage<Content: View>: View {
+    let metrics: SessionBadgeMetrics
+    @ObservedObject var index: TranscriptTokenIndex
+    let messages: () -> [SessionMessage]
+    @ViewBuilder let content: (SessionBadgeMetrics) -> Content
+
+    var body: some View {
+        content(metrics.withTokenFallback(index.total))
+            .task(id: metrics.total == nil ? index.revision : nil) {
+                guard metrics.total == nil, !Task.isCancelled else { return }
+                await index.refresh(messages())
+            }
+    }
+}
+
 private struct CodexUsageBadge: View {
     @ObservedObject var session: Session
     @Binding var pricing: Data
@@ -294,16 +309,17 @@ private struct CodexUsageBadge: View {
         let summary = session.threads.first { $0.id == session.threadID }
         let log = loaded.flatMap { $0.thread == session.threadID && $0.path == summary?.rolloutPath ? $0.log : nil }
         let metrics = SessionBadgeMetrics(session: session, summary: summary, log: log, custom: pricing)
-            .withTokenFallback(session.messages.reduce(0) { $0 + Int(OutputTPSTracker.estimatedTokens(in: $1.text).rounded()) })
-        SessionStatusCapsule(tool: .codex, title: metrics.model ?? "Codex", source: "Codex", phase: session.phase,
-                             status: session.activityStatusText, numbers: metrics, prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
-                             directory: session.projectURL, nativeCodex: true, pricing: $pricing, visible: $visible, actions: actions)
-            .task(id: DiskRevision(thread: session.threadID, path: summary?.rolloutPath, open: visible, ready: session.phase == .ready)) {
-                guard let summary, let path = summary.rolloutPath else { loaded = nil; return }
-                let entries = await DashboardIndex.shared.read([summary])
-                guard !Task.isCancelled, session.threadID == summary.id else { return }
-                loaded = entries[summary.id].map { (summary.id, path, $0) }
-            }
+        TranscriptUsage(metrics: metrics, index: session.tokenIndex, messages: { session.messages }) { numbers in
+            SessionStatusCapsule(tool: .codex, title: numbers.model ?? "Codex", source: "Codex", phase: session.phase,
+                                 status: session.activityStatusText, numbers: numbers, prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
+                                 directory: session.projectURL, nativeCodex: true, pricing: $pricing, visible: $visible, actions: actions)
+        }
+        .task(id: DiskRevision(thread: session.threadID, path: summary?.rolloutPath, open: visible, ready: session.phase == .ready)) {
+            guard let summary, let path = summary.rolloutPath else { loaded = nil; return }
+            let entries = await DashboardIndex.shared.read([summary])
+            guard !Task.isCancelled, session.threadID == summary.id else { return }
+            loaded = entries[summary.id].map { (summary.id, path, $0) }
+        }
     }
 
     private struct DiskRevision: Equatable {
@@ -324,11 +340,12 @@ private struct ClaudeUsageBadge: View {
     var body: some View {
         let metrics = session.badgeMetrics(customPricing: pricing,
                                            sub2APIMultiplier: sub2APIBilling.effectiveRateMultiplier)
-            .withTokenFallback(session.messages.reduce(0) { $0 + Int(OutputTPSTracker.estimatedTokens(in: $1.text).rounded()) })
-        SessionStatusCapsule(tool: .claude, title: metrics.model ?? "Claude Code", source: "Claude Code",
-                             phase: session.phase, status: session.badgeStatusText, numbers: metrics,
-                             prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
-                             directory: session.projectURL, pricing: $pricing, visible: $visible, actions: actions)
+        TranscriptUsage(metrics: metrics, index: session.tokenIndex, messages: { session.messages }) { numbers in
+            SessionStatusCapsule(tool: .claude, title: numbers.model ?? "Claude Code", source: "Claude Code",
+                                 phase: session.phase, status: session.badgeStatusText, numbers: numbers,
+                                 prompts: visible ? session.messages.lazy.filter { $0.role == "user" }.count : 0,
+                                 directory: session.projectURL, pricing: $pricing, visible: $visible, actions: actions)
+        }
     }
 
 }

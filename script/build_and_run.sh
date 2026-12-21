@@ -7,18 +7,17 @@ case "$mode" in
   *) echo "Usage: $0 [run|--verify|--build] [project-directory] [app-options ...]" >&2; exit 2 ;;
 esac
 
-export MACOSX_DEPLOYMENT_TARGET=13.0
-build_root="${CARGO_TARGET_DIR:-$PWD/target}"
+source "$PWD/script/build_core.sh"
 bundle="$PWD/dist/Nullwave.app"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 contents="$stage/Nullwave.app/Contents"
 mkdir -p "$contents/MacOS" "$PWD/dist"
-cargo build --release --locked --target-dir "$build_root"
+build_workbench_core "$PWD"
 install -m 755 "$build_root/release/workbench-core" "$contents/MacOS/workbench-core"
 xcrun clang -Wall -Wextra -Werror -O2 mac/pty-session.c -o "$contents/MacOS/pty-session"
 xcrun swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
-  mac/*.swift -o "$contents/MacOS/Nullwave"
+  "${swift_core_args[@]}" mac/*.swift -o "$contents/MacOS/Nullwave"
 install -m 644 mac/Info.plist "$contents/Info.plist"
 mkdir -p "$contents/Resources"
 install -m 644 mac/Resources/AppIcon.icns "$contents/Resources/AppIcon.icns"

@@ -24,6 +24,14 @@ struct GitChangeSummary: Equatable {
     static let empty = Self(count: 0, additions: 0, deletions: 0)
 }
 
+struct ProjectSearchResults: Decodable {
+    struct Hit: Decodable { let line: Int, text: String }
+    struct Group: Decodable { let path: String, hits: [Hit] }
+    let groups: [Group]
+    let count: Int
+    static let empty = Self(groups: [], count: 0)
+}
+
 struct GitCommit: Identifiable, Hashable {
     let hash: String
     let parents: [String]
@@ -75,14 +83,12 @@ struct DiffLineCounts {
     private var partial = false
 
     init(_ diff: String = "") {
-        var inHunk = false
-        for line in diff.split(separator: "\n", omittingEmptySubsequences: false) {
-            if line.hasPrefix("diff --git ") { inHunk = false }
-            else if line.hasPrefix("@@ ") { inHunk = true; hunks += 1 }
-            else if inHunk && line.hasPrefix("+") { added += 1 }
-            else if inHunk && line.hasPrefix("-") { removed += 1 }
-            else if line == "… 差异较长，此处仅显示前 512 KiB。" { partial = true }
-        }
+        var text = diff
+        let counts = text.withUTF8 { nw_diff_counts($0.baseAddress, $0.count) }
+        added = counts.added
+        removed = counts.removed
+        hunks = counts.hunks
+        partial = counts.partial
     }
     var label: String {
         let prefix = partial ? "可见 Diff" : "Diff"
@@ -288,17 +294,12 @@ final class GitChanges: ObservableObject {
         return String(decoding: try await invoke("git-commit-file", project: project, input: input), as: UTF8.self)
     }
 
-    static func searchFiles(_ query: String, in project: URL) async throws -> [String] {
-        let data = try await invoke("file-search", project: project, input: Data(query.utf8))
-        return Self.fields(data).map { String(decoding: $0, as: UTF8.self) }
+    nonisolated static func searchFiles(_ query: String, in project: URL) async throws -> [String] {
+        try await ProjectCore.query(["operation": "searchFiles", "project": project.path, "query": query])
     }
 
-    static func searchContent(_ query: String, in project: URL) async throws -> [(String, Int, String)] {
-        let fields = Self.fields(try await invoke("content-search", project: project, input: Data(query.utf8)))
-        return stride(from: 0, to: fields.count - fields.count % 3, by: 3).compactMap { i in
-            guard let line = Int(String(decoding: fields[i + 1], as: UTF8.self)) else { return nil }
-            return (String(decoding: fields[i], as: UTF8.self), line, String(decoding: fields[i + 2], as: UTF8.self))
-        }
+    nonisolated static func searchContent(_ query: String, in project: URL) async throws -> ProjectSearchResults {
+        try await ProjectCore.query(["operation": "searchContent", "project": project.path, "query": query])
     }
 
     private static func fields(_ data: Data) -> [Data] {

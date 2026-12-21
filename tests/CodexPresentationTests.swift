@@ -28,8 +28,9 @@ import WebKit
     var body: some View {
         HStack(spacing: 2) {
             OneSidebar(shelf: shelf, workspace: workspace, scheduledTasks: scheduledTasks, filesOpen: false,
-                       overviewOpen: false, usageOpen: false, scheduledTasksOpen: false, archivesOpen: false,
-                       onOverview: { _ in }, onUsage: { _ in }, onFiles: {},
+                       overviewOpen: false, usageOpen: false, collaborationOpen: false,
+                       scheduledTasksOpen: false, archivesOpen: false,
+                       onOverview: { _ in }, onUsage: { _ in }, onCollaboration: { _ in }, onFiles: {},
                        onWorktreeFiles: { _, root in worktreeRoot = root }, onOpen: {}, onNew: {},
                        onArchives: {},
                        onSelect: { workspace.selectSlot($0) }, onResume: { workspace.resumeThread($0) }, onStep: { _ in },
@@ -1508,6 +1509,17 @@ import WebKit
         }
     }
     static func main() throws {
+        // The helper symlink also receives file-inspector commands. Never
+        // treat the command name as a directory for another UI test run.
+        if CommandLine.arguments.dropFirst().dropFirst().first == "--project" {
+            switch CommandLine.arguments[1] {
+            case "codex": try serveProject()
+            case "git-status": break
+            case "git-summary": print("0 0 0")
+            default: exit(2)
+            }
+            return
+        }
         let modelArgs = CodexTUICommandCatalog.parse("/MODEL --reasoning=high --speed=priority")
         guard modelArgs == CodexTUICommandCatalog.ParsedCommand(name: "model", arguments: "--reasoning=high --speed=priority", normalizedName: "model", isKnown: true),
               CodexTUICommandCatalog.parse("/clean")?.normalizedName == "stop",
@@ -1518,7 +1530,6 @@ import WebKit
             throw Failure(description: "Codex CLI slash command parsing and release catalog must match 0.177.4")
         }
         print("PASS Codex CLI 0.177.4 slash commands parse arguments, aliases and all 60 popup entries")
-        if CommandLine.arguments.dropFirst().first == "codex" { try serveProject(); return }
         setbuf(stdout, nil)
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)

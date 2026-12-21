@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nullwave · 任务协作室原型</title>
+<style>
+:root{color-scheme:dark;--base:#090b0e;--side:#101318;--surface:#171b22;--raised:#1b2028;--edge:#252c38;--text:#edf1f7;--muted:#8490a2;--dim:#647184;--cyan:#5ce1e6;--green:#72d49a;--amber:#e3b56b;--font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",sans-serif}
+*{box-sizing:border-box}body{margin:0;min-width:980px;min-height:700px;height:100vh;overflow:hidden;background:#050608;color:var(--text);font:13px var(--font)}button,input,textarea{font:inherit}button{color:inherit}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+.app{height:100%;display:grid;grid-template-columns:222px minmax(0,1fr);background:var(--base)}.sidebar{display:flex;flex-direction:column;min-width:0;background:var(--side);border-right:1px solid var(--edge)}
+.brand{height:58px;display:flex;align-items:center;gap:10px;padding:0 17px;border-bottom:1px solid rgba(37,44,56,.62)}.brand-mark{width:25px;height:25px;display:grid;place-items:center;border:1px solid rgba(92,225,230,.3);border-radius:8px;color:var(--cyan);background:rgba(92,225,230,.09)}.brand-name{font-size:13px;font-weight:650}
+.workspace-picker{margin:13px 11px 17px;display:flex;align-items:center;gap:9px;padding:9px 10px;border:1px solid var(--edge);border-radius:8px;background:rgba(255,255,255,.025)}.workspace-icon{width:25px;height:25px;display:grid;place-items:center;border-radius:6px;color:#a5b2c4;background:#282e38;font-weight:650}.workspace-picker strong,.workspace-picker small{display:block}.workspace-picker strong{font-size:11px;font-weight:590}.workspace-picker small{margin-top:2px;color:var(--muted);font-size:10px}.chevron{margin-left:auto;color:var(--dim)}
+.side-group{padding:0 10px}.side-heading{display:flex;align-items:center;justify-content:space-between;padding:8px;color:#778397;font-size:10px;font-weight:600}.nav-item{width:100%;display:flex;align-items:center;gap:9px;padding:8px 9px;border:0;border-radius:6px;color:#a5afbe;background:transparent;text-align:left;cursor:pointer}.nav-item:hover{background:rgba(255,255,255,.045);color:var(--text)}.nav-item.selected{color:var(--text);background:rgba(92,225,230,.1)}.nav-icon{width:16px;color:#8490a2;text-align:center}.selected .nav-icon{color:var(--cyan)}.nav-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.nav-dot{width:6px;height:6px;margin-left:auto;border-radius:50%;background:var(--cyan)}.side-spacer{flex:1}.profile{display:flex;align-items:center;gap:9px;padding:12px 14px;border-top:1px solid var(--edge);color:#b8c0cc;font-size:11px}.profile-avatar{width:25px;height:25px;display:grid;place-items:center;border:1px solid #343c49;border-radius:50%;background:#202630;font-size:10px}.profile small{display:block;margin-top:2px;color:var(--muted);font-size:9px}
+.main{display:flex;flex-direction:column;min-width:0;min-height:0}.room-header{height:66px;flex:0 0 66px;display:flex;align-items:center;gap:12px;padding:0 22px;border-bottom:1px solid var(--edge)}.room-glyph{width:34px;height:34px;display:grid;place-items:center;border:1px solid rgba(92,225,230,.19);border-radius:10px;color:var(--cyan);background:rgba(92,225,230,.08)}.room-title h1{margin:0;font-size:15px;font-weight:630}.room-title p{margin:3px 0 0;color:var(--muted);font-size:10px}.header-space{flex:1}.members{display:flex;align-items:center;margin-right:9px}.member-avatar{width:25px;height:25px;display:grid;place-items:center;margin-left:-6px;border:2px solid var(--base);border-radius:50%;color:#d8e2eb;background:#25313a;font-size:9px;font-weight:650}.member-avatar:first-child{margin-left:0}.product{color:#f1d59b!important;background:#3b3323!important}.arch{color:#b3caf0!important;background:#263448!important}.dev{color:#9fe1d4!important;background:#203a36!important}.test{color:#d7b3e2!important;background:#392c3c!important}.sec{color:#f2b5a6!important;background:#412c2d!important}
+.button{min-height:31px;display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:0 11px;border:1px solid var(--edge);border-radius:7px;color:#c5cdd8;background:#171b22;cursor:pointer}.button:hover{border-color:#3a4657;background:#1c222b}.button.primary{border-color:rgba(92,225,230,.28);color:#091011;background:var(--cyan);font-weight:620}.button.primary:hover{background:#77e9ec}.button.small{min-height:28px;padding:0 9px;font-size:10px}.button.icon{width:32px;padding:0;font-size:15px}
+
+
+.room-layout{min-height:0;flex:1;display:flex}.map-panel{position:relative;min-width:0;min-height:0;flex:1;display:flex;flex-direction:column;overflow:hidden;background:var(--base)}.conversation-toolbar{flex:0 0 auto;display:flex;align-items:center;padding:17px 24px 13px}.conversation-summary{min-width:0}.map-caption{display:flex;align-items:center;gap:8px;color:#9daabc;font-size:10px}.live-dot{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 8px rgba(114,212,154,.25)}.objective{margin-top:8px;color:#e1e6ee;font-size:14px;font-weight:590;letter-spacing:-.12px}.objective span{display:block;margin-top:4px;color:var(--muted);font-size:10px;font-weight:400;letter-spacing:0}.conversation-scroll{position:relative;min-height:0;flex:1;overflow:auto;padding:13px 24px 24px}.conversation-feed{position:relative;width:min(980px,100%);margin:0 auto;padding:0 0 18px}.feed-day{display:flex;align-items:center;gap:11px;margin:3px 0 12px 48px;color:#778497;font-size:9px}.feed-day:before,.feed-day:after{height:1px;flex:1;content:"";background:#222a34}.feed-entry{position:relative;display:grid;grid-template-columns:34px minmax(0,1fr);gap:11px;margin:0 0 5px;padding:8px 0}.feed-entry:before{position:absolute;top:0;bottom:-6px;left:16px;width:1px;content:"";background:rgba(51,63,77,.68)}.feed-entry:last-child:before{bottom:25px}.feed-avatar{position:relative;z-index:1;width:32px;height:32px;display:grid;place-items:center;border:2px solid var(--base);border-radius:10px;color:#d8e2eb;background:#26313b;font-size:10px;font-weight:650}.feed-avatar.user{border-radius:50%;color:#bcd2ed;background:#233145}.feed-avatar.product{color:#f1d59b;background:#3b3323}.feed-avatar.arch{color:#b3caf0;background:#263448}.feed-avatar.dev{color:#9fe1d4;background:#203a36}.feed-avatar.test{color:#d7b3e2;background:#392c3c}.feed-avatar.sec{color:#f2b5a6;background:#412c2d}.feed-main{min-width:0}.feed-meta{display:flex;align-items:baseline;gap:7px;min-height:18px;padding:0 2px 4px}.feed-meta strong{color:#d8dfe9;font-size:10px;font-weight:630}.feed-role{color:#758398;font-size:9px}.feed-meta time{margin-left:2px;color:#687589;font-size:9px}.feed-message{padding:9px 12px 8px;border:1px solid #252d38;border-radius:8px;background:#12161c;transition:border-color .15s ease,background .15s ease}.feed-entry:hover .feed-message{border-color:#354150;background:#141920}.feed-text{margin:0;color:#c4ccd7;font-size:10px;line-height:1.6;white-space:pre-wrap}.mention{color:#74dce2}.feed-quotes{display:grid;gap:6px;margin-top:9px}.quote-card{width:min(620px,100%);display:block;padding:8px 10px;border:1px solid #2c3541;border-left:2px solid #6288b4;border-radius:0 7px 7px 0;color:inherit;background:#0f1319;text-align:left;cursor:pointer}.quote-card:hover{border-color:#49627f;background:#141a22}.quote-heading{display:flex;align-items:center;gap:7px;color:#91a0b4;font-size:8px}.quote-heading strong{color:#b9c4d2;font-size:9px;font-weight:590}.quote-heading time{margin-left:auto;color:#667386}.quote-copy{display:-webkit-box;margin:5px 0 0;overflow:hidden;color:#aeb8c6;font-size:9px;line-height:1.45;-webkit-box-orient:vertical;-webkit-line-clamp:2}.feed-actions{display:flex;align-items:center;gap:13px;min-height:21px;padding:2px 2px 0;opacity:0;transition:opacity .12s ease}.feed-entry:hover .feed-actions,.feed-entry:focus-within .feed-actions{opacity:1}.reply-button,.thread-link{padding:2px 0;border:0;color:#718197;background:transparent;font-size:8px;cursor:pointer}.reply-button:hover,.thread-link:hover{color:var(--cyan)}.thread-link{margin-left:auto}.composer-wrap{flex:0 0 auto;padding:10px 24px 14px;border-top:1px solid rgba(37,44,56,.78);background:rgba(10,12,16,.97)}.composer{position:relative;width:min(980px,100%);margin:0 auto;padding:8px 10px 7px;border:1px solid #303947;border-radius:9px;background:#151920}.composer:focus-within{border-color:#4a7780}.composer textarea{width:100%;min-height:38px;resize:none;border:0;outline:0;color:var(--text);background:transparent;font-size:10px;line-height:1.5}.composer textarea::placeholder{color:#748196}.draft-quote{display:flex;align-items:center;gap:9px;margin:0 0 7px;padding:7px 8px;border-left:2px solid #6288b4;border-radius:0 5px 5px 0;color:#9daabc;background:#10151c;font-size:8px}.draft-quote[hidden]{display:none}.draft-quote-copy{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.draft-quote strong{color:#c0cad7;font-weight:600}.draft-quote button{width:20px;height:20px;border:0;border-radius:4px;color:#8490a2;background:transparent;cursor:pointer}.composer-actions{display:flex;align-items:center;justify-content:space-between}.composer-hint{color:#6f7c8f;font-size:9px}.send{width:26px;height:24px;display:grid;place-items:center;border:0;border-radius:6px;color:#081011;background:var(--cyan);cursor:pointer}.text-button{padding:6px 0;border:0;color:var(--cyan);background:transparent;cursor:pointer;font-size:10px}.mention-menu{position:absolute;z-index:5;left:8px;bottom:calc(100% + 8px);width:205px;padding:5px;border:1px solid #303947;border-radius:8px;background:#181d25;box-shadow:0 12px 35px #0008}.mention-menu[hidden]{display:none}.mention-option{width:100%;display:flex;align-items:center;gap:8px;padding:7px;border:0;border-radius:5px;color:#cbd3df;background:transparent;text-align:left;font-size:10px;cursor:pointer}.mention-option:hover{background:#222a35}.mention-option small{margin-left:auto;color:var(--muted);font-size:9px}.message{display:grid;grid-template-columns:26px minmax(0,1fr);gap:8px;margin:0 0 15px}.message-avatar{width:24px;height:24px;display:grid;place-items:center;border:1px solid #354050;border-radius:8px;color:#ccd6e2;background:#222a35;font-size:9px;font-weight:650}.message-avatar.user{color:#bcd2ed;background:#233145}.message-avatar.product{color:#f1d59b;background:#3b3323}.message-avatar.arch{color:#b3caf0;background:#263448}.message-avatar.dev{color:#9fe1d4;background:#203a36}.message-avatar.test{color:#d7b3e2;background:#392c3c}.message-avatar.sec{color:#f2b5a6;background:#412c2d}.message-meta{display:flex;align-items:baseline;gap:6px;margin:1px 0 5px}.message-meta strong{color:#d3dae4;font-size:10px;font-weight:610}.message-meta time{color:#677386;font-size:9px}.message-copy{color:#aeb8c7;font-size:10px;line-height:1.6}.message-copy p{margin:0}.handoff{margin-top:7px;padding:7px 8px;border-left:2px solid #6288b4;border-radius:0 5px 5px 0;color:#a5b4c7;background:rgba(82,119,160,.1);font-size:9px;line-height:1.45}
+.agent-detail{min-width:0;min-height:0;flex:1;display:none;flex-direction:column}.agent-detail.active{display:flex}.room-layout.detail-open{display:flex}.room-layout.detail-open .map-panel{display:none}.detail-header{height:56px;flex:0 0 56px;display:flex;align-items:center;gap:12px;padding:0 20px;border-bottom:1px solid var(--edge)}.back-button{padding:5px 0;border:0;color:#9ba8b8;background:transparent;cursor:pointer}.back-button:hover{color:var(--cyan)}.detail-name{font-size:12px;font-weight:610}.detail-spacer{flex:1}.detail-body{min-height:0;flex:1;display:grid;grid-template-columns:minmax(0,1fr) 270px}.thread{min-height:0;display:flex;flex-direction:column;border-right:1px solid var(--edge)}.thread-scroll{width:min(760px,100%);min-height:0;flex:1;align-self:center;overflow:auto;padding:30px 28px 16px}.thread-intro{margin:0 0 24px 37px}.thread-intro h2{margin:0 0 5px;font-size:16px;font-weight:620}.thread-intro p{margin:0;color:var(--muted);font-size:11px;line-height:1.5}.thread .message{grid-template-columns:30px minmax(0,1fr);gap:10px;margin-bottom:20px}.thread .message-avatar{width:28px;height:28px;border-radius:9px;font-size:10px}.thread .message-copy{color:#c2cad6;font-size:12px;line-height:1.7}.thread-composer{width:min(760px,100%);align-self:center;padding:13px 28px 18px}.thread-composer .composer textarea{min-height:53px;font-size:12px}.session-info{padding:21px 16px;background:#0c0f14}.info-title{margin:2px 0 12px;color:#a5b0bf;font-size:10px;font-weight:620}.info-agent{display:flex;align-items:center;gap:9px;padding:10px;border:1px solid #272f3b;border-radius:8px;background:#141820}.info-agent strong,.info-agent small{display:block}.info-agent strong{font-size:11px;font-weight:600}.info-agent small{margin-top:4px;color:var(--muted);font-size:9px}.info-block{margin-top:20px}.info-block p{margin:6px 0 0;color:#aab4c2;font-size:10px;line-height:1.55}.local-note{margin-top:18px;padding:9px;border:1px solid rgba(92,225,230,.17);border-radius:7px;color:#91b9bb;background:rgba(92,225,230,.045);font-size:9px;line-height:1.5}
+.backdrop{position:fixed;z-index:20;inset:0;display:grid;place-items:center;padding:24px;background:rgba(0,0,0,.58)}.backdrop[hidden]{display:none}.modal{width:min(540px,100%);max-height:min(680px,calc(100vh - 48px));display:flex;flex-direction:column;overflow:hidden;border:1px solid #343e4d;border-radius:13px;background:#151920;box-shadow:0 22px 70px #0009}.modal-head{display:flex;align-items:flex-start;gap:12px;padding:19px 20px 15px;border-bottom:1px solid #272f3a}.modal-head h2{margin:0;font-size:15px;font-weight:630}.modal-head p{margin:5px 0 0;color:var(--muted);font-size:10px;line-height:1.45}.close{width:27px;height:27px;margin-left:auto;border:0;border-radius:6px;color:#93a0b1;background:transparent;cursor:pointer}.close:hover{background:#232a34}.template-list{min-height:0;overflow:auto;padding:8px 13px}.template-row{display:flex;align-items:center;gap:10px;padding:10px 7px;border-bottom:1px solid rgba(44,53,65,.6)}.template-copy{min-width:0;flex:1}.template-copy strong,.template-copy small{display:block}.template-copy strong{font-size:11px;font-weight:610}.template-copy small{margin-top:4px;overflow:hidden;color:var(--muted);font-size:9px;text-overflow:ellipsis;white-space:nowrap}.template-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 18px;border-top:1px solid #272f3a}.template-footer span{max-width:260px;color:#758295;font-size:9px;line-height:1.45}.field{display:block;margin:0 0 12px;color:#acb7c5;font-size:10px}.field input,.field textarea{width:100%;margin-top:6px;padding:8px 9px;border:1px solid #303947;border-radius:6px;color:var(--text);background:#0f1218;font-size:11px}.field textarea{min-height:70px;resize:vertical;line-height:1.5}.template-form,.edit-fields{padding:16px 19px 0}.form-actions{display:flex;justify-content:flex-end;gap:8px;margin:0;padding:0 19px 18px}.callout{margin:0 19px 18px;padding:9px 10px;border-left:2px solid #589f9f;color:#94abad;background:rgba(92,225,230,.045);font-size:9px;line-height:1.5}.toast{position:fixed;z-index:30;right:25px;bottom:22px;padding:10px 13px;border:1px solid #35434b;border-radius:8px;color:#dce7e8;background:#172126;box-shadow:0 10px 30px #0006;font-size:10px}.toast[hidden]{display:none}
+@media(max-width:760px){body{min-width:0;min-height:620px}.app{grid-template-columns:1fr}.sidebar{display:none}.room-header{padding:0 13px}.members{display:none}.conversation-toolbar{padding:14px 16px 11px}.conversation-scroll{padding:10px 14px 18px}.composer-wrap{padding:9px 14px 12px}.feed-entry{grid-template-columns:30px minmax(0,1fr);gap:8px}.feed-entry:before{left:14px}.feed-avatar{width:28px;height:28px}.feed-day{margin-left:39px}.feed-actions{opacity:1}.detail-body{grid-template-columns:minmax(0,1fr)}.session-info{display:none}.thread{border-right:0}.thread-scroll,.thread-composer{width:min(760px,100%);padding-left:16px;padding-right:16px}}
+@media(max-height:720px){.conversation-scroll{padding-top:8px}.feed-entry{padding:5px 0}.feed-message{padding-top:7px;padding-bottom:7px}.composer-wrap{padding-top:7px;padding-bottom:9px}}
+/* Keep the room readable as one Slack-like channel timeline. */
+.conversation-toolbar{padding:14px 28px 12px;border-bottom:1px solid rgba(37,44,56,.58)}
+.map-caption{font-size:11px}.objective{margin-top:6px;font-size:13px}.objective span{font-size:10px}
+.conversation-scroll{padding:9px 28px 20px}.conversation-feed{width:min(1040px,100%)}
+.feed-day{justify-content:center;margin:4px 0 12px;color:#8490a2;font-size:10px}.feed-day:before,.feed-day:after{max-width:180px}
+.feed-entry{grid-template-columns:36px minmax(0,1fr);gap:11px;margin:0;padding:9px 9px 10px;border-radius:7px;transition:background .12s ease}
+.feed-entry:hover{background:rgba(255,255,255,.025)}.feed-entry:before{display:none}
+.feed-avatar{width:34px;height:34px;border:0;border-radius:10px;font-size:11px}
+.feed-main{padding-top:1px}.feed-meta{min-height:20px;gap:8px;padding:0 0 3px}.feed-meta strong{font-size:12px}.feed-role{font-size:10px}.feed-meta time{font-size:10px}
+.feed-message,.feed-entry:hover .feed-message{padding:0;border:0;border-radius:0;background:transparent}
+.feed-text{color:#c8d0dc;font-size:12px;line-height:1.62}
+.feed-quotes{margin-top:8px}.quote-card{width:min(690px,100%);padding:7px 10px;border:0;border-left:2px solid #6288b4;border-radius:0 5px 5px 0;background:#10151b}
+.quote-card:hover{border-color:#78a5d7;background:#141b24}.quote-heading{font-size:9px}.quote-heading strong{font-size:10px}.quote-copy{font-size:10px;line-height:1.5}
+.feed-actions{min-height:19px;gap:14px}.reply-button,.thread-link{font-size:10px}.composer-wrap{padding:12px 28px 15px}.composer{width:min(1040px,100%);padding:9px 11px 8px}.composer textarea{font-size:12px}.composer-hint{font-size:10px}
+.mention-option.active,.mention-option:hover{background:#222a35}
+@media(max-width:760px){.conversation-toolbar{padding:12px 16px 10px}.conversation-scroll{padding:8px 10px 16px}.feed-entry{grid-template-columns:30px minmax(0,1fr);gap:8px;padding:8px 5px}.feed-avatar{width:28px;height:28px}.composer-wrap{padding:9px 14px 12px}}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" aria-label="项目导航">
+    <div class="brand"><div class="brand-mark">⌘</div><div class="brand-name">Nullwave</div></div>
+    <div class="workspace-picker"><div class="workspace-icon">N</div><div><strong>Nullwave</strong><small>项目工作区</small></div><span class="chevron">⌄</span></div>
+    <div class="side-group"><div class="side-heading">项目</div><button class="nav-item"><span class="nav-icon">▤</span><span class="nav-label">概览</span></button><button class="nav-item"><span class="nav-icon">⌘</span><span class="nav-label">代码</span></button><button class="nav-item"><span class="nav-icon">⌁</span><span class="nav-label">终端</span></button></div>
+    <div class="side-group" style="margin-top:20px"><div class="side-heading">项目会话 <span style="font-size:14px;color:#677386">＋</span></div><button class="nav-item"><span class="nav-icon">◌</span><span class="nav-label">梳理任务运行机制</span></button><button class="nav-item"><span class="nav-icon">◌</span><span class="nav-label">修复终端启动问题</span></button><button class="nav-item selected"><span class="nav-icon">⠿</span><span class="nav-label">任务协作室</span><span class="nav-dot"></span></button></div>
+    <div class="side-spacer"></div><div class="profile"><div class="profile-avatar">Z</div><div>张路<small>本地工作区</small></div><span class="chevron">···</span></div>
+  </aside>
+  <main class="main">
+    <header class="room-header"><div class="room-glyph">#</div><div class="room-title"><h1>任务协作室</h1><p>Nullwave 项目 · <span id="member-count">5</span> 位 Agent</p></div><div class="header-space"></div><div class="members" id="member-avatars"></div><button class="button primary" id="open-invite"><span style="font-size:15px">＋</span>添加 Agent</button><button class="button icon" aria-label="协作室选项">···</button></header>
+    <div class="room-layout" id="room-layout">
+      <section class="map-panel" aria-label="任务协作室聊天">
+        <div class="conversation-toolbar"><div class="conversation-summary"><div class="map-caption"><span class="live-dot"></span>进行中的协作 · <span id="conversation-member-count">5</span> 位成员</div><div class="objective">把需求推进到可交付结果<span>成员讨论保留在同一条时间线，引用消息可打开对应 Agent 的工作会话</span></div></div></div>
+        <div class="conversation-scroll" id="conversation-scroll"><div class="conversation-feed" id="room-feed" aria-label="按时间排列的聊天记录"></div></div>
+        <div class="composer-wrap"><div class="composer"><div class="mention-menu" id="mention-menu" hidden></div><div class="draft-quote" id="draft-quote" hidden><span class="draft-quote-copy">引用 <strong id="draft-quote-author"></strong><span id="draft-quote-text"></span></span><button type="button" id="clear-quote" aria-label="移除引用">✕</button></div><textarea id="room-input" aria-label="发送协作室消息" placeholder="发消息给任务协作室… 输入 @ 提及成员"></textarea><div class="composer-actions"><button class="text-button" id="mention-button">@ 提及成员</button><div style="display:flex;align-items:center;gap:8px"><span class="composer-hint">⌘ ↵ 发送</span><button class="send" id="send-room" aria-label="发送消息">↑</button></div></div></div></div>
+      </section>
+      <section class="agent-detail" id="agent-detail" aria-label="Agent 工作会话"><div class="detail-header"><button class="back-button" id="back-to-room">‹ 返回协作室</button><span style="color:#515d6e">/</span><div class="node-avatar" id="detail-avatar"></div><div class="detail-name" id="detail-name"></div><div class="detail-spacer"></div><button class="button small" id="edit-agent">编辑本次角色</button><button class="button icon" aria-label="会话选项">···</button></div>
+        <div class="detail-body"><div class="thread"><div class="thread-scroll" id="agent-messages"></div><div class="thread-composer"><div class="composer"><textarea id="agent-input" aria-label="发送 Agent 会话消息" placeholder="在这个工作会话里继续沟通…"></textarea><div class="composer-actions"><span class="composer-hint">仅对当前 Agent 工作会话可见</span><button class="send" id="send-agent" aria-label="发送消息">↑</button></div></div></div></div>
+          <aside class="session-info"><div class="info-title">本次工作</div><div class="info-agent"><div class="node-avatar" id="info-avatar"></div><div><strong id="info-name"></strong><small id="info-role"></small></div></div><div class="info-block"><div class="info-title">当前目标</div><p id="info-task"></p></div><div class="info-block"><div class="info-title">角色说明</div><p id="info-capability"></p></div><div class="local-note">这里的角色调整只用于本次协作室，不会改动原角色模板。</div></aside>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+<div class="backdrop" id="invite-modal" hidden><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><h2 id="modal-title">添加 Agent</h2><p>从角色模板邀请成员。加入后可以单独调整本次协作设置。</p></div><button class="close" id="close-modal" aria-label="关闭">✕</button></div><div class="template-list" id="template-list"></div><div class="template-footer"><button class="text-button" id="new-template">＋ 新建角色模板</button><span>修改已加入成员时，只影响当前协作室。</span></div><form class="template-form" id="template-form" hidden><label class="field">角色名称<input id="template-name" required maxlength="24" placeholder="例如：数据分析"></label><label class="field">工作说明<textarea id="template-description" required maxlength="180" placeholder="这个角色负责什么工作？"></textarea></label><div class="form-actions"><button type="button" class="button small" id="cancel-template">取消</button><button type="submit" class="button primary small">保存模板</button></div></form></section></div>
+<div class="backdrop" id="edit-modal" hidden><form class="modal" id="edit-form" role="dialog" aria-modal="true" aria-labelledby="edit-title"><div class="modal-head"><div><h2 id="edit-title">编辑本次角色</h2><p>保存后只应用到当前协作室。</p></div><button type="button" class="close" id="close-edit" aria-label="关闭">✕</button></div><div class="edit-fields"><label class="field">成员名称<input id="edit-name" required maxlength="24"></label><label class="field">本次工作目标<input id="edit-task" required maxlength="80"></label><label class="field">角色说明<textarea id="edit-capability" required maxlength="220"></textarea></label></div><div class="callout">本次修改只保存在协作室成员配置中，角色模板不会改变。</div><div class="form-actions"><button type="button" class="button small" id="cancel-edit">取消</button><button type="submit" class="button primary small">保存修改</button></div></form></div>
+<div class="toast" id="toast" role="status" hidden></div>
+<script>
+const agents=[
+ {id:"product",role:"产品 Agent",name:"产品",initial:"产",style:"product",task:"整理用户目标与验收关注点",capability:"把用户想法整理成清晰的目标、使用场景和验收关注点。",status:"正在整理",messages:[["product","产品 Agent","产","建议把协作室作为项目里的固定入口。用户直接在群聊里描述目标，Agent 工作过程在成员会话中查看。"],["user","你","我","请把项目会话列表里的 Agent 子会话收起来。"],["product","产品 Agent","产","我会把项目层级的会话列表限定为协作室入口，Agent 子会话从房间成员卡片进入。"]]},
+ {id:"architecture",role:"架构 Agent",name:"架构",initial:"架",style:"arch",task:"梳理群聊与成员会话的关系",capability:"明确协作室、Agent 工作会话和项目会话之间的归属与上下文传递。",status:"正在讨论",messages:[["architecture","架构 Agent","架","建议把项目协作室建模为长期群聊会话。每次 Agent 被邀请后，复制模板配置并生成本次工作会话。"],["product","产品 Agent","产","认可。Agent 角色模板提供初始定义，房间里的编辑只改本次成员配置。"],["architecture","架构 Agent","架","这样可以让角色库保持稳定，同时保留每个协作室的灵活性。"]]},
+ {id:"developer",role:"开发 Agent",name:"开发",initial:"开",style:"dev",task:"评估现有 SwiftUI 协作页调整",capability:"梳理当前界面中可以保留的状态和操作，规划群聊主屏的布局变化。",status:"检查界面",messages:[["developer","开发 Agent","开","现有协作页已经有成员和任务数据。主入口可以收敛为一个群聊房间，再从 Agent 卡片进入其会话。"],["user","你","我","会话详情不要出现在项目会话列表。"],["developer","开发 Agent","开","明白。Agent 工作会话通过房间内导航进入，返回时回到原群聊位置。"]]},
+ {id:"test",role:"测试 Agent",name:"测试",initial:"测",style:"test",task:"检查成员添加和会话返回场景",capability:"关注成员加入、会话跳转、返回位置和本地角色编辑的边界情况。",status:"待确认",review:true,messages:[["test","测试 Agent","测","我正在核对主要交互路径：添加成员、打开 Agent 会话、编辑当前角色，再返回群聊。"],["architecture","架构 Agent","架","注意保存当前滚动位置和未发送的群聊输入。"],["test","测试 Agent","测","已记下。角色模板修改与本次成员配置也会分别验证。"]]}
+,{id:"security",role:"安全 Agent",name:"安全",initial:"安",style:"sec",task:"检查权限和安全风险",capability:"审查访问权限、数据流与高风险操作，提出需要确认的安全事项。",status:"检查范围",messages:[["security","安全 Agent","安","我会先梳理成员角色可能触达的文件、网络和发布操作。"],["architecture","架构 Agent","架","请把结论同步到群聊，涉及权限变化时标出具体影响。"],["security","安全 Agent","安","收到。我会把风险结论和对应的处理建议放在本次工作会话里。"]]}
+];
+const templates=[{role:"产品",description:"澄清需求、梳理场景与验收目标",style:"product",initial:"产",task:"梳理需求与验收目标"},{role:"架构",description:"设计系统边界、接口与实施顺序",style:"arch",initial:"架",task:"梳理架构与技术方案"},{role:"开发",description:"根据协作目标完成代码实现",style:"dev",initial:"开",task:"实现分配的开发任务"},{role:"测试",description:"检查功能、回归路径和边界情况",style:"test",initial:"测",task:"验证功能与回归场景"},{role:"安全",description:"审查权限、数据流和安全风险",style:"sec",initial:"安",task:"检查权限和安全风险"},{role:"发布",description:"检查版本准备、变更说明与发布状态",style:"arch",initial:"发",task:"准备发布检查清单"}];
+let selectedAgent=null,toastTimer=null,roomScrollTop=0;const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+const roomEntries=[
+ {id:"msg-1",kind:"user",name:"张路",initial:"张",role:"发起人",time:"10:24",text:"先把协作室的入口和操作简化。主页面希望像 Slack 一样是连续聊天，Agent 工作过程也要能随时查看。"},
+ {id:"msg-2",kind:"product",agentId:"product",name:"产品 Agent",initial:"产",role:"产品",time:"10:25",text:"建议项目里只保留一个任务协作室入口。需求、澄清和各角色的讨论都在同一条消息流里，点角色消息可以进入它的完整工作会话。",quote:{entryId:"msg-1",label:"任务目标",author:"张路",time:"10:24",text:"先把协作室的入口和操作简化。主页面希望像 Slack 一样是连续聊天，Agent 工作过程也要能随时查看。"}},
+ {id:"msg-3",kind:"arch",agentId:"architecture",name:"架构 Agent",initial:"架",role:"架构",time:"10:27",text:"@产品 这个入口安排可行。每条消息保留发送人和时间，引用回复带回原文，跨角色沟通也能沿时间顺序读下来。",quote:{agentId:"product",label:"产品 Agent 工作会话",author:"产品 Agent",time:"10:24",text:"建议把协作室作为项目里的固定入口。用户直接在群聊里描述目标，Agent 工作过程在成员会话中查看。"}},
+ {id:"msg-4",kind:"dev",agentId:"developer",name:"开发 Agent",initial:"开",role:"开发",time:"10:29",text:"@架构 我会按这条连续消息流来组织主屏。每条回复都可以引用上下文，点引用时会回到对应 Agent 的完整工作会话。",quote:{agentId:"architecture",label:"架构 Agent 工作会话",author:"架构 Agent",time:"10:24",text:"建议把项目协作室建模为长期群聊会话。每次 Agent 被邀请后，复制模板配置并生成本次工作会话。"}},
+ {id:"msg-5",kind:"test",agentId:"test",name:"测试 Agent",initial:"测",role:"测试",time:"10:31",text:"@开发 交互上还要保留当前位置。引用同一个工作会话的消息应始终打开同一段对话，返回时继续留在原来的聊天位置。",quote:{agentId:"architecture",label:"架构 Agent 工作会话",author:"架构 Agent",time:"10:28",text:"这样可以让角色库保持稳定，同时保留每个协作室的灵活性。"}},
+ {id:"msg-6",kind:"sec",agentId:"security",name:"安全 Agent",initial:"安",role:"安全",time:"10:33",text:"@架构 权限提醒也会按时间出现在聊天里。需要确认的操作会引用相关工作会话，让大家能从提醒直接查看上下文。",quote:{agentId:"architecture",label:"架构 Agent 工作会话",author:"架构 Agent",time:"10:24",text:"建议把项目协作室建模为长期群聊会话。每次 Agent 被邀请后，复制模板配置并生成本次工作会话。"}}
+];
+let quoteDraft=null;
+
+function renderAgents(){document.getElementById("member-count").textContent=agents.length;document.getElementById("conversation-member-count").textContent=agents.length;document.getElementById("member-avatars").innerHTML=agents.slice(0,5).map(a=>'<span class="member-avatar '+esc(a.style)+'" title="'+esc(a.role)+'">'+esc(a.initial)+'</span>').join("");renderTemplates()}
+function roomText(value){let html=esc(value);agents.forEach(a=>{const mention=esc("@"+a.name);html=html.split(mention).join('<span class="mention">'+mention+'</span>')});return html}
+function renderRoomFeed(){
+ const host=document.getElementById("room-feed");
+ host.innerHTML='<div class="feed-day">今天</div>'+roomEntries.map(entry=>{
+  const quote=entry.quote;
+  let quoteMarkup="";
+  if(quote){
+   const target=quote.agentId
+    ?'<button class="quote-card" type="button" data-open-agent="'+esc(quote.agentId)+'" data-open-copy="'+esc(quote.text)+'">'
+    :'<button class="quote-card" type="button" data-jump-entry="'+esc(quote.entryId)+'">';
+   quoteMarkup='<div class="feed-quotes">'+target+'<span class="quote-heading"><strong>'+esc(quote.label)+'</strong><span>引用 '+esc(quote.author)+'</span><time>'+esc(quote.time)+'</time></span><span class="quote-copy">'+esc(quote.text)+'</span></button></div>';
+  }
+  const sessionLink=entry.agentId?'<button class="thread-link" type="button" data-open-agent="'+esc(entry.agentId)+'">打开工作会话　›</button>':"";
+  return '<article class="feed-entry" id="'+esc(entry.id)+'"><div class="feed-avatar '+esc(entry.kind)+'">'+esc(entry.initial)+'</div><div class="feed-main"><div class="feed-meta"><strong>'+esc(entry.name)+'</strong><span class="feed-role">'+esc(entry.role)+'</span><time>'+esc(entry.time)+'</time></div><div class="feed-message"><p class="feed-text">'+roomText(entry.text)+'</p>'+quoteMarkup+'</div><div class="feed-actions"><button class="reply-button" type="button" data-reply="'+esc(entry.id)+'">↩ 引用回复</button>'+sessionLink+'</div></div></article>';
+ }).join("");
+ host.querySelectorAll("[data-reply]").forEach(button=>button.addEventListener("click",()=>beginReply(button.dataset.reply)));
+ host.querySelectorAll("[data-open-agent]").forEach(button=>button.addEventListener("click",()=>{
+  const agent=agents.find(a=>a.id===button.dataset.openAgent);
+  if(agent)openAgent(agent,button.dataset.openCopy||null);
+ }));
+ host.querySelectorAll("[data-jump-entry]").forEach(button=>button.addEventListener("click",()=>document.getElementById(button.dataset.jumpEntry)?.scrollIntoView({block:"center",behavior:"smooth"})));
+}
+function beginReply(id){const entry=roomEntries.find(item=>item.id===id);if(!entry)return;quoteDraft={entryId:entry.id,agentId:entry.agentId||null,label:entry.agentId?(agents.find(a=>a.id===entry.agentId)?.role+" 工作会话"):"消息引用",author:entry.name,time:entry.time,text:entry.text};document.getElementById("draft-quote-author").textContent=quoteDraft.label+" · "+quoteDraft.author;document.getElementById("draft-quote-text").textContent="　"+quoteDraft.text;document.getElementById("draft-quote").hidden=false;document.getElementById("room-input").focus()}
+function clearReply(){quoteDraft=null;document.getElementById("draft-quote").hidden=true}
+function renderTemplates(){document.getElementById("template-list").innerHTML=templates.map(t=>{const added=agents.some(a=>a.role===t.role+" Agent");return '<div class="template-row"><div class="node-avatar '+esc(t.style)+'">'+esc(t.initial)+'</div><div class="template-copy"><strong>'+esc(t.role)+' Agent</strong><small>'+esc(t.description)+'</small></div><button class="button small" data-template="'+esc(t.role)+'" '+(added?'disabled style="opacity:.45;cursor:default"':'')+'>'+(added?"已加入":"邀请")+'</button></div>'}).join("");document.querySelectorAll("[data-template]").forEach(b=>b.addEventListener("click",()=>{const t=templates.find(x=>x.role===b.dataset.template);if(!t||agents.some(a=>a.role===t.role+" Agent"))return;agents.push({id:"agent-"+Date.now(),role:t.role+" Agent",name:t.role,initial:t.initial,style:t.style,task:t.task,capability:t.description+"，并与协作室其他成员同步进展。",status:"已加入",messages:[["user","你","我","请作为"+t.role+" Agent 加入本次协作。"],["architecture","架构 Agent","架","欢迎加入。请先围绕“"+t.task+"”给出初步判断。"]]});renderAgents();closeInvite();toast(t.role+" Agent 已加入协作室")}))}
+function appendMessage(host,item,time){
+ const article=document.createElement("article");
+ article.className="message";
+ const kind=item[0],name=item[1],initial=item[2],copy=item[3];
+ article.dataset.messageText=copy;
+ article.innerHTML='<div class="message-avatar '+esc(kind)+'">'+esc(initial)+'</div><div><div class="message-meta"><strong>'+esc(name)+'</strong><time>'+esc(time)+'</time></div><div class="message-copy"><p>'+esc(copy).replace(/@([^\s，。！？]+)/g,'<span class="mention">@$1</span>')+'</p></div></div>';
+ host.appendChild(article);
+}
+function openAgent(a,focusText=null){
+ const layout=document.getElementById("room-layout");
+ if(!layout.classList.contains("detail-open"))roomScrollTop=document.getElementById("conversation-scroll").scrollTop;
+ selectedAgent=a;
+ layout.classList.add("detail-open");
+ document.getElementById("agent-detail").classList.add("active");
+ ["detail-avatar","info-avatar"].forEach(id=>{const e=document.getElementById(id);e.className="node-avatar "+a.style;e.textContent=a.initial});
+ document.getElementById("detail-name").textContent=a.name+" · "+a.role;
+ document.getElementById("info-name").textContent=a.name;
+ document.getElementById("info-role").textContent=a.role;
+ document.getElementById("info-task").textContent=a.task;
+ document.getElementById("info-capability").textContent=a.capability;
+ const thread=document.getElementById("agent-messages");
+ thread.innerHTML='<div class="thread-intro"><h2>'+esc(a.name)+' 的工作会话</h2><p>独立于主聊天流的工作记录 · 引用此角色的消息会打开同一段会话</p></div><div class="date-divider">今天 10:24</div>';
+ a.messages.forEach((m,i)=>appendMessage(thread,m,"10:"+String(24+i*2).padStart(2,"0")));
+ const focused=focusText?[...thread.querySelectorAll(".message")].find(message=>message.dataset.messageText===focusText):null;
+ if(focused)focused.scrollIntoView({block:"center"});else thread.scrollTop=thread.scrollHeight;
+}
+function back(){
+ document.getElementById("room-layout").classList.remove("detail-open");
+ document.getElementById("agent-detail").classList.remove("active");
+ document.getElementById("conversation-scroll").scrollTop=roomScrollTop;
+ selectedAgent=null;
+}function openInvite(){document.getElementById("invite-modal").hidden=false;document.getElementById("template-form").hidden=true;document.getElementById("template-list").hidden=false;document.getElementById("new-template").hidden=false}function closeInvite(){document.getElementById("invite-modal").hidden=true}function toast(s){const e=document.getElementById("toast");e.textContent=s;e.hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>e.hidden=true,2500)}
+function openEdit(a){selectedAgent=a;document.getElementById("edit-name").value=a.name;document.getElementById("edit-task").value=a.task;document.getElementById("edit-capability").value=a.capability;document.getElementById("edit-modal").hidden=false}function closeEdit(){document.getElementById("edit-modal").hidden=true}
+document.getElementById("open-invite").addEventListener("click",openInvite);document.getElementById("close-modal").addEventListener("click",closeInvite);document.getElementById("invite-modal").addEventListener("click",e=>{if(e.target.id==="invite-modal")closeInvite()});document.getElementById("new-template").addEventListener("click",()=>{document.getElementById("template-form").hidden=false;document.getElementById("template-list").hidden=true;document.getElementById("new-template").hidden=true;document.getElementById("template-name").focus()});document.getElementById("cancel-template").addEventListener("click",()=>{document.getElementById("template-form").hidden=true;document.getElementById("template-list").hidden=false;document.getElementById("new-template").hidden=false});document.getElementById("template-form").addEventListener("submit",e=>{e.preventDefault();const role=document.getElementById("template-name").value.trim(),description=document.getElementById("template-description").value.trim();if(!role||!description)return;templates.push({role,description,style:"sec",initial:role.slice(0,1),task:"负责"+role+"相关工作"});renderTemplates();document.getElementById("template-form").hidden=true;document.getElementById("template-list").hidden=false;document.getElementById("new-template").hidden=false;toast("角色模板已创建，可以邀请到当前协作室")});
+document.getElementById("back-to-room").addEventListener("click",back);document.getElementById("edit-agent").addEventListener("click",()=>selectedAgent&&openEdit(selectedAgent));document.getElementById("close-edit").addEventListener("click",closeEdit);document.getElementById("cancel-edit").addEventListener("click",closeEdit);document.getElementById("edit-modal").addEventListener("click",e=>{if(e.target.id==="edit-modal")closeEdit()});document.getElementById("edit-form").addEventListener("submit",e=>{e.preventDefault();if(!selectedAgent)return;selectedAgent.name=document.getElementById("edit-name").value.trim();selectedAgent.task=document.getElementById("edit-task").value.trim();selectedAgent.capability=document.getElementById("edit-capability").value.trim();const a=selectedAgent;renderAgents();closeEdit();openAgent(a);toast("本次角色设置已更新，模板保持不变")});
+const mentionMenu=document.getElementById("mention-menu");
+const roomInput=document.getElementById("room-input");
+let mentionRange=null,mentionMatches=[],activeMentionIndex=0;
+function hideMentionMenu(){mentionMenu.hidden=true;mentionRange=null;mentionMatches=[]}
+function renderMentionMenu(query="",range=null){
+ mentionRange=range;
+ const normalized=query.toLocaleLowerCase();
+ mentionMatches=agents.filter(agent=>agent.name.toLocaleLowerCase().includes(normalized));
+ activeMentionIndex=0;
+ mentionMenu.innerHTML=mentionMatches.map(agent=>'<button class="mention-option" type="button" data-mention="'+esc(agent.name)+'"><span class="message-avatar '+esc(agent.style)+'" style="width:20px;height:20px;border-radius:6px">'+esc(agent.initial)+'</span>'+esc(agent.name)+' Agent<small>'+esc(agent.role.replace(" Agent",""))+'</small></button>').join("");
+ mentionMenu.hidden=mentionMatches.length===0;
+ mentionMenu.querySelectorAll("[data-mention]").forEach((button,index)=>{
+  button.classList.toggle("active",index===activeMentionIndex);
+  button.addEventListener("click",()=>insertMention(button.dataset.mention));
+ });
+}
+function insertMention(name){
+ let start,end;
+ if(mentionRange){start=mentionRange.start;end=mentionRange.end}else{start=roomInput.selectionStart;end=roomInput.selectionEnd}
+ const before=roomInput.value.slice(0,start),after=roomInput.value.slice(end);
+ const prefix=before&&!/\s$/.test(before)?" ":"";
+ const suffix=after&&!/^\s/.test(after)?" ":" ";
+ const insertion=prefix+"@"+name+suffix;
+ roomInput.setRangeText(insertion,start,end,"end");
+ hideMentionMenu();
+ roomInput.focus();
+}
+function setActiveMention(index){
+ if(!mentionMatches.length)return;
+ activeMentionIndex=(index+mentionMatches.length)%mentionMatches.length;
+ mentionMenu.querySelectorAll(".mention-option").forEach((button,i)=>button.classList.toggle("active",i===activeMentionIndex));
+}
+document.getElementById("mention-button").addEventListener("click",()=>{
+ if(!mentionMenu.hidden){hideMentionMenu();return}
+ renderMentionMenu("",{start:roomInput.selectionStart,end:roomInput.selectionEnd});
+});
+roomInput.addEventListener("input",()=>{
+ const cursor=roomInput.selectionStart,head=roomInput.value.slice(0,cursor);
+ const match=head.match(/(^|[\s(])@([^\s@]*)$/u);
+ if(!match){hideMentionMenu();return}
+ const start=cursor-match[0].length+match[1].length;
+ renderMentionMenu(match[2],{start,end:cursor});
+});
+document.getElementById("send-room").addEventListener("click",()=>{const input=document.getElementById("room-input"),value=input.value.trim();if(!value){input.focus();return}const time=new Date().toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hour12:false});roomEntries.push({id:"msg-"+Date.now(),kind:"user",name:"张路",initial:"张",role:quoteDraft?"引用回复":"成员",time,text:value,quote:quoteDraft?{...quoteDraft}:null,agentId:quoteDraft?.agentId||null});input.value="";mentionMenu.hidden=true;clearReply();renderRoomFeed();document.getElementById("conversation-scroll").scrollTop=document.getElementById("conversation-scroll").scrollHeight});document.getElementById("clear-quote").addEventListener("click",clearReply);roomInput.addEventListener("keydown",e=>{
+ if((e.metaKey||e.ctrlKey)&&e.key==="Enter"){document.getElementById("send-room").click();return}
+ if(e.key==="Escape"){hideMentionMenu();return}
+ if(mentionMenu.hidden)return;
+ if(e.key==="ArrowDown"){e.preventDefault();setActiveMention(activeMentionIndex+1)}
+ if(e.key==="ArrowUp"){e.preventDefault();setActiveMention(activeMentionIndex-1)}
+ if(e.key==="Enter"){e.preventDefault();const agent=mentionMatches[activeMentionIndex];if(agent)insertMention(agent.name)}
+});document.getElementById("send-agent").addEventListener("click",()=>{
+ const input=document.getElementById("agent-input"),value=input.value.trim();
+ if(!value||!selectedAgent){input.focus();return}
+ const previous=selectedAgent.messages[selectedAgent.messages.length-1];
+ const item=["user","你","我",value];
+ const time=new Date().toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hour12:false});
+ selectedAgent.messages.push(item);
+ appendMessage(document.getElementById("agent-messages"),item,time);
+ roomEntries.push({
+  id:"msg-"+Date.now(),kind:"user",name:"张路",initial:"张",role:"工作会话补充",time,text:value,agentId:selectedAgent.id,
+  quote:{agentId:selectedAgent.id,label:selectedAgent.role+" 工作会话",author:previous?.[1]||selectedAgent.name,time:"会话上下文",text:previous?.[3]||selectedAgent.task}
+ });
+ renderRoomFeed();
+ input.value="";
+ document.getElementById("agent-messages").scrollTop=document.getElementById("agent-messages").scrollHeight;
+});document.getElementById("agent-input").addEventListener("keydown",e=>{if((e.metaKey||e.ctrlKey)&&e.key==="Enter")document.getElementById("send-agent").click()});document.addEventListener("keydown",e=>{if(e.key==="Escape"){closeInvite();closeEdit()}});renderAgents();renderRoomFeed();
+</script>
+</body>
+</html>
