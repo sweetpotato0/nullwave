@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nullwave · 真实窗口像素核验</title>
+<link rel="icon" href="data:,">
+<style>
+* {box-sizing:border-box}
+:root {color-scheme:dark; font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; background:#0d1015; color:#eef1f6; --line:#2c3441; --muted:#a0acbf;--mint:#69dfca}
+body{margin:0}main{max-width:1440px;margin:auto;padding:32px 4vw 46px}
+header,.bar,.tools,.tabs{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header,.bar{justify-content:space-between}header{margin-bottom:20px}
+h1{font-size:26px;margin:0;font-weight:620;letter-spacing:.015em}
+h2{font-size:17px;margin:0 0 6px} p{margin:6px 0;color:var(--muted)}
+a{color:var(--mint);text-decoration:none}a:hover{text-decoration:underline}
+label{color:var(--muted);display:flex;gap:8px;align-items:center}
+button,select{appearance:auto;color:inherit;background:#1a212b;border:1px solid #384353;font:inherit;cursor:pointer;border-radius:6px;padding:6px 12px;max-width:100%}
+button:hover,select:hover{border-color:#6b8497}button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+button[aria-pressed=true]{color:#0d1818;background:var(--mint);border-color:var(--mint)}
+summary{cursor:pointer;color:var(--muted)}
+table{width:100%;text-align:right;font-variant-numeric:tabular-nums;border-collapse:collapse;white-space:nowrap}
+th,td{padding:8px 14px;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:400}td:first-child,th:first-child{text-align:left}
+td:first-child{font-weight:550} tr[aria-current=true]{background:#162627;color:#c1fbed}
+.scroll{overflow:auto;border:1px solid var(--line);border-radius:8px}
+.controls{margin:24px 0 14px}.tabs{gap:4px}.tools{gap:12px}
+#view{overflow:auto;max-height:72vh;min-height:160px;background:#07090c;border:1px solid var(--line);margin:12px 0;border-radius:8px}
+#stage{position:relative;margin:auto}#stage img{width:100%;height:100%;display:block;image-rendering:pixelated}
+#view:not(.zoom) #stage img{image-rendering:auto}
+#pin{position:absolute;pointer-events:none;border:2px solid #ffdc6d;border-radius:50%;width:26px;height:26px;transform:translate(-50%,-50%);box-shadow:0 0 0 1px #000,inset 0 0 0 1px #000}
+#pin[hidden]{display:none}#stats,#point{font-variant-numeric:tabular-nums}
+#status{font-weight:600}.different{color:#ff889f}.unstable{color:#ffd488}.exact{color:var(--mint)}
+.small{font-size:13px;color:var(--muted)}
+aside{border-left:2px solid var(--mint);padding-left:14px;margin:18px 0 0}
+nav{display:flex;flex-wrap:wrap;gap:16px}code{font-family:ui-monospace,monospace}
+#loadError{color:#ff889f} @media(max-width:720px){main{padding:19px 12px}h1{font-size:22px}label{width:100%}select{min-width:0;flex:1}th,td{padding:6px 9px}button{padding:6px 8px}}
+</style>
+<main>
+<header><div><h1>Nullwave · 真实窗口像素核验</h1>
+<p>2× &nbsp;·&nbsp; sRGB &nbsp;·&nbsp; RGBA 逐像素比较 &nbsp;·&nbsp; 容差 0</p></div>
+<nav><a href="audit.tsv" download>下载明细 TSV</a><a href="../README.md">方法与结论</a></nav></header>
+<div class="scroll">
+<table><thead><tr><th>绘制方式</th><th>样本</th><th>首轮相同</th><th>复测相同</th><th>跨启动不稳定</th><th>稳定且不同</th><th>稳定且相同</th></tr></thead>
+<tbody id="summary"></tbody></table></div>
+<p class="small">各行样本有重叠。原版或候选图跨启动有变化，均记为不稳定。只有两轮均相同且稳定的样本通过。单像素边界校验单独计算。</p>
+<div class="bar controls"><div class="tools">
+<label>绘制方式<select id="mode"></select></label>
+<label>样本<select id="fixture"></select></label>
+<label>轮次<select id="round"><option value="first">首轮</option><option value="second">复测</option></select></label>
+</div><strong id="status" role="status"></strong></div>
+<div class="bar"><div id="tabs" class="tabs">
+<button data-kind="original">原版</button><button data-kind="candidate">候选图</button><button data-kind="diff">差异图</button>
+</div>
+<div class="tools"><button id="jump">定位最大差异</button><button id="fit">适应窗口</button><a id="source" target="_blank" rel="noopener">打开 PNG ↗</a></div></div>
+<p id="stats"></p>
+<p id="point" class="small"></p>
+<div id="view"><div id="stage"><img id="shot" alt="所选窗口截图"><span id="pin" hidden></span></div><p id="loadError" hidden>截图加载失败。请检查报告旁的 windows 和 recheck-windows 目录。</p></div>
+<div class="bar small"><span>粉红色标出所有不同像素，黑色表示相同。黄色圆圈仅用于定位。坐标从左上角 (0, 0) 开始。</span><span id="position"></span></div>
+<aside>
+<h2>如何读这份结果</h2>
+<p>差异数、色值和定位坐标以所选轮次的原版和候选图为准。“定位最大差异”会放大到第一个最大差异点。可在同一位置切换图片。缩放只影响查看，不参与计数。</p>
+<p>样本为固定输入的组件和空工作台，含指定动画帧、悬停和按压状态。Rust 分层组用 Core Animation 绘制，GPUI 承载原生视图。最后两组引入了 SwiftUI。测试未覆盖完整应用、系统窗口装饰或连续动画。</p>
+</aside>
+</main>
+<script id="data" type="text/plain">{{CAPTURES}}</script>
+<script>
+const el = id => document.getElementById(id)
+const labels = {layers:'Rust 分层合成 + GPUI',rust:'Rust 位图合成 + GPUI',direct:'GPUI 直接绘制',symbols:'位图合成 + SwiftUI 图标',host:'GPUI 嵌入原 SwiftUI 视图'}
+const verdict = {exact:'稳定且零差异', unstable:'跨启动不稳定', different:'有差异'}
+const [header,...lines] = el('data').textContent.trim().split('\n')
+const keys = header.split('\t')
+const rows = lines.map(line => Object.fromEntries(line.split('\t').map((v,i)=>[keys[i], /^\d+$/.test(v) ? Number(v) : v])))
+const fmt = n => n.toLocaleString('zh-CN')
+const mode = el('mode'), fixture = el('fixture'), round = el('round'), shot = el('shot'), stage = el('stage'), view = el('view'), pin = el('pin')
+let kind = 'original', selected, zoom = false
+for (const [id,title] of Object.entries(labels)) {
+  const group = rows.filter(r=>r.mode===id)
+  const tr = el('summary').insertRow()
+  tr.id = 'line-'+id
+  const count = status => group.filter(r=>r.status===status).length
+  const cells = [title,group.length,group.filter(r=>r.different===0).length,group.filter(r=>r.second_different===0).length,count('unstable'),count('different'),count('exact')]
+  cells.forEach(value => tr.insertCell().textContent = value)
+  mode.add(new Option(title,id))
+}
+function chooseMode() {
+  const old = fixture.value || 'desktop@2x'
+  const group = rows.filter(r=>r.mode===mode.value)
+  fixture.replaceChildren(...group.map(r=>new Option(r.fixture.replace('@2x','')+'  ·  '+r.width+' × '+r.height,r.fixture)))
+  if(group.some(r=>r.fixture===old)) fixture.value = old
+  for (const key of Object.keys(labels)) el('line-'+key).setAttribute('aria-current',String(key===mode.value))
+  chooseFixture()
+}
+function chooseFixture() {
+  const row = rows.find(r=>r.mode===mode.value && r.fixture===fixture.value)
+  selected = {...row}
+  if (round.value==='second') {
+    for (const key of keys) if (key.startsWith('second_')) selected[key.slice(7)] = row[key]
+  }
+  const r = selected
+  el('status').textContent = verdict[r.status]
+  el('status').className = r.status
+  el('stats').textContent = '不同像素 '+fmt(r.different)+' / '+fmt(r.width*r.height)+'　·　最大通道差 '+r.max_delta+'　·　跨启动变化　原版 '+fmt(r.baseline_diff)+' 像素　候选图 '+fmt(r.candidate_diff)+' 像素'
+  el('point').textContent = r.different ? '最大差异点 ('+r.max_x+', '+r.max_y+')　·　原版 RGBA ('+r.original_rgba+')　·　候选图 RGBA ('+r.candidate_rgba+')' : '本轮原版与候选图的所有像素一致。'
+  el('jump').disabled = !r.different
+  el('position').textContent = r.different ? '最大差异点 ('+r.max_x+', '+r.max_y+')' : ''
+  zoom = false
+  updateImage()
+  layout()
+}
+function updateImage() {
+  const base = (round.value==='second' ? 'recheck-windows/' : 'windows/')+selected.fixture+'.'
+  const links = {original:base+'swift.png',candidate:base+selected.backend+'.png',diff:base+selected.backend+'.diff.png'}
+  el('loadError').hidden = true
+  shot.src = el('source').href = links[kind]
+  document.querySelectorAll('[data-kind]').forEach(b => {
+    b.setAttribute('aria-pressed',String(b.dataset.kind===kind))
+    if(b.dataset.kind===kind) shot.alt = selected.fixture+' · '+b.textContent
+  })
+}
+function layout() {
+  const r = selected
+  const scale = zoom ? 6 : Math.min((view.clientWidth-2)/r.width, (innerHeight*.70)/r.height, 6)
+  stage.style.width = r.width*scale+'px'
+  stage.style.height = r.height*scale+'px'
+  view.classList.toggle('zoom',zoom)
+  pin.hidden = !zoom
+  pin.style.left = (r.max_x+.5)*scale+'px'
+  pin.style.top = (r.max_y+.5)*scale+'px'
+  view.scrollLeft = zoom ? (r.max_x+.5)*scale - view.clientWidth/2 : 0
+  view.scrollTop = zoom ? (r.max_y+.5)*scale - view.clientHeight/2 : 0
+}
+shot.onerror = () => { el('loadError').hidden = false }
+mode.onchange = chooseMode
+fixture.onchange = chooseFixture
+round.onchange = chooseFixture
+el('jump').onclick = () => { zoom = true; layout() }
+el('fit').onclick = () => { zoom = false; layout() }
+document.querySelectorAll('[data-kind]').forEach(b => b.onclick = () => { kind=b.dataset.kind; updateImage() })
+window.addEventListener('resize',layout)
+chooseMode()
+</script>
+</html>
