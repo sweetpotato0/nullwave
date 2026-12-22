@@ -2,9 +2,9 @@
 
 **结论（2026-12-22）**　要求整套应用逐像素一致时，当前不建议启动全量重写。两种 Rust 绘制方式在 28 个空工作台样本中均为 **0 个通过**。在两轮均稳定的 22 个样本中，两条路径在每个样本上都有差异。另 6 个原版工作台样本跨启动出现变化。只看稳定样本，结论也相同。
 
-[交互报告](target/audit.html) · [170 条原始统计](results-2026-12-22.tsv) · [默认尺寸原版](target/windows/desktop@2x.swift.png) · [Rust 分层版](target/windows/desktop@2x.layers-gpui.png) · [逐像素差异图](target/windows/desktop@2x.layers-gpui.diff.png)
+[170 条原始统计](results-2026-12-22.tsv) · [独立复算脚本](verify_png.py) · [交互报告模板](viewer.html)
 
-报告中可以切换原版、候选图和差异图，并放大到最大差异点。所有差异都标成粉红色。查看时的缩放不参与判断。
+运行复现命令后，`target/audit.html` 会生成交互报告，`target/` 中会保存原版、候选图和差异图。`target/` 被仓库忽略，因此这些本机生成的 PNG 和 HTML 不包含在提交中。报告中可以切换原版、候选图和差异图，并放大到最大差异点。所有差异都标成粉红色。查看时的缩放不参与判断。
 
 ## 检验了什么
 
