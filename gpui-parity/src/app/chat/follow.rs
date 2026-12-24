@@ -138,9 +138,17 @@ impl Reader {
                 .context("Codex 未返回回合列表")?;
             let anchor = self.turns.back().and_then(|t| t["id"].as_str());
             let mut found = false;
+            let mut budget_reached = false;
             for turn in turns.drain(..) {
-                self.page_bytes += serde_json::to_vec(&turn)?.len();
-                ensure!(self.page_bytes <= MAX_HISTORY, "历史回合超过 64 MiB");
+                let size = serde_json::to_vec(&turn)?.len();
+                // Bound the aggregate history page while still admitting a
+                // single arbitrarily large newest turn. This keeps a large
+                // individual transcript message readable after resume.
+                if self.page_bytes > 0 && self.page_bytes.saturating_add(size) > MAX_HISTORY {
+                    budget_reached = true;
+                    break;
+                }
+                self.page_bytes = self.page_bytes.saturating_add(size);
                 found = anchor.is_some_and(|id| turn["id"] == id);
                 self.pages.push(turn);
                 if found || self.pages.len() == MAX_TURNS {
@@ -148,7 +156,7 @@ impl Reader {
                 }
             }
             let cursor = &msg["result"]["nextCursor"];
-            if !found && self.pages.len() < MAX_TURNS && !cursor.is_null() {
+            if !found && !budget_reached && self.pages.len() < MAX_TURNS && !cursor.is_null() {
                 let next = cursor.as_str().context("无效的历史游标")?;
                 ensure!(
                     !next.is_empty()
@@ -191,7 +199,9 @@ impl Reader {
             self.bytes += self.page_bytes;
         }
         self.turns.extend(self.pages.drain(..).rev());
-        while self.turns.len() > MAX_TURNS || self.bytes > MAX_HISTORY {
+        // Keep at least the newest complete turn even when that one turn
+        // alone exceeds the aggregate background-history budget.
+        while self.turns.len() > 1 && (self.turns.len() > MAX_TURNS || self.bytes > MAX_HISTORY) {
             let Some(old) = self.turns.pop_front() else {
                 break;
             };

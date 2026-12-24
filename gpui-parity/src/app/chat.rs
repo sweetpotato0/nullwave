@@ -174,7 +174,6 @@ pub(super) struct MarkdownCacheEntry {
 const ROW_COST: usize = 2048;
 const HISTORY_BUDGET: usize = 128 * 1024 * 1024;
 const MARKDOWN_CACHE_BYTES: usize = 96 * 1024 * 1024;
-pub(super) const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct PendingSteer {
     pub id: String,
@@ -563,8 +562,7 @@ impl Chat {
         }
         Ok(())
     }
-    fn push(&mut self, role: String, mut value: String) {
-        value.truncate(value.floor_char_boundary(MAX_MESSAGE_BYTES.min(value.len())));
+    fn push(&mut self, role: String, value: String) {
         self.estimate = self.estimate.update(&value, false);
         self.history_bytes += ROW_COST + value.len();
         self.messages.push((role, value));
@@ -852,11 +850,9 @@ impl Chat {
                     && role == "Codex"
                     && self.stream_open
                 {
-                    let remaining = MAX_MESSAGE_BYTES.saturating_sub(old.len());
-                    let delta = &text[..text.floor_char_boundary(remaining.min(text.len()))];
-                    self.estimate = self.estimate.update(delta, true);
-                    self.history_bytes += delta.len();
-                    old.push_str(delta);
+                    self.estimate = self.estimate.update(&text, true);
+                    self.history_bytes += text.len();
+                    old.push_str(&text);
                     self.trim_history(HISTORY_BUDGET);
                     self.transcript.invalidate(self.messages.len() - 1);
                 } else {
@@ -1044,8 +1040,7 @@ fn transcript_item(
             let mut unavailable = false;
             for part in item["content"].as_array().into_iter().flatten().take(128) {
                 if let Some(s) = part["text"].as_str() {
-                    let remaining = MAX_MESSAGE_BYTES.saturating_sub(text.len());
-                    text.push_str(&s[..s.floor_char_boundary(remaining.min(s.len()))]);
+                    text.push_str(s);
                 }
                 if matches!(
                     part["type"].as_str(),
@@ -2123,8 +2118,7 @@ fn serve(
                                 line.clear();
                             }
                         } else {
-                            // A resumed turn can include the original 8 MiB of base64 images.
-                            ensure!(line.len() < MAX_MESSAGE_BYTES, "单条消息超过 64 MiB");
+                            // A resumed turn can include large base64 image payloads.
                             line.push(b);
                         }
                     }
@@ -2215,17 +2209,21 @@ mod tests {
     }
 
     #[test]
-    fn messages_larger_than_sixteen_mib_are_retained() {
+    fn messages_larger_than_sixty_four_mib_are_retained_and_can_stream_more() -> Result<()> {
+        let content = "x".repeat(64 * 1024 * 1024 + 4096);
+        let (sink, events) = async_channel::bounded(2);
+        transcript(&json!({"type":"agentMessage","text":content}), &sink)?;
         let mut chat = Chat::default();
-        let prefix = "消息开头\n";
-        let suffix = "\n消息结尾 末尾标记";
-        let middle = "x".repeat(16 * 1024 * 1024 + 4096);
-        chat.push("Codex".into(), format!("{prefix}{middle}{suffix}"));
+        chat.handle(events.try_recv()?);
+        chat.stream_open = true;
+        chat.handle(Event::Append("\n消息结尾 末尾标记".into()));
+
         let value = &chat.messages[0].1;
-        assert!(value.len() > 16 * 1024 * 1024);
-        assert!(value.starts_with(prefix));
-        assert!(value.ends_with(suffix));
+        assert!(value.len() > 64 * 1024 * 1024);
+        assert!(value.starts_with('x'));
+        assert!(value.ends_with("\n消息结尾 末尾标记"));
         assert!(chat.transcript_list().item_count() > 1000);
+        Ok(())
     }
 
     #[test]

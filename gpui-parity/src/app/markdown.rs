@@ -4,9 +4,6 @@ use super::syntax;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::{ops::Range, sync::Arc};
 
-/// Transcript messages can be much larger than a file preview. Keep a hard
-/// ceiling matching the conversation transport, including replies over 16 MiB.
-pub(crate) const MAX_MARKDOWN_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MARKDOWN_EVENTS: usize = 4_194_304;
 const MAX_MARKDOWN_LINES: usize = 1_048_576;
 // Swift's transcript parser exposes physical rows to LazyVStack. Keep a
@@ -241,7 +238,7 @@ impl Reading {
         Self::build(input, false, cancelled)
     }
     fn build(input: &str, file: bool, cancelled: &dyn Fn() -> bool) -> Option<Self> {
-        if cancelled() || input.len() > MAX_MARKDOWN_BYTES {
+        if cancelled() {
             return None;
         }
         let mut syntax = vec![];
@@ -261,7 +258,6 @@ impl Reading {
             if (count % 256 == 0 && cancelled())
                 || count >= MAX_MARKDOWN_EVENTS
                 || b.lines.len() >= MAX_MARKDOWN_LINES
-                || b.text.len() > MAX_MARKDOWN_BYTES
             {
                 return None;
             }
@@ -514,11 +510,7 @@ impl Reading {
         }
         b.finish();
         b.text.pop();
-        if b.lines.is_empty()
-            || b.lines.len() > MAX_MARKDOWN_LINES
-            || b.text.len() > MAX_MARKDOWN_BYTES
-            || cancelled()
-        {
+        if b.lines.is_empty() || b.lines.len() > MAX_MARKDOWN_LINES || cancelled() {
             return None;
         }
         let mut chunks = Vec::new();
@@ -664,10 +656,10 @@ mod tests {
     }
 
     #[test]
-    fn parser_keeps_a_reply_larger_than_sixteen_mib() {
-        let source = format!("{}\n末尾标记", "x".repeat(16 * 1024 * 1024 + 4096));
+    fn parser_keeps_a_reply_larger_than_sixty_four_mib() {
+        let source = format!("{}\n末尾标记", "x".repeat(64 * 1024 * 1024 + 4096));
         let reading = Reading::parse(&source).expect("large Markdown reply should parse");
-        assert!(reading.text.len() > 16 * 1024 * 1024);
+        assert!(reading.text.len() > 64 * 1024 * 1024);
         assert!(reading.text.ends_with("末尾标记"));
         assert!(reading.lines.iter().all(|line| line.range.len() <= 4096));
         assert_eq!(reading.text.as_ref(), source);

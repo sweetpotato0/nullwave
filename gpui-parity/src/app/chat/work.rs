@@ -3,13 +3,6 @@
 use super::*;
 use workbench_core::work_summary::{Kind, Work, agent_active};
 
-// Keep complete tool output rows available in the workbench. The transport
-// bounds a single record to 64 MiB, and this group budget keeps a sequence of
-// operations bounded as well. A work row has no operation-count cap. Swift's
-// transcript groups every consecutive tool item from one turn, so a long run
-// of reads/searches/lists must stay one row until a real message or turn
-// boundary appears.
-const LIMIT: usize = 64 * 1024 * 1024;
 fn clipped(text: &str, n: usize) -> String {
     if text.len() <= n {
         text.to_owned()
@@ -330,14 +323,13 @@ impl Operation {
                 if actions.is_empty() {
                     phrase = format!("运行 {}", display.lines().next().unwrap_or("命令"));
                 }
-                input = clipped(command, LIMIT);
-                detail = tail(item["aggregatedOutput"].as_str().unwrap_or(""), LIMIT);
+                input = command.to_owned();
+                detail = item["aggregatedOutput"].as_str().unwrap_or("").to_owned();
                 display
             }
             "fileChange" | "file_change" => {
                 let mut combined = None;
                 let mut names = std::collections::HashSet::new();
-                let mut name_bytes = 0;
                 for change in item["changes"].as_array().into_iter().flatten().take(512) {
                     let k = &change["kind"];
                     let Some(path) = change["path"]
@@ -348,10 +340,6 @@ impl Operation {
                     else {
                         continue;
                     };
-                    name_bytes += path.len();
-                    if name_bytes > LIMIT {
-                        break;
-                    }
                     let diff = change["diff"].as_str().or(k["diff"].as_str()).unwrap_or("");
                     let kind = change_kind(change, diff);
                     names.insert(path);
@@ -361,13 +349,10 @@ impl Operation {
                     } else {
                         kind
                     });
-                    if detail.len() < LIMIT {
-                        detail.push_str(&format!("{} {path}\n", verb(kind)));
-                        detail.push_str(&clipped(diff, LIMIT.saturating_sub(detail.len())));
-                        detail.push('\n');
-                    }
+                    detail.push_str(&format!("{} {path}\n", verb(kind)));
+                    detail.push_str(diff);
+                    detail.push('\n');
                 }
-                detail = clipped(&detail, LIMIT);
                 let verb = verb(combined.unwrap_or(Kind::Modified));
                 phrase = if names.is_empty() {
                     format!("{verb}文件")
@@ -408,25 +393,8 @@ impl Operation {
                     .unwrap_or_else(|| format!("调用 {name}"));
                 if let Some(args) = item.get("arguments").filter(|args| !args.is_null()) {
                     input = match args.as_str() {
-                        Some(s) => clipped(s, LIMIT),
-                        None => {
-                            // Bound even a large nested tool payload while formatting.
-                            let mut bytes = Vec::with_capacity(1024);
-                            use std::io::Write;
-                            struct Bounded<'a>(&'a mut Vec<u8>);
-                            impl Write for Bounded<'_> {
-                                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                                    let n = buf.len().min(LIMIT - self.0.len());
-                                    self.0.extend_from_slice(&buf[..n]);
-                                    Ok(n)
-                                }
-                                fn flush(&mut self) -> std::io::Result<()> {
-                                    Ok(())
-                                }
-                            }
-                            let _ = serde_json::to_writer_pretty(Bounded(&mut bytes), args);
-                            String::from_utf8_lossy(&bytes).into_owned()
-                        }
+                        Some(s) => s.to_owned(),
+                        None => serde_json::to_string_pretty(args).unwrap_or_default(),
                     };
                 }
                 let parts = item["result"]["content"]
@@ -442,10 +410,7 @@ impl Operation {
                     if !detail.is_empty() {
                         detail.push('\n')
                     }
-                    detail.push_str(&tail(text, LIMIT));
-                    if detail.len() > LIMIT {
-                        detail = tail(&detail, LIMIT);
-                    }
+                    detail.push_str(text);
                 }
                 name
             }
@@ -571,7 +536,6 @@ impl Operation {
 #[derive(Default)]
 pub(in crate::app) struct WorkGroup {
     pub items: Vec<Operation>,
-    bytes: usize,
     pub segments: Vec<(&'static str, String)>,
     pub failed: bool,
     pub running: bool,
@@ -688,15 +652,10 @@ impl Chat {
         if !op.running {
             return;
         }
-        group.bytes -= op.detail.len();
         if progress && !op.detail.is_empty() {
             op.detail.push('\n')
         }
         op.detail.push_str(delta);
-        if op.detail.len() > LIMIT - group.bytes {
-            op.detail = tail(&op.detail, LIMIT - group.bytes)
-        }
-        group.bytes += op.detail.len();
     }
     pub(super) fn record_operation(&mut self, mut op: Operation) {
         let existing = self.operation_location(&op.turn, &op.id);
@@ -704,10 +663,7 @@ impl Chat {
             .map(|(i, _)| i)
             .or_else(|| {
                 let i = self.messages.len().checked_sub(1)?;
-                self.work
-                    .get(&i)
-                    .filter(|g| g.bytes + op.detail.len() <= LIMIT && g.can_append(&op))
-                    .map(|_| i)
+                self.work.get(&i).filter(|g| g.can_append(&op)).map(|_| i)
             })
             .unwrap_or_else(|| {
                 self.push("操作".into(), String::new());
@@ -719,7 +675,6 @@ impl Chat {
             if !prev.running && op.running {
                 return;
             }
-            group.bytes -= prev.detail.len();
             if op.detail.is_empty() {
                 op.detail = std::mem::take(&mut prev.detail)
             }
@@ -741,12 +696,6 @@ impl Chat {
         } else {
             group.items.push(op);
         }
-        let j = existing.map_or(group.items.len() - 1, |(_, j)| j);
-        let updated = &mut group.items[j];
-        if updated.detail.len() > LIMIT - group.bytes {
-            updated.detail = tail(&updated.detail, LIMIT - group.bytes);
-        }
-        group.bytes += updated.detail.len();
         self.messages[i].1 = group.refresh();
         self.remeasure_message(i);
     }
@@ -787,7 +736,7 @@ mod tests {
         }
         assert_eq!(chat.messages.len(), 2);
         assert_eq!(chat.messages[0].1, "执行了 2 条命令");
-        assert!(chat.work[&0].items[0].detail.len() <= LIMIT);
+        assert!(chat.work[&0].items[0].detail.ends_with("文"));
         assert!(chat.work[&1].items[0].running);
         chat.handle(Event::Cancelled);
         assert!(chat.work[&1].items[0].interrupted);
@@ -866,7 +815,7 @@ mod tests {
             Operation::parse(&completion, "a", false).unwrap(),
         ));
         let op = &chat.work[&0].items[0];
-        assert!(op.detail.ends_with("末尾") && op.detail.len() <= LIMIT);
+        assert!(op.detail.ends_with("末尾"));
         assert_eq!(op.title, "cat x");
         assert_eq!(
             chat.messages[0].1,
@@ -1044,8 +993,8 @@ mod tests {
     }
 
     #[test]
-    fn workbench_keeps_tool_output_larger_than_sixteen_mib() {
-        let output = "x".repeat(17 * 1024 * 1024);
+    fn workbench_keeps_tool_output_larger_than_sixty_four_mib() {
+        let output = "x".repeat(64 * 1024 * 1024 + 4096);
         let operation = Operation::parse(
             &json!({
                 "id": "large-output",
@@ -1058,6 +1007,6 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(operation.detail.len() > 16 * 1024 * 1024);
+        assert!(operation.detail.len() > 64 * 1024 * 1024);
     }
 }
