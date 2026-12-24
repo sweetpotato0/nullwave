@@ -944,7 +944,7 @@ impl NullwaveApp {
         }));
         if self.project().is_some_and(|p| p.root == state.root) {
             bar = bar.child(chip("在文件中打开", cx, move |app, w, cx| {
-                let request = Pending::Link(path.clone(), selected);
+                let request = Pending::Link(path.clone(), selected, None);
                 if let Some(p) = app.project_mut() {
                     p.files = true;
                 }

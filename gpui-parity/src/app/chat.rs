@@ -128,6 +128,7 @@ pub struct Chat {
     pub server_queue: Vec<QueueItem>,
     pub(super) pending_queue: std::collections::HashMap<String, Submission>,
     pub pending_steers: std::collections::VecDeque<PendingSteer>,
+    pub(super) pending_user_echo: Option<String>,
     pub(super) retry_steer: bool,
     pub awaiting: Option<Submission>,
     pub stream_open: bool,
@@ -618,6 +619,7 @@ impl Chat {
             event,
             Event::Error(_) | Event::Closed | Event::Done | Event::Cancelled | Event::ReadOnly(_)
         ) {
+            self.pending_user_echo = None;
             let failed = matches!(event, Event::Error(_));
             let interrupted =
                 matches!(event, Event::Cancelled | Event::Closed | Event::ReadOnly(_))
@@ -811,12 +813,24 @@ impl Chat {
                 progress,
             } => self.append_output(&turn, &id, &text, progress),
             Event::Started(t) => {
+                self.pending_user_echo = (self.agent == Agent::Codex).then(|| t.clone());
                 self.push("你".into(), t);
                 if let Some(p) = self.awaiting.take() {
                     self.keep_attachments(p);
                 }
             }
             Event::Text(role, text) => {
+                if role == "你"
+                    && self
+                        .pending_user_echo
+                        .take()
+                        .is_some_and(|pending| started_prompt_matches(&pending, &text))
+                {
+                    return;
+                }
+                if role != "你" {
+                    self.pending_user_echo = None;
+                }
                 let pending = if role == "你"
                     && let Some(index) = self.pending_steers.iter().position(|item| {
                         item.accepted
@@ -912,6 +926,15 @@ impl Chat {
             self.queued.push_front(message);
         }
     }
+}
+fn started_prompt_matches(preview: &str, echoed: &str) -> bool {
+    if preview == echoed {
+        return true;
+    }
+    preview
+        .strip_prefix('[')
+        .and_then(|value| value.split_once(" 张图片] "))
+        .is_some_and(|(_, text)| text == echoed)
 }
 fn emit(tx: &async_channel::Sender<Event>, e: Event) -> Result<()> {
     tx.send_blocking(e)
@@ -2433,6 +2456,20 @@ mod tests {
         chat.handle(Event::Text("你".into(), "补充条件".into()));
         assert!(chat.pending_steers.is_empty());
         assert_eq!(chat.messages[0], ("你".into(), "补充条件".into()));
+    }
+
+    #[test]
+    fn regular_send_deduplicates_the_server_echo() {
+        let mut chat = Chat::default();
+        chat.agent = Agent::Codex;
+        chat.handle(Event::Started("检查这个文件".into()));
+        assert_eq!(chat.messages, vec![("你".into(), "检查这个文件".into())]);
+        chat.handle(Event::Text("你".into(), "检查这个文件".into()));
+        assert_eq!(chat.messages, vec![("你".into(), "检查这个文件".into())]);
+        chat.handle(Event::Text("Codex".into(), "已完成".into()));
+        chat.handle(Event::Started("再次检查".into()));
+        chat.handle(Event::Text("你".into(), "再次检查".into()));
+        assert_eq!(chat.messages.len(), 3);
     }
     #[test]
     fn turn_start_response_sets_the_active_turn_even_without_a_notification() -> Result<()> {

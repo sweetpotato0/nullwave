@@ -1,14 +1,14 @@
 use super::*;
 use gpui::Focusable;
-use std::ops::Range;
+use std::{ops::Range, path::Path};
 use workbench_core::formatter::format_text;
 
 #[derive(Clone)]
 pub(super) enum Pending {
     CloseWindow,
     ClosePane,
-    Preview(PathBuf, Option<usize>, Option<usize>),
-    Link(PathBuf, Option<usize>),
+    Preview(PathBuf, Option<usize>, Option<usize>, Option<String>),
+    Link(PathBuf, Option<usize>, Option<usize>),
     List(Source),
     Reference(PathBuf),
 }
@@ -23,6 +23,7 @@ pub(super) struct Find {
     pub index: usize,
     pub hits: Vec<Range<usize>>,
     pub invalid: bool,
+    pub requested_line: Option<usize>,
     revision: Revision,
     snapshot: Option<Arc<str>>,
 }
@@ -69,6 +70,22 @@ fn matches(
     Ok(hits)
 }
 
+fn utf16_selection(text: &str, hit: Range<usize>) -> (usize, usize) {
+    let start = text[..hit.start].encode_utf16().count();
+    let length = text[hit].encode_utf16().count();
+    (start, length)
+}
+
+fn match_index_on_line(starts: &[usize], hits: &[Range<usize>], line: usize) -> Option<usize> {
+    hits.iter().position(|hit| {
+        starts
+            .partition_point(|start| *start <= hit.start)
+            .saturating_sub(1)
+            + 1
+            == line
+    })
+}
+
 impl Browser {
     fn reader(&self) -> Option<&Arc<markdown::Reading>> {
         if self.markdown_source || self.editor.is_some() {
@@ -89,10 +106,8 @@ impl Browser {
         let Some(text) = &f.snapshot else { return };
         if let Some(editor) = &self.editor {
             if editor.value() == text.as_ref() {
-                editor.select(
-                    text[..hit.start].encode_utf16().count(),
-                    text[hit.clone()].encode_utf16().count(),
-                );
+                let (start, length) = utf16_selection(text, hit);
+                editor.select(start, length);
             }
         } else if let Some(reader) = self.reader() {
             let index = reader.index(hit.start);
@@ -120,6 +135,166 @@ impl Browser {
 }
 
 impl NullwaveApp {
+    pub(super) fn set_language_server_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.language_server.enabled() == enabled {
+            return;
+        }
+        store::set_flag(lsp::PREFERENCE, enabled);
+        self.language_server.set_enabled(enabled);
+        if !enabled && let Some(project) = self.project_mut() {
+            project.browser.navigation.cancel();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn activate_language_server(
+        &mut self,
+        root: &Path,
+        language: lsp::Language,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((generation, events)) = self.language_server.activate(root, language) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            while let Ok(status) = events.recv().await {
+                let terminal = matches!(status, lsp::Status::Failed(_));
+                let keep_watching = this
+                    .update(cx, |app, cx| {
+                        if !app.language_server.apply_status(generation, status.clone()) {
+                            return false;
+                        }
+                        if let lsp::Status::Failed(error) = &status {
+                            app.notice = error.clone();
+                        }
+                        cx.notify();
+                        !terminal
+                    })
+                    .unwrap_or(false);
+                if !keep_watching {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn go_to_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project().filter(|project| project.files) else {
+            return;
+        };
+        let Some(document) = project.browser.document.clone() else {
+            self.notice = "请先在文件浏览器中打开 Rust、Go 或 Python 源文件".into();
+            cx.notify();
+            return;
+        };
+        let Some(language) = lsp::Language::for_path(&document.path).filter(|_| !document.diff)
+        else {
+            self.notice = "代码跳转支持 Rust、Go 和 Python 源文件".into();
+            cx.notify();
+            return;
+        };
+        let root = project.root.clone();
+        let instance = project.instance;
+        let source_path = document.path.clone();
+        let draft = project.browser.editor.as_ref().map(Editor::value);
+        let text = draft.clone().unwrap_or_else(|| document.text.to_string());
+        let (line, character) = if let Some(editor) = &project.browser.editor {
+            let (line, character) =
+                lsp::position_at_utf16_offset(&text, editor.selection_location());
+            (line.saturating_add(1), character)
+        } else {
+            let line = project
+                .browser
+                .line
+                .unwrap_or(1)
+                .min(document.starts.len().max(1));
+            let source_line = document.line(line.saturating_sub(1));
+            let character = project.browser.column.map_or_else(
+                || {
+                    source_line
+                        .char_indices()
+                        .find(|(_, character)| !character.is_whitespace())
+                        .map_or(0, |(byte, _)| source_line[..byte].encode_utf16().count())
+                },
+                |column| column.saturating_sub(1),
+            );
+            (line, character)
+        };
+        if !self.language_server.enabled() {
+            self.notice = "请在设置的插件页面启用语言服务器".into();
+            cx.notify();
+            return;
+        }
+        self.activate_language_server(&root, language, cx);
+        let receiver =
+            match self
+                .language_server
+                .definition(source_path.clone(), text, line, character)
+            {
+                Ok(receiver) => receiver,
+                Err(error) => {
+                    self.notice = error;
+                    cx.notify();
+                    return;
+                }
+            };
+        let token = self
+            .project_mut()
+            .expect("project checked above")
+            .browser
+            .navigation
+            .next();
+        self.notice = "正在查找定义…".into();
+        let project_document = document;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("语言服务器请求已取消".into()));
+            let _ = this.update_in(cx, |app, window, cx| {
+                let Some(index) = app
+                    .projects
+                    .iter()
+                    .position(|project| project.instance == instance)
+                else {
+                    return;
+                };
+                let project = &app.projects[index];
+                if app.current != Some(index)
+                    || !project.files
+                    || !project.browser.navigation.accepts(&token)
+                    || !project
+                        .browser
+                        .document
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &project_document))
+                    || project.browser.editor.as_ref().map(Editor::value) != draft
+                {
+                    return;
+                }
+                match result {
+                    Ok(Some(definition)) => app.perform_pending(
+                        Pending::Link(
+                            definition.path,
+                            Some(definition.line),
+                            Some(definition.character),
+                        ),
+                        window,
+                        cx,
+                    ),
+                    Ok(None) => {
+                        app.notice = "未找到定义，或项目索引仍在加载。请稍后重试".into()
+                    }
+                    Err(error) => app.notice = error,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn open_file_window(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.project() else { return };
         let root = p.root.clone();
@@ -198,8 +373,10 @@ impl NullwaveApp {
         match pending {
             Pending::CloseWindow => window.remove_window(),
             Pending::ClosePane => self.act(Action::Files, cx),
-            Pending::Preview(path, line, column) => self.preview(path, line, column, cx),
-            Pending::Link(path, line) => {
+            Pending::Preview(path, line, column, query) => {
+                self.preview(path, line, column, query, cx)
+            }
+            Pending::Link(path, line, column) => {
                 self.focus(Field::None);
                 if let Some(project) = self.project_mut() {
                     project.files = true;
@@ -217,7 +394,7 @@ impl NullwaveApp {
                     b.reveal = Some(path.clone());
                 }
                 self.list(Source::Root, cx);
-                self.preview(path, line, None, cx);
+                self.preview(path, line, column, None, cx);
             }
             Pending::List(source) => {
                 self.focus(Field::None);
@@ -265,7 +442,7 @@ impl NullwaveApp {
                 // A chat can have a suspended editor in this project. Make it
                 // visible before asking for a decision about its draft.
                 p.files = true;
-                let action = Pending::Link(path, line);
+                let action = Pending::Link(path, line, None);
                 if !self.request_file_action(action.clone(), window, cx) {
                     self.perform_pending(action, window, cx);
                 }
@@ -648,6 +825,7 @@ impl NullwaveApp {
             return;
         }
         b.find.visible = true;
+        b.find.requested_line = None;
         let query_len = b.find.query.len();
         self.focus(Field::DocumentFind);
         self.selection = 0..query_len;
@@ -703,6 +881,12 @@ impl NullwaveApp {
                 }
                 b.find.invalid = hits.is_err();
                 b.find.hits = hits.unwrap_or_default();
+                b.find.index = b
+                    .find
+                    .requested_line
+                    .take()
+                    .and_then(|line| match_index_on_line(&doc.starts, &b.find.hits, line))
+                    .unwrap_or(0);
                 b.find.snapshot = Some(text);
                 b.reveal_match(0);
                 cx.notify();
@@ -880,5 +1064,21 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn editor_match_selection_uses_utf16_length() {
+        let text = "a😀b";
+        assert_eq!(utf16_selection(text, 1..5), (1, 2));
+        assert_eq!(utf16_selection(text, 5..6), (3, 1));
+    }
+
+    #[test]
+    fn content_search_keeps_the_clicked_hit_active_after_opening() {
+        let starts = [0, 4, 10];
+        let hits = [0..1, 5..6, 11..12];
+        assert_eq!(match_index_on_line(&starts, &hits, 2), Some(1));
+        assert_eq!(match_index_on_line(&starts, &hits, 3), Some(2));
+        assert_eq!(match_index_on_line(&starts, &hits, 4), None);
     }
 }

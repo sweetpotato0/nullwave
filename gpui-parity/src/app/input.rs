@@ -502,6 +502,25 @@ impl NullwaveApp {
         {
             self.submit_composer(true, cx)
         } else if self.field == Field::None {
+            if m.platform
+                && key == "c"
+                && let Some(text) = self
+                    .chat()
+                    .and_then(|chat| {
+                        chat.messages
+                            .iter()
+                            .rev()
+                            .find(|(role, _)| matches!(role.as_str(), "Codex" | "Claude Code"))
+                    })
+                    .map(|(_, text)| text.clone())
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.notice = "已复制最近一条回复".into();
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             return;
         } else if m.platform && key == "v" {
             if self.field == Field::Composer && self.paste_image(cx) {

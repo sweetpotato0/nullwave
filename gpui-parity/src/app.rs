@@ -13,6 +13,7 @@ mod inline_images;
 mod input;
 mod inspector;
 pub(crate) mod interaction;
+mod lsp;
 mod markdown;
 pub(crate) mod meter;
 mod new_project;
@@ -471,7 +472,8 @@ actions!(
         ToggleFiles,
         CloseTab,
         OpenByName,
-        SearchContent
+        SearchContent,
+        GoToDefinition
     ]
 );
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -921,6 +923,7 @@ struct Browser {
     entries: Arc<Vec<Entry>>,
     listing: Revision,
     reading: Revision,
+    navigation: Revision,
     loading: bool,
     loaded: bool,
     problem: String,
@@ -1017,6 +1020,7 @@ impl Browser {
         self.quick_open = false;
         self.listing.cancel();
         self.reading.cancel();
+        self.navigation.cancel();
         if self.loading {
             self.loaded = false;
             self.loading = false;
@@ -1201,7 +1205,8 @@ pub(crate) struct NullwaveApp {
     main_visible: bool,
     desktop_installed: bool,
     visible_chat: Option<Arc<AtomicBool>>,
-    plugin_open: [bool; 2],
+    language_server: lsp::Controller,
+    plugin_open: [bool; 3],
     wechat: wechat::Controller,
     wechat_guide: bool,
     guide_copied: Option<usize>,
@@ -1364,7 +1369,8 @@ impl NullwaveApp {
             main_visible: true,
             desktop_installed: false,
             visible_chat: None,
-            plugin_open: [false, true],
+            language_server: lsp::Controller::new(store::flag(lsp::PREFERENCE, false)),
+            plugin_open: [false, true, false],
             wechat: Default::default(),
             wechat_guide: false,
             guide_copied: None,
@@ -1849,6 +1855,7 @@ impl NullwaveApp {
         {
             p.browser.cancel();
             p.inspector.cancel();
+            self.language_server.deactivate_project();
         }
         self.current = Some(i);
         self.projects[i].folded = false;
@@ -4279,6 +4286,7 @@ impl NullwaveApp {
         } else {
             Some(index.min(self.projects.len() - 1))
         };
+        self.language_server.deactivate_project();
         self.panel = Some(Panel::Archive);
         self.panel_revision.cancel();
         self.focus(Field::None);
@@ -4705,7 +4713,7 @@ impl NullwaveApp {
                                 .and_then(|doc| b.entries.iter().find(|e| e.path == doc.path));
                             if let Some(first) = current.or_else(|| b.entries.first()) {
                                 let path = first.path.clone();
-                                app.preview(path, None, None, cx);
+                                app.preview(path, None, None, None, cx);
                             } else {
                                 b.document = None;
                                 b.reading.cancel();
@@ -4725,6 +4733,7 @@ impl NullwaveApp {
         path: PathBuf,
         line: Option<usize>,
         column: Option<usize>,
+        query: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Some(i) = self.current else { return };
@@ -4741,6 +4750,11 @@ impl NullwaveApp {
         b.copying.cancel();
         b.copied = false;
         b.find = Default::default();
+        if let Some(query) = query.filter(|query| !query.is_empty()) {
+            b.find.visible = true;
+            b.find.query = query;
+            b.find.requested_line = line;
+        }
         b.markdown_source = line.is_some();
         b.column = column.filter(|column| *column > 0);
         b.editor = None;
@@ -4789,6 +4803,9 @@ impl NullwaveApp {
                         }
                         p.browser.reading_view = d.reading_state();
                         p.browser.document = Some(Arc::new(d));
+                        if !p.browser.find.query.is_empty() {
+                            app.find_matches(cx);
+                        }
                         app.load_blame(cx);
                     }
                     Err(e) => app.notice = e.to_string(),
@@ -5211,6 +5228,7 @@ pub(crate) fn run() -> Result<()> {
             KeyBinding::new("cmd-w", CloseTab, None),
             KeyBinding::new("cmd-p", OpenByName, None),
             KeyBinding::new("cmd-shift-f", SearchContent, None),
+            KeyBinding::new("f12", GoToDefinition, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         cx.on_window_closed(|cx, _| {

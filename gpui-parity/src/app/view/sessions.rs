@@ -926,15 +926,20 @@ impl NullwaveApp {
                             .map(|(_, text)| text.clone())
                         {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            app.notice = "已复制消息".into();
                         }
                     },
                 )
+                .size(px(24.))
                 .absolute()
                 .right(px(1.))
                 .top(px(2.))
-                .invisible()
-                .group_hover("conversation-message", |style| style.visible())
-                .child(label("⧉", 10., theme_muted())),
+                .rounded(px(6.))
+                .bg(rgba((theme_panel() << 8) | 220))
+                .border_1()
+                .border_color(rgb(theme_edge()))
+                .opacity(0.88)
+                .child(label("⧉", 12., theme_text())),
             );
         frame.child(message)
     }

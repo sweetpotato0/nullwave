@@ -989,6 +989,7 @@ impl Render for NullwaveApp {
                     a.file_search(true, w, cx)
                 }
             }))
+            .on_action(cx.listener(|a, _: &GoToDefinition, w, cx| a.go_to_definition(w, cx)))
             .on_action(cx.listener(|a, _: &CloseTab, w, cx| {
                 if a.lens_open() {
                     a.dismiss_lens();

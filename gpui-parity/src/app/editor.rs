@@ -86,6 +86,7 @@ impl Editor {
         view.reserve_action::<CloseTab>();
         view.reserve_action::<OpenByName>();
         view.reserve_action::<SearchContent>();
+        view.reserve_action::<GoToDefinition>();
         view.reserve_action::<Quit>();
         window.focus(&view.focus_handle(cx), cx);
         let editor = Self { view, text, scroll };
@@ -144,5 +145,8 @@ impl Editor {
     }
     pub fn value(&self) -> String {
         self.text.string().to_string()
+    }
+    pub fn selection_location(&self) -> usize {
+        self.text.selectedRange().location
     }
 }

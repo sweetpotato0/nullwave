@@ -1,4 +1,3 @@
-use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::error::Error;
 use std::fs::{self, OpenOptions};
@@ -89,26 +88,43 @@ fn fuzzy_score(candidate: &str, query: &str) -> Option<i64> {
 }
 
 fn fuzzy_score_lowered(candidate: &str, query: &str) -> Option<i64> {
-    let c = candidate;
-    let q = query;
-    let mut ci = 0usize;
+    let mut cursor = 0usize;
     let mut score = 0i64;
-    for ch in q.chars() {
-        let found = c[ci..]
+    for ch in query.chars() {
+        let found = candidate[cursor..]
             .char_indices()
             .find(|(_, v)| *v == ch)
-            .map(|(i, _)| ci + i)?;
-        score += if ci > 0 && found == ci { 12 } else { 1 };
-        if found == 0
-            || c.as_bytes()
-                .get(found.wrapping_sub(1))
-                .is_some_and(|b| b"/_-.".contains(b))
-        {
-            score += 5;
+            .map(|(i, _)| cursor + i)?;
+
+        // Lower scores are better. Penalize skipped characters and reward
+        // matches at the start of the path, after a path/name separator, or
+        // directly beside the previous matched character. The old scorer
+        // added these bonuses as positive values, which inverted the ranking
+        // because the result heap keeps the smallest scores.
+        let previous = (found > 0)
+            .then(|| candidate[..found].chars().next_back())
+            .flatten();
+        if found == 0 || (cursor == 0 && previous.is_some_and(is_path_separator)) {
+            score -= 24;
+        } else {
+            let previous = previous?;
+            let gap = candidate[cursor..found].chars().count();
+            score += (gap as i64) * 8;
+            if is_path_separator(previous) {
+                score -= 12;
+            } else if gap == 0 {
+                score -= 8;
+            } else {
+                score += 4;
+            }
         }
-        ci = found + ch.len_utf8();
+        cursor = found + ch.len_utf8();
     }
-    Some(score - c.len() as i64 / 20)
+    Some(score + candidate.len() as i64 / 100)
+}
+
+fn is_path_separator(character: char) -> bool {
+    matches!(character, '/' | '\\' | '_' | '-' | '.' | ' ' | ':')
 }
 
 fn source_offset_for_lowered(haystack: &str, lowered_offset: usize) -> usize {
@@ -144,10 +160,10 @@ pub fn matched_paths(
     if query.len() > 1024 {
         return Err("搜索内容过长。".into());
     }
-    // Keep only the bounded result set while walking. The heap's first item
-    // is the lowest score, then the reverse lexical winner, so it is the
-    // candidate to evict when a better match arrives.
-    let mut rows = BinaryHeap::<Reverse<(i64, Reverse<String>)>>::with_capacity(FILE_LIMIT);
+    // Keep the best bounded result set while walking. The max-heap exposes
+    // the highest score, then the last lexical path, so a better candidate
+    // can replace that worst retained row.
+    let mut rows = BinaryHeap::<(i64, String)>::with_capacity(FILE_LIMIT);
     let mut scratch = String::new();
     let mut visited = 0;
     let query = query.trim().to_lowercase();
@@ -162,19 +178,19 @@ pub fn matched_paths(
             score
         };
         if rows.len() == FILE_LIMIT {
-            let Reverse((worst, Reverse(path))) = rows.peek().unwrap();
-            if score < *worst || (score == *worst && relative >= path.as_str()) {
+            let (worst, path) = rows.peek().unwrap();
+            if score > *worst || (score == *worst && relative >= path.as_str()) {
                 return Ok(true);
             }
             rows.pop();
         }
-        rows.push(Reverse((score, Reverse(relative.to_owned()))));
+        rows.push((score, relative.to_owned()));
         Ok(true)
     })?;
     Ok(rows
         .into_sorted_vec()
         .into_iter()
-        .map(|Reverse((_, Reverse(path)))| path)
+        .map(|(_, path)| path)
         .collect())
 }
 
@@ -339,7 +355,40 @@ mod tests {
     fn fuzzy_matching_requires_subsequence() {
         assert!(fuzzy_score("src/SomeFile.swift", "sfsw").is_some());
         assert!(fuzzy_score("abc", "az").is_none());
-        assert!(fuzzy_score("中文", "中文") > fuzzy_score("中x文", "中文"));
+        assert!(fuzzy_score("中文", "中文") < fuzzy_score("中x文", "中文"));
+    }
+
+    #[test]
+    fn fuzzy_ranking_prefers_contiguous_and_path_boundary_matches() {
+        let contiguous = fuzzy_score("abc.rs", "abc").unwrap();
+        let separated = fuzzy_score("a_b_c.rs", "abc").unwrap();
+        let sparse = fuzzy_score("a---long---b---long---c.rs", "abc").unwrap();
+        assert!(
+            contiguous < separated,
+            "{contiguous} should beat {separated}"
+        );
+        assert!(separated < sparse, "{separated} should beat {sparse}");
+
+        let path_boundary = fuzzy_score("src/foo.rs", "sf").unwrap();
+        let mid_name = fuzzy_score("src/somefile.rs", "sf").unwrap();
+        assert!(
+            path_boundary < mid_name,
+            "{path_boundary} should beat {mid_name}"
+        );
+    }
+
+    #[test]
+    fn file_search_returns_the_best_fuzzy_match_first() {
+        let f = Fixture::new();
+        fs::write(f.0.join("a---long---b---long---c.rs"), "").unwrap();
+        fs::write(f.0.join("a_b_c.rs"), "").unwrap();
+        fs::create_dir(f.0.join("src")).unwrap();
+        fs::write(f.0.join("src/abc.rs"), "").unwrap();
+        fs::write(f.0.join("abc.rs"), "").unwrap();
+
+        let names = matched_paths(&f.0, "abc", &|| false).unwrap();
+        assert_eq!(names.first().map(String::as_str), Some("abc.rs"));
+        assert_eq!(names.get(1).map(String::as_str), Some("src/abc.rs"));
     }
 
     #[test]

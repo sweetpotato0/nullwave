@@ -161,6 +161,7 @@ impl NullwaveApp {
         let path = row.path.clone();
         let line = row.line;
         let column = row.column;
+        let query = matches!(b.source, Source::Content(_)).then(|| b.query.clone());
         b.cursor = Some(index);
         if row.folder {
             if !b.tree.expanded.remove(&path) {
@@ -180,8 +181,12 @@ impl NullwaveApp {
                 self.list(Source::Root, cx);
             }
             self.focus(Field::None);
-            if !self.request_file_action(Pending::Preview(path.clone(), line, column), window, cx) {
-                self.preview(path, line, column, cx);
+            if !self.request_file_action(
+                Pending::Preview(path.clone(), line, column, query.clone()),
+                window,
+                cx,
+            ) {
+                self.preview(path, line, column, query, cx);
             }
         }
     }
@@ -423,7 +428,7 @@ impl NullwaveApp {
                             app.branch(index, cx);
                             app.list(source, cx);
                             if let Some((path, line)) = reload {
-                                app.preview(path, line, None, cx);
+                                app.preview(path, line, None, None, cx);
                             }
                         },
                     )),
@@ -921,6 +926,20 @@ impl NullwaveApp {
                 |a, w, cx| a.format_document(w, cx),
             ));
         }
+        if doc.is_some_and(|document| {
+            !document.diff && lsp::Language::for_path(&document.path).is_some()
+        }) {
+            controls = controls.child(icon_button(
+                art,
+                window,
+                cx,
+                "arrow.turn.down.right",
+                "转到定义 · F12",
+                Some(theme_accent()),
+                true,
+                |app, window, cx| app.go_to_definition(window, cx),
+            ));
+        }
         if image {
             controls = controls.child(icon_button(
                 art,
@@ -1354,7 +1373,9 @@ impl NullwaveApp {
                         })
                         .min_h(px(line_height))
                         .items_start()
-                        .when(selected == Some(i + 1), |d| d.bg(theme_tint(theme_accent(), 33)))
+                        .when(selected == Some(i + 1), |d| {
+                            d.bg(theme_tint(theme_accent(), 33))
+                        })
                         .gap(px(6.))
                         .font_family(family.clone())
                         .font_weight(weight)

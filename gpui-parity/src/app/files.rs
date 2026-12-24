@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use std::{
+    cmp::Ordering,
     fs::File,
     io::{Read, Write},
     os::{
@@ -195,6 +196,50 @@ fn extension(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase()
+}
+
+/// Compare directory entries with the natural numeric ordering used by
+/// native file browsers. Keep raw Unix names so sorting remains deterministic
+/// for paths that are not valid UTF-8.
+fn natural_name_cmp(left: &[u8], right: &[u8]) -> Ordering {
+    let (mut li, mut ri) = (0, 0);
+    while li < left.len() && ri < right.len() {
+        if left[li].is_ascii_digit() && right[ri].is_ascii_digit() {
+            let (mut le, mut re) = (li, ri);
+            while le < left.len() && left[le].is_ascii_digit() {
+                le += 1;
+            }
+            while re < right.len() && right[re].is_ascii_digit() {
+                re += 1;
+            }
+            let (mut ls, mut rs) = (li, ri);
+            while ls < le && left[ls] == b'0' {
+                ls += 1;
+            }
+            while rs < re && right[rs] == b'0' {
+                rs += 1;
+            }
+            let order = (le - ls)
+                .cmp(&(re - rs))
+                .then_with(|| left[ls..le].cmp(&right[rs..re]))
+                .then_with(|| (le - li).cmp(&(re - ri)));
+            if order != Ordering::Equal {
+                return order;
+            }
+            li = le;
+            ri = re;
+        } else {
+            let order = left[li]
+                .to_ascii_lowercase()
+                .cmp(&right[ri].to_ascii_lowercase());
+            if order != Ordering::Equal {
+                return order;
+            }
+            li += 1;
+            ri += 1;
+        }
+    }
+    left.len().cmp(&right.len())
 }
 
 pub(super) fn raster(bytes: &[u8], max_dimension: u32) -> Result<image::DynamicImage> {
@@ -549,7 +594,17 @@ pub fn list(root: &Path, source: &Source, cancel: &dyn Fn() -> bool) -> Result<V
             for row in &mut rows {
                 row.ignored = ignored.contains(&row.path);
             }
-            rows.sort_unstable_by(|a, b| b.folder.cmp(&a.folder).then(a.path.cmp(&b.path)));
+            rows.sort_unstable_by(|a, b| {
+                b.folder
+                    .cmp(&a.folder)
+                    .then_with(|| {
+                        natural_name_cmp(
+                            a.path.file_name().unwrap_or_default().as_bytes(),
+                            b.path.file_name().unwrap_or_default().as_bytes(),
+                        )
+                    })
+                    .then_with(|| a.path.cmp(&b.path))
+            });
             Ok(rows)
         }
     }
@@ -659,6 +714,30 @@ mod tests {
         }
         assert!(list(root, &Source::Root, &|| true).is_err());
         assert_eq!(list(root, &Source::Root, &|| false)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_entries_use_natural_numeric_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir(root.join("folder10"))?;
+        fs::create_dir(root.join("folder2"))?;
+        fs::write(root.join("file10.rs"), "")?;
+        fs::write(root.join("file2.rs"), "")?;
+
+        let rows = list(root, &Source::Root, &|| false)?;
+        assert_eq!(
+            rows.iter()
+                .map(|entry| entry.path.as_path())
+                .collect::<Vec<_>>(),
+            [
+                Path::new("folder2"),
+                Path::new("folder10"),
+                Path::new("file2.rs"),
+                Path::new("file10.rs"),
+            ]
+        );
         Ok(())
     }
 

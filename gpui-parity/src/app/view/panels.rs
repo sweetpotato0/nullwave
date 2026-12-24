@@ -1566,6 +1566,110 @@ impl NullwaveApp {
                         .child(div().h(px(1.)).w_full().bg(rgb(theme_edge())))
                         .child(options);
                 }
+                let language_server_enabled = self.language_server.enabled();
+                let language_server_open = self.plugin_open[2];
+                let language_server_status = self.language_server.status().label();
+                let mut language_server_plugin = card()
+                    .rounded(px(14.))
+                    .gap(px(14.))
+                    .py(px(13.))
+                    .px(px(17.))
+                    .child(
+                        row()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .w(px(38.))
+                                    .h(px(38.))
+                                    .rounded(px(11.))
+                                    .bg(rgba((theme_accent() << 8) | 0x1c))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(self.symbol(
+                                        "chevron.left.forwardslash.chevron.right",
+                                        18,
+                                        theme_accent(),
+                                        28.,
+                                        window,
+                                    )),
+                            )
+                            .child(
+                                col()
+                                    .gap(px(4.))
+                                    .flex_1()
+                                    .child(
+                                        label("语言服务器", 14., theme_text())
+                                            .font_weight(Weight::SEMIBOLD),
+                                    )
+                                    .child(label(
+                                        "为 Rust、Go 和 Python 提供代码定义跳转",
+                                        11.,
+                                        theme_muted(),
+                                    )),
+                            )
+                            .child(
+                                action(
+                                    "settings-language-server-toggle",
+                                    "启用或禁用语言服务器",
+                                    cx,
+                                    |app, _, cx| {
+                                        app.set_language_server_enabled(
+                                            !app.language_server.enabled(),
+                                            cx,
+                                        );
+                                    },
+                                )
+                                .w(px(42.))
+                                .h(px(30.))
+                                .flex_none()
+                                .child(switch(language_server_enabled)),
+                            )
+                            .child(
+                                action(
+                                    "settings-language-server-expand",
+                                    if language_server_open {
+                                        "收起语言服务器设置"
+                                    } else {
+                                        "展开语言服务器设置"
+                                    },
+                                    cx,
+                                    |app, _, cx| {
+                                        app.plugin_open[2] = !app.plugin_open[2];
+                                        cx.notify();
+                                    },
+                                )
+                                .size(px(30.))
+                                .rounded_full()
+                                .bg(rgba((theme_base() << 8) | 140))
+                                .child(self.symbol(
+                                    if language_server_open {
+                                        "chevron.up"
+                                    } else {
+                                        "chevron.down"
+                                    },
+                                    10,
+                                    theme_muted(),
+                                    14.,
+                                    window,
+                                )),
+                            ),
+                    );
+                if language_server_open {
+                    language_server_plugin = language_server_plugin
+                        .child(div().h(px(1.)).w_full().bg(rgb(theme_edge())))
+                        .child(
+                            col()
+                                .gap(px(4.))
+                                .child(label("运行状态", 10., theme_text()))
+                                .child(label(language_server_status, 10., theme_muted())),
+                        )
+                        .child(label(
+                            "打开 .rs、.go、.py 或 .pyi 文件后按 F12。需安装 rust-analyzer、gopls 或 Python LSP。",
+                            10.,
+                            theme_muted(),
+                        ));
+                }
                 let enabled = self.wechat.enabled;
                 let wechat_open = self.plugin_open[1];
                 let mut wechat_card = card()
@@ -1655,7 +1759,10 @@ impl NullwaveApp {
                         .child(div().h(px(1.)).w_full().bg(rgba((theme_edge() << 8) | 140)))
                         .child(self.wechat_details(window, cx));
                 }
-                content = content.child(plugin).child(wechat_card);
+                content = content
+                    .child(plugin)
+                    .child(language_server_plugin)
+                    .child(wechat_card);
             }
         }
         let page = page.child(content);
