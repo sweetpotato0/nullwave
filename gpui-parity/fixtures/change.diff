@@ -1,0 +1,11 @@
+diff --git a/main.rs b/main.rs
+index 71bdc41..3200a18 100644
+--- a/main.rs
++++ b/main.rs
+@@ -1,5 +1,5 @@
+ // 工作区名称
+ pub fn title(name: &str) -> String {
+-    let version = 1;
++    let version = 2;
+     format!("{} v{}", name, version)
+ }

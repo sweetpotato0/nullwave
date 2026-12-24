@@ -82,7 +82,7 @@ pub fn find_codex() -> Result<PathBuf, Box<dyn Error>> {
             "未找到可执行的 Codex CLI。请安装 Codex CLI，或将 WORKBENCH_CODEX_BIN 指向其完整路径。").into())
 }
 
-pub fn run_codex(project: &Path, executable: &Path) -> Result<(), Box<dyn Error>> {
+pub fn server_command(project: &Path, executable: &Path) -> Result<Command, Box<dyn Error>> {
     let executable = env::current_dir()?.join(executable);
     // npm's codex launcher uses /usr/bin/env node. Finder often supplies only system paths.
     let mut directories = Vec::new();
@@ -95,10 +95,15 @@ pub fn run_codex(project: &Path, executable: &Path) -> Result<(), Box<dyn Error>
         }
     }
     let path: OsString = env::join_paths(directories)?;
-    let error = Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .args(["app-server", "--stdio"])
         .current_dir(project)
-        .env("PATH", path)
-        .exec();
+        .env("PATH", path);
+    Ok(command)
+}
+
+pub fn run_codex(project: &Path, executable: &Path) -> Result<(), Box<dyn Error>> {
+    let error = server_command(project, executable)?.exec();
     Err(error.into())
 }

@@ -136,7 +136,7 @@ pub fn files(root: &Path, query: &str) -> SearchResult<Vec<u8>> {
     Ok(out)
 }
 
-pub(crate) fn matched_paths(
+pub fn matched_paths(
     root: &Path,
     query: &str,
     cancel: &dyn Fn() -> bool,
@@ -188,7 +188,7 @@ pub fn content(root: &Path, query: &str) -> SearchResult<Vec<u8>> {
     Ok(out)
 }
 
-pub(crate) fn visit_content(
+pub fn visit_content(
     root: &Path,
     query: &str,
     cancel: &dyn Fn() -> bool,

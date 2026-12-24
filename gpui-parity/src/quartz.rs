@@ -1,6 +1,13 @@
 mod chrome;
+pub(crate) mod dial;
+mod labels;
 #[cfg(feature = "live-capture")]
 pub(super) mod layers;
+mod palette;
+mod project;
+mod symbols;
+mod trace;
+mod window;
 use super::{ACCENT, BASE, Control, MARK, MUTED, Sample, Scene, TEXT};
 use core_graphics::{
     base::{kCGBitmapByteOrder32Little, kCGImageAlphaPremultipliedFirst},
@@ -13,7 +20,9 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSFont, NSFontWeightBold, NSFontWeightMedium, NSFontWeightSemibold};
 
 fn fill_color(ctx: &CGContext, rgb: u32) {
-    let [_, r, g, b] = rgb.to_be_bytes().map(|v| f64::from(v) / 255.);
+    let [_, r, g, b] = crate::app::chrome_color(rgb)
+        .to_be_bytes()
+        .map(|v| f64::from(v) / 255.);
     ctx.set_rgb_fill_color(r, g, b, 1.);
 }
 
@@ -22,6 +31,8 @@ pub(super) fn render(sample: Sample, scale: u32) -> RgbaImage {
     // GPUI's RenderImage expects BGRA. The opaque background guarantees alpha is 255.
     RgbaImage::from_raw(ctx.width() as u32, ctx.height() as u32, ctx.data().to_vec()).unwrap()
 }
+
+pub(crate) mod artwork;
 
 fn surface(sample: Sample, scale: u32, opaque: bool) -> CGContext {
     let (width, height) = (sample.width, sample.height);
@@ -60,28 +71,13 @@ fn surface(sample: Sample, scale: u32, opaque: bool) -> CGContext {
         }
         Scene::QuartzKeycap => keycap(&ctx, "⌘K", 10., 4., false),
         Scene::Aurora => aurora(&ctx, size),
-        Scene::Tick(t) => signal(
-            &ctx,
-            size,
-            (
-                f64::from(t) / 12. * (PI / 32.),
-                f64::from(t % 3 - 1) / 4.,
-                f64::from(t % 5 - 2) / 5.,
-            ),
-        ),
+        Scene::Tick(_) | Scene::Signal { .. } => {
+            signal(&ctx, size, sample.scene.signal_input().unwrap())
+        }
         Scene::Launcher(state) => launcher(&ctx, size, state, size.height),
         Scene::Desktop | Scene::PlainDesktop => {
             desktop(&ctx, size, scale, sample.scene == Scene::Desktop)
         }
-        Scene::Signal { hover } => signal(
-            &ctx,
-            size,
-            if hover {
-                (PI / 4., 0.25, -0.25)
-            } else {
-                (0., 0., 0.)
-            },
-        ),
         _ => unreachable!(),
     }
     ctx
@@ -110,14 +106,16 @@ use core_graphics::gradient::{CGGradient, CGGradientDrawingOptions};
 use std::f64::consts::PI;
 
 // Same 34 strands, 161 samples, projection, widths and gradient stops as SignalDisplay.Trace.
-fn signal(ctx: &CGContext, size: CGSize, (phase, dx, dy): (f64, f64, f64)) {
+fn signal(ctx: &CGContext, size: CGSize, trace: (f64, f64, f64)) {
+    let projection = trace::Projection::new(size.width, size.height, trace);
     let single = |v: f64| f64::from(v as f32);
-    let center = CGPoint::new(size.width * 0.52, size.height * 0.5);
-    let scale = (size.width * 0.35).min(size.height * 0.45);
+    let center = CGPoint::new(projection.center.0, projection.center.1);
+    let scale = projection.scale;
     let extended = CGColorSpace::create_with_name(unsafe {
         core_graphics::color_space::kCGColorSpaceExtendedSRGB
     })
     .unwrap();
+    // In a printed bitmap Quartz also fades RGB towards transparent black.
     let glow = |alpha, start, end| {
         let center = CGPoint::new(single(center.x), single(center.y));
         let gradient = CGGradient::create_with_color_components(
@@ -156,30 +154,12 @@ fn signal(ctx: &CGContext, size: CGSize, (phase, dx, dy): (f64, f64, f64)) {
     glow(0.23, 0.28, 1.49);
     ctx.restore();
 
-    let (sb, cb) = (0.26 + 0.37 * phase.sin() + dx * 0.7).sin_cos();
-    let (st, ct) = (0.80 + 0.18 * (phase * 2.).sin() + dy * 0.35).sin_cos();
-    let (sk, ck) = (-0.34_f64).sin_cos();
-    let start = CGPoint::new(single(center.x - scale), single(center.y + scale * 0.34));
-    let end = CGPoint::new(
-        single(center.x + scale * 0.88),
-        single(center.y - scale * 0.26),
-    );
-    let samples = (0..=160)
-        .map(|i| {
-            let t = i as f64 * (PI / 80.);
-            ((2. * t).sin_cos(), (3. * t).sin_cos())
-        })
-        .collect::<Vec<_>>();
-    for strand in 0..34 {
-        let (sa, ca) = (2. * PI * strand as f64 / 34.).sin_cos();
+    let [(x0, y0), (x1, y1)] = projection.axis();
+    let start = CGPoint::new(single(x0), single(y0));
+    let end = CGPoint::new(single(x1), single(y1));
+    for strand in projection.strands() {
         let draw = || {
-            for (i, &((s, c), (turn, twist))) in samples.iter().enumerate() {
-                let r = 0.70 + 0.32 * twist + 0.14 * (ca * twist - sa * turn);
-                let z = 0.43 * turn + 0.19 * (sa * twist + ca * turn);
-                let x = r * (c * cb - s * sb);
-                let y = r * (s * cb + c * sb) * ct - z * st;
-                let u = center.x + scale * (x * ck - y * sk);
-                let v = center.y + scale * (x * sk + y * ck);
+            for (i, &(u, v)) in strand.points.iter().enumerate() {
                 if i == 0 {
                     ctx.move_to_point(single(u), single(v))
                 } else {
@@ -187,41 +167,27 @@ fn signal(ctx: &CGContext, size: CGSize, (phase, dx, dy): (f64, f64, f64)) {
                 }
             }
         };
-        if strand % 7 == 0 {
+        if strand.halo {
             draw();
             ctx.set_line_width(3.);
             ctx.set_rgb_stroke_color(0.40, 0.99, 0.86, 0.075);
             ctx.stroke_path();
         }
         draw();
-        let light = (ca + 1.) * 0.5;
-        let [_, red, green, blue] = ACCENT.to_be_bytes().map(|v| f64::from(v) / 255.);
         let gradient = CGGradient::create_with_color_components(
             &extended,
-            &[
-                0.47,
-                0.63,
-                1.,
-                0.36 + light * 0.36,
-                0.40,
-                0.99,
-                0.86,
-                0.43 + light * 0.54,
-                red,
-                green,
-                blue,
-                0.34 + light * 0.58,
-                0.95,
-                0.99,
-                0.58,
-                0.55,
-            ]
-            .map(half),
-            &[0., single(0.40), single(0.80), 1.],
+            &strand
+                .colors
+                .as_flattened()
+                .iter()
+                .copied()
+                .map(half)
+                .collect::<Vec<_>>(),
+            &trace::STOPS.map(single),
             4,
         );
         ctx.save();
-        ctx.set_line_width(single(if strand % 6 == 0 { 1.18 } else { 0.68 }));
+        ctx.set_line_width(single(strand.width));
         ctx.replace_path_with_stroked_path();
         ctx.clip();
         ctx.draw_linear_gradient(&gradient, start, end, CGGradientDrawingOptions::all());
@@ -235,7 +201,9 @@ fn half(value: f64) -> f64 {
 }
 
 fn color(hex: u32, alpha: f64) -> [f64; 4] {
-    let [_, r, g, b] = hex.to_be_bytes().map(|v| f64::from(v) / 255.);
+    let [_, r, g, b] = crate::app::chrome_color(hex)
+        .to_be_bytes()
+        .map(|v| f64::from(v) / 255.);
     [r, g, b, alpha]
 }
 
@@ -413,7 +381,7 @@ fn aurora(ctx: &CGContext, size: CGSize) {
 }
 
 fn tint(bitmap: &mut CGContext, rgb: u32, glyph: bool) {
-    let [_, r, g, b] = rgb.to_be_bytes();
+    let [_, r, g, b] = crate::app::chrome_color(rgb).to_be_bytes();
     let w = bitmap.width();
     let stride = bitmap.bytes_per_row();
     for row in bitmap.data().chunks_exact_mut(stride) {
@@ -452,14 +420,14 @@ fn label(
     ctx.restore();
 }
 
-fn glyph_image(
+fn text_width(value: &str, font: &NSFont) -> f64 {
+    text_line(value, font, 0.).1.get_typographic_bounds().width
+}
+fn text_line(
     value: &str,
     font: &NSFont,
-    ink: u32,
-    bounds: NSRect,
     tracking: f64,
-    alpha: f64,
-) -> core_graphics::image::CGImage {
+) -> (core_text::font::CTFont, core_text::line::CTLine) {
     use core_foundation::{
         attributed_string::CFMutableAttributedString,
         base::{CFRange, TCFType},
@@ -494,6 +462,18 @@ fn glyph_image(
         font
     };
     let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+    (font, line)
+}
+fn glyph_image(
+    value: &str,
+    font: &NSFont,
+    ink: u32,
+    bounds: NSRect,
+    tracking: f64,
+    alpha: f64,
+) -> core_graphics::image::CGImage {
+    use core_foundation::base::{CFRange, TCFType};
+    let (font, line) = text_line(value, font, tracking);
     // The reference stores each glyph run in a transparent Retina backing layer.
     let mut bitmap = CGContext::create_bitmap_context(
         None,
@@ -564,6 +544,16 @@ fn glyph_image(
 }
 
 fn keycap(ctx: &CGContext, value: &str, x: f64, y: f64, on_accent: bool) {
+    keycap_at_opacity(ctx, value, x, y, on_accent, 1.);
+}
+fn keycap_at_opacity(
+    ctx: &CGContext,
+    value: &str,
+    x: f64,
+    y: f64,
+    on_accent: bool,
+    layer_opacity: f32,
+) {
     let font = NSFont::monospacedSystemFontOfSize_weight(10., unsafe { NSFontWeightSemibold });
     let scale = ctx.get_ctm().a;
     let width = 8.
@@ -574,7 +564,9 @@ fn keycap(ctx: &CGContext, value: &str, x: f64, y: f64, on_accent: bool) {
         (MUTED, TEXT, 0.035)
     };
     let bounds = rect(x, y, width, 17.);
-    rounded(ctx, bounds, 5., bg, alpha, false);
+    let panel = corner_layer(5., bg, alpha, false);
+    panel.setOpacity(layer_opacity);
+    render_layer(ctx, &panel, bounds);
     let opacity = if on_accent { 0.81 } else { 1. };
     label(
         ctx,
@@ -585,7 +577,9 @@ fn keycap(ctx: &CGContext, value: &str, x: f64, y: f64, on_accent: bool) {
         0.,
         opacity,
     );
-    rounded(ctx, bounds, 5., fg, 0.28 * opacity, true);
+    let edge = corner_layer(5., fg, 0.28 * opacity, true);
+    edge.setOpacity(layer_opacity);
+    render_layer(ctx, &edge, bounds);
 }
 
 use objc2_app_kit::{NSFontWeightRegular, NSGraphicsContext, NSImage, NSImageSymbolConfiguration};
@@ -633,13 +627,35 @@ fn draw_symbol(
     bounds: NSRect,
     mask: Mask,
 ) {
-    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+    symbol_opacity(ctx, name, points, weight, tint_color, bounds, mask, 1.)
+}
+fn symbol_opacity(
+    ctx: &CGContext,
+    name: &str,
+    points: f64,
+    weight: f64,
+    tint_color: u32,
+    bounds: NSRect,
+    mask: Mask,
+    opacity: f32,
+) {
+    let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str(name),
         None,
-    )
-    .expect("macOS system symbol");
+    ) else {
+        return;
+    };
     let [r, g, b, a] = color(tint_color, 1.);
     let ink = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a);
+    if mask == Mask::Shape
+        && ctx.get_ctm().a == 2.
+        && let Some(origin) = symbols::origin(name, points, bounds)
+        && symbols::paint(
+            ctx, &image, &ink, origin, name, points, weight, tint_color, opacity,
+        )
+    {
+        return;
+    }
     let symbol_tint = NSImageSymbolConfiguration::configurationWithHierarchicalColor(&ink);
     let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, weight)
         .configurationByApplyingConfiguration(&symbol_tint);
@@ -658,6 +674,10 @@ fn draw_symbol(
     let x = bounds.origin.x + (bounds.size.width - native.width) / 2.;
     let y = bounds.origin.y + (bounds.size.height - native.height) / 2.;
     let x = if scale == 1. { x.floor() } else { origin(x) };
+    ctx.save();
+    if opacity != 1. {
+        ctx.set_alpha(opacity.into());
+    }
     draw_template(
         ctx,
         &image,
@@ -665,6 +685,7 @@ fn draw_symbol(
         rect(x, origin(y), native.width, native.height),
         mask,
     );
+    ctx.restore();
 }
 fn draw_template(ctx: &CGContext, image: &NSImage, ink: u32, bounds: NSRect, mask: Mask) {
     let (space, ink) = if mask == Mask::Svg {
@@ -727,7 +748,7 @@ fn draw_template(ctx: &CGContext, image: &NSImage, ink: u32, bounds: NSRect, mas
 // OneTerminal.hero places a 118 pt stack inside the logical header, then
 // aligns it with the rasterized header. Keep the intermediate center intact.
 // Reassociating the arithmetic changes some half-pixel rounding decisions.
-fn launcher_title_offset(logical: f64, snapped: f64, scale: f64) -> f64 {
+pub(crate) fn launcher_title_offset(logical: f64, snapped: f64, scale: f64) -> f64 {
     let stack_center = (logical + 118.) * 0.5;
     let top = logical - stack_center + (snapped - logical) * 0.5;
     (top * scale).round() / scale - 81.
@@ -814,15 +835,32 @@ fn launcher(ctx: &CGContext, size: CGSize, state: Control, layout_height: f64) {
     ctx.clip_to_rect(frame);
     signal(ctx, CGSize::new(w, size.height), (0., 0., 0.));
     ctx.restore();
-    launcher_controls(ctx, size, state, layout_height);
+    launcher_controls(ctx, size, state, layout_height, false);
 }
 
-fn launcher_controls(ctx: &CGContext, size: CGSize, state: Control, layout_height: f64) {
+fn launcher_controls(
+    ctx: &CGContext,
+    size: CGSize,
+    state: Control,
+    layout_height: f64,
+    modal: bool,
+) {
     let scale = ctx.get_ctm().a;
     ctx.save();
-    let offset = (size.height - 280.) * 0.5;
     let title_offset = launcher_title_offset(layout_height, size.height, scale);
     ctx.translate(0., title_offset);
+    launcher_heading(ctx);
+    ctx.restore();
+    ctx.save();
+    ctx.translate(0., ((size.height - 280.) * 0.5 * scale).ceil() / scale);
+    if modal {
+        ctx.set_alpha(0.5);
+    }
+    open_project_button(ctx, state, modal);
+    ctx.restore();
+}
+
+fn launcher_heading(ctx: &CGContext) {
     fill_color(ctx, MUTED);
     ctx.fill_ellipse_in_rect(CGRect::new(&CGPoint::new(22., 85.), &CGSize::new(5., 5.)));
     let mono = NSFont::monospacedSystemFontOfSize_weight(10., unsafe { NSFontWeightMedium });
@@ -845,9 +883,11 @@ fn launcher_controls(ctx: &CGContext, size: CGSize, state: Control, layout_heigh
         -1.2,
         1.,
     );
-    ctx.restore();
-    ctx.save();
-    ctx.translate(0., (offset * scale).ceil() / scale);
+}
+
+fn open_project_button(ctx: &CGContext, state: Control, modal: bool) {
+    let opacity = if modal { 0.5 } else { 1. };
+    let scale = ctx.get_ctm().a;
     let (button_width, icon_x, label_x, label_y, key_x, key_y) = if scale == 2. {
         (126.5, 45.75, 61.5, 174.5, 116.5, 173.5)
     } else {
@@ -856,14 +896,9 @@ fn launcher_controls(ctx: &CGContext, size: CGSize, state: Control, layout_heigh
     if state != Control::Rest {
         button_background(ctx, button_width + 10., state);
     }
-    rounded(
-        ctx,
-        rect(27., 166., button_width, 32.),
-        4.,
-        ACCENT,
-        1.,
-        false,
-    );
+    let panel = corner_layer(4., ACCENT, 1., false);
+    panel.setOpacity(opacity);
+    render_layer(ctx, &panel, rect(27., 166., button_width, 32.));
     let symbol_width = if scale == 2. { 14.5 } else { 15. };
     draw_symbol(
         ctx,
@@ -884,11 +919,10 @@ fn launcher_controls(ctx: &CGContext, size: CGSize, state: Control, layout_heigh
         0.,
         1.,
     );
-    keycap(ctx, "⇧⌘O", key_x, key_y, true);
+    keycap_at_opacity(ctx, "⇧⌘O", key_x, key_y, true, opacity);
     if state != Control::Rest {
         button_border(ctx, button_width + 10., state);
     }
-    ctx.restore();
 }
 
 // Cubic control points of a unit SwiftUI continuous corner, with no radius
@@ -1019,7 +1053,7 @@ fn desktop(ctx: &CGContext, size: CGSize, scale: u32, show_aurora: bool) {
     launcher(ctx, CGSize::new(w, height), Control::Rest, header);
     ctx.restore();
     ctx.translate(0., height);
-    tool_list(ctx, w);
+    tool_list(ctx, w, false);
     ctx.restore();
     rounded(ctx, rect(252., 44., w, h), 13., 0x252c38, 1., true);
     if show_aurora {
@@ -1032,9 +1066,12 @@ fn header_height(h: f64, density: f64) -> (f64, f64) {
     (header, (header * density).round() / density)
 }
 
-fn tool_list(ctx: &CGContext, w: f64) {
+fn tool_list(ctx: &CGContext, w: f64, loaded: bool) {
     fill_color(ctx, 0x252c38);
     ctx.fill_rect(box_at(0., 0., w, 1.));
+    tool_rows(ctx, w, loaded, false);
+}
+fn tool_rows(ctx: &CGContext, w: f64, loaded: bool, modal: bool) {
     let title = NSFont::systemFontOfSize_weight(14., unsafe { NSFontWeightSemibold });
     label(
         ctx,
@@ -1071,6 +1108,9 @@ fn tool_list(ctx: &CGContext, w: f64) {
         ),
         ("Shell", 28.5, "⌘T", None),
     ];
+    if modal {
+        ctx.set_alpha(0.5);
+    }
     for (i, (name, width, shortcut, svg)) in rows.into_iter().enumerate() {
         let y = 51. + 33. * i as f64;
         if let Some(svg) = svg {
@@ -1099,21 +1139,67 @@ fn tool_list(ctx: &CGContext, w: f64) {
             0.,
             1.,
         );
-        label(
-            ctx,
-            "查找中…",
-            &caption,
-            MUTED,
-            rect(58. + width.max(68.), y + 1., 38., 13.),
-            0.,
-            1.,
-        );
-        keycap(
+        if !loaded {
+            label(
+                ctx,
+                "查找中…",
+                &caption,
+                MUTED,
+                rect(58. + width.max(68.), y + 1., 38., 13.),
+                0.,
+                1.,
+            );
+        }
+        keycap_at_opacity(
             ctx,
             shortcut,
             w - 27. - if i == 2 { 20.5 } else { 27. },
             y - 1.,
             false,
+            if modal { 0.5 } else { 1. },
         );
     }
+}
+
+/// Render a template for the macOS menu bar. Its dimensions are independent
+/// of the current measurement so neighboring status items remain stationary.
+pub(crate) fn status_image(
+    cpu: &str,
+    memory: &str,
+    up: &str,
+    down: &str,
+) -> Option<Retained<objc2_app_kit::NSImage>> {
+    use objc2::AnyThread;
+    use objc2_app_kit::NSImage;
+    let font = NSFont::monospacedDigitSystemFontOfSize_weight(9.5, unsafe { NSFontWeightSemibold });
+    let value = 4.
+        + text_width("MEM", &font)
+            .max(text_width("CPU", &font))
+            .ceil();
+    let network = value + text_width("999.9 GiB", &font).ceil() + 7.;
+    let width = network + text_width("↓ 999.9 M/s", &font).ceil() + 2.;
+    let ctx = bitmap(CGSize::new(width, 21.), 2.);
+    ctx.translate(0., 21.);
+    ctx.scale(1., -1.);
+    fill_color(&ctx, 0);
+    for (s, x, y) in [
+        ("CPU", 1., 12.),
+        (cpu, value, 12.),
+        (up, network, 12.),
+        ("MEM", 1., 2.),
+        (memory, value, 2.),
+        (down, network, 2.),
+    ] {
+        ctx.set_text_position(x, y);
+        text_line(s, &font, 0.).1.draw(&ctx);
+    }
+    let image = ctx.create_image()?;
+    // SAFETY: Both bindings reference the same live CGImageRef, retained by NSImage.
+    let image = NSImage::initWithCGImage_size(
+        NSImage::alloc(),
+        unsafe { &*image.as_ptr().cast() },
+        NSSize::new(width, 21.),
+    );
+    image.setTemplate(true);
+    Some(image)
 }

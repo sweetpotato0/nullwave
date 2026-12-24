@@ -26,7 +26,7 @@ fn scalar_quarters(ch: char) -> u64 {
 }
 
 impl TokenEstimate {
-    fn update(self, text: &str, continuation: bool) -> Self {
+    pub fn update(self, text: &str, continuation: bool) -> Self {
         let previous = if continuation { self.last_quarters } else { 0 };
         let last_quarters = text
             .chars()
@@ -72,7 +72,7 @@ impl TerminalEstimate {
         };
     }
 
-    fn update(&mut self, bytes: &[u8]) {
+    pub fn update(&mut self, bytes: &[u8]) {
         // Only a split scalar requires joining the pending bytes to this read.
         let joined;
         let mut input = bytes;

@@ -26,29 +26,42 @@ pub(super) fn draw(ctx: &CGContext, size: CGSize) {
         0.55,
         0.,
     );
-    top(ctx, width);
-    sidebar(ctx, height);
-    strip(ctx, height - 34.);
+    top(ctx, width, true, true, Default::default(), None, false);
+    sidebar(ctx, height, 244., 0, true, 100, false, false);
+    activity(ctx, height, 244., 0, false);
+    strip(ctx, height - 34., true);
 }
 
-fn capsule(ctx: &CGContext, frame: NSRect, ink: u32, alpha: f64, stroke: f64) {
-    shape(ctx, frame, ink, alpha, stroke, false);
+pub(super) fn capsule(ctx: &CGContext, frame: NSRect, ink: u32, alpha: f64, stroke: f64) {
+    shape(ctx, frame, ink, alpha, stroke, false, 1.);
 }
 
 fn circle_layer(ctx: &CGContext, frame: NSRect, ink: u32, alpha: f64, stroke: f64) {
-    shape(ctx, frame, ink, alpha, stroke, true);
+    shape(ctx, frame, ink, alpha, stroke, true, 1.);
 }
 
 fn shadow(layer: &CALayer, ink: u32, alpha: f64, blur: f64) {
+    layer_shadow(layer, ink, alpha, blur, 2.);
+}
+pub(super) fn layer_shadow(layer: &CALayer, ink: u32, alpha: f64, blur: f64, y: f64) {
+    // CALayer.render(in:) interprets shadow geometry in backing pixels.
     let [r, g, b, a] = color(ink, alpha);
     let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a).CGColor();
     layer.setShadowColor(Some(&color));
     layer.setShadowOpacity(1.);
     layer.setShadowRadius(blur * 2.);
-    layer.setShadowOffset(NSSize::new(0., 4.));
+    layer.setShadowOffset(NSSize::new(0., y * 2.));
 }
 
-fn shape(ctx: &CGContext, frame: NSRect, ink: u32, alpha: f64, stroke: f64, circular: bool) {
+fn shape(
+    ctx: &CGContext,
+    frame: NSRect,
+    ink: u32,
+    alpha: f64,
+    stroke: f64,
+    circular: bool,
+    opacity: f32,
+) {
     let layer = CALayer::new();
     let [r, g, b, a] = color(ink, alpha);
     let c = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a).CGColor();
@@ -67,20 +80,35 @@ fn shape(ctx: &CGContext, frame: NSRect, ink: u32, alpha: f64, stroke: f64, circ
     } else if alpha == 0.92 {
         shadow(&layer, 0, 0.14 * 0.92, 7.);
     }
+    layer.setOpacity(opacity);
     render_layer(ctx, &layer, frame);
 }
 
-fn text(ctx: &CGContext, value: &str, points: f64, weight: f64, ink: u32, bounds: NSRect) {
+pub(super) fn text(
+    ctx: &CGContext,
+    value: &str,
+    points: f64,
+    weight: f64,
+    ink: u32,
+    bounds: NSRect,
+) {
     let font = NSFont::systemFontOfSize_weight(points, weight);
     label(ctx, value, &font, ink, bounds, 0., 1.);
 }
 
-fn mono(ctx: &CGContext, value: &str, points: f64, weight: f64, ink: u32, bounds: NSRect) {
+pub(super) fn mono(
+    ctx: &CGContext,
+    value: &str,
+    points: f64,
+    weight: f64,
+    ink: u32,
+    bounds: NSRect,
+) {
     let font = NSFont::monospacedSystemFontOfSize_weight(points, weight);
     label(ctx, value, &font, ink, bounds, 0., 1.);
 }
 
-fn mark(ctx: &CGContext, x: f64, y: f64, side: f64) {
+pub(super) fn mark(ctx: &CGContext, x: f64, y: f64, side: f64) {
     ctx.save();
     ctx.translate(x, y);
     ctx.scale(side / 40., side / 40.);
@@ -97,7 +125,7 @@ fn mark(ctx: &CGContext, x: f64, y: f64, side: f64) {
     ctx.restore();
 }
 
-fn badge_edges(ctx: &CGContext, frame: NSRect, alpha: f64, stroke: f64) {
+pub(super) fn badge_edges(ctx: &CGContext, frame: NSRect, alpha: f64, stroke: f64) {
     capsule(ctx, frame, EDGE, alpha, stroke);
     capsule(
         ctx,
@@ -137,48 +165,40 @@ fn bridge_symbol(ctx: &CGContext, name: &str, points: f64, weight: i32, ink: u32
     assert!(drew, "unable to render a live SwiftUI symbol at 2x");
 }
 
-fn top(ctx: &CGContext, w: f64) {
+pub(super) fn top(
+    ctx: &CGContext,
+    w: f64,
+    sidebar: bool,
+    show_brand: bool,
+    counts: workbench_core::session_index::Counts,
+    reading: Option<crate::app::meter::Reading>,
+    modal: bool,
+) {
     let (regular, semi) = unsafe { (NSFontWeightRegular, NSFontWeightSemibold) };
-    let left = if w >= 1020. {
+    let layout = super::artwork::Toolbar::new(w as f32, !show_brand, counts);
+    let left = f64::from(layout.sidebar);
+    if w >= 1020. {
         mark(ctx, 76., 10., 24.);
-        108.
-    } else {
-        76.
-    };
-    capsule(ctx, rect(left, 8.5, 27., 27.), ACCENT, 0.1, 0.);
+    }
+    if sidebar {
+        capsule(ctx, rect(left, 8.5, 27., 27.), ACCENT, 0.1, 0.);
+    }
     draw_symbol(
         ctx,
         "sidebar.leading",
         12.,
         semi,
-        ACCENT,
+        if sidebar { ACCENT } else { TEXT },
         rect(left + 6.5, 16., 14., 11.5),
         Mask::Shape,
     );
     let x = (w / 2. - 53.75) * 2.;
     let x = x.round() / 2.;
-    let badge = rect(x, 7., 107.5, 30.);
-    capsule(ctx, badge, BASE, 0.84, 0.);
-    mark(ctx, x + 12., 12., 20.);
-    let font = NSFont::systemFontOfSize_weight(13., semi);
-    label(
-        ctx,
-        "Nullwave",
-        &font,
-        TEXT,
-        rect(x + 40., 14., 55.5, 16.),
-        -0.2,
-        1.,
-    );
-    badge_edges(ctx, badge, 0.95, 0.9);
-    status(ctx, w);
-    let command_x = w - if w >= 1280. {
-        83.5
-    } else if w >= 1100. {
-        58.
-    } else {
-        54.
-    };
+    if show_brand {
+        brand(ctx, x);
+    }
+    status(ctx, w, &layout, counts.total, reading);
+    let command_x = f64::from(layout.command) + 6.5;
     #[cfg(feature = "swiftui-symbols")]
     bridge_symbol(ctx, "command", 12., 1, TEXT, command_x + 5.5, 22.);
     #[cfg(not(feature = "swiftui-symbols"))]
@@ -192,7 +212,11 @@ fn top(ctx: &CGContext, w: f64) {
         Mask::Shape,
     );
     if w >= 1280. {
-        keycap(ctx, "⌘K", w - 65.5, 13.5, false);
+        keycap(ctx, "⌘K", command_x + 18., 13.5, false);
+    }
+    ctx.save();
+    if modal {
+        ctx.set_alpha(0.4);
     }
     draw_symbol(
         ctx,
@@ -200,80 +224,100 @@ fn top(ctx: &CGContext, w: f64) {
         13.,
         regular,
         ACCENT,
-        rect(w - 29., 15.5, 13., 13.),
+        rect(f64::from(layout.more) + 5.5, 15.5, 13., 13.),
         Mask::Menu,
     );
+    ctx.restore();
 }
 
-fn status(ctx: &CGContext, w: f64) {
+pub(super) fn status(
+    ctx: &CGContext,
+    w: f64,
+    layout: &super::artwork::Toolbar,
+    count: usize,
+    reading: Option<crate::app::meter::Reading>,
+) {
+    let sessions = format!("{count} 会话");
+    let sample = reading.unwrap_or_default();
+    let cpu = format!("CPU {}", sample.cpu_text());
+    let mem = format!("MEM {}", sample.memory_text());
     let (regular, semi, bold) =
         unsafe { (NSFontWeightRegular, NSFontWeightSemibold, NSFontWeightBold) };
     let chart = w >= 1280.;
     let compact = w < 900.;
-    let width = if chart {
-        334.5
-    } else if compact {
-        82.5
-    } else {
-        199.
-    };
-    let spacing = if w >= 1100. { 7. } else { 3. };
-    let x = w - 33. - spacing * 2. - if chart { 50. } else { 24.5 } - width;
+    let width = f64::from(layout.status_width);
+    let x = f64::from(layout.status);
+    let extra = f64::from(layout.extra_digits);
     let bounds = rect(x, 7., width, 30.);
     capsule(ctx, bounds, BASE, 0.76, 0.);
-    let separator = |dx: f64| capsule(ctx, rect(x + dx, 14.5, 1., 15.), EDGE, 1., 0.);
+    let separator = |dx: f64| capsule(ctx, rect(x + extra + dx, 14.5, 1., 15.), EDGE, 1., 0.);
     if chart {
         mono(
             ctx,
-            "0 会话",
+            &sessions,
             11.,
             regular,
             MUTED,
-            rect(x + 9., 15., 35.5, 14.),
+            rect(x + 9., 15., 42. + extra, 14.),
         );
         mono(
             ctx,
-            "CPU —",
+            &cpu,
             11.,
             regular,
             MUTED,
-            rect(x + 59.5, 15., 34., 14.),
+            rect(x + extra + 59.5, 15., 70., 14.),
         );
         mono(
             ctx,
-            "MEM —",
+            &mem,
             11.,
             regular,
             MUTED,
-            rect(x + 174., 15., 34., 14.),
+            rect(x + extra + 174., 15., 70., 14.),
         );
+        for (index, &value) in sample.trend[..sample.length].iter().enumerate() {
+            let height = (value * 0.13).max(2.);
+            capsule(
+                ctx,
+                rect(
+                    x + extra + 121. + index as f64 * 2.,
+                    28.5 - height,
+                    1.2,
+                    height,
+                ),
+                ACCENT,
+                1.,
+                0.,
+            );
+        }
         for dx in [51.5, 166., 249.] {
             separator(dx);
         }
     } else if !compact {
         mono(
             ctx,
-            "0 会话",
+            &sessions,
             10.,
             regular,
             MUTED,
-            rect(x + 7., 15.5, 32.5, 13.),
+            rect(x + 7., 15.5, 37. + extra, 13.),
         );
         mono(
             ctx,
-            "CPU —",
+            &cpu,
             10.,
             regular,
             MUTED,
-            rect(x + 50.5, 9., 31., 13.),
+            rect(x + extra + 50.5, 9., 64., 13.),
         );
         mono(
             ctx,
-            "MEM —",
+            &mem,
             10.,
             regular,
             MUTED,
-            rect(x + 50.5, 22., 31., 13.),
+            rect(x + extra + 50.5, 22., 64., 13.),
         );
         for dx in [44.5, 117.5] {
             separator(dx);
@@ -303,17 +347,24 @@ fn status(ctx: &CGContext, w: f64) {
         draw();
         mono(
             ctx,
-            "—",
+            &crate::app::meter::Reading::rate(
+                if name == "arrow.up" {
+                    sample.upload
+                } else {
+                    sample.download
+                },
+                true,
+            ),
             10.,
             if compact { regular } else { semi },
             ink,
-            rect(network + 11.5, y, 6.5, 13.),
+            rect(network + 11.5, y, 56., 13.),
         );
     }
     badge_edges(ctx, bounds, 0.85, 0.85);
 }
 
-fn strip(ctx: &CGContext, y: f64) {
+pub(super) fn strip(ctx: &CGContext, y: f64, empty: bool) {
     ctx.save();
     ctx.translate(0., y);
     let (regular, medium) = unsafe { (NSFontWeightRegular, NSFontWeightMedium) };
@@ -330,27 +381,59 @@ fn strip(ctx: &CGContext, y: f64) {
     keycap(ctx, "⇧⌘J", 85., 8.5, false);
     fill_color(ctx, EDGE);
     ctx.fill_rect(box_at(127., 9.5, 1., 15.));
-    mono(
-        ctx,
-        "未打开项目",
-        10.,
-        regular,
-        MUTED,
-        rect(138., 10.5, 50., 13.),
-    );
+    if empty {
+        mono(
+            ctx,
+            "未打开项目",
+            10.,
+            regular,
+            MUTED,
+            rect(138., 10.5, 50., 13.),
+        );
+    }
     ctx.restore();
 }
 
-fn native_field(ctx: &CGContext, bounds: NSRect, placeholder: bool) {
+pub(super) fn configure_field(
+    field: &objc2_app_kit::NSTextField,
+    hint: Option<(&str, f64)>,
+    disabled: bool,
+) {
+    let placeholder = hint.is_some();
+    field.setEnabled(!disabled);
+    field.setBordered(false);
+    field.setBezeled(false);
+    field.setDrawsBackground(false);
+    let [r, g, b, a] = color(if placeholder { MUTED } else { ACCENT }, 1.);
+    field.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        r, g, b, a,
+    )));
+    if let Some((text, points)) = hint {
+        field.setFont(Some(&NSFont::systemFontOfSize(points)));
+        field.setPlaceholderString(Some(&NSString::from_str(text)));
+    } else {
+        field.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(
+            10.5,
+            unsafe { NSFontWeightMedium },
+        )));
+        field.setStringValue(&NSString::from_str("Aa 100%"));
+    }
+}
+fn native_field(ctx: &CGContext, bounds: NSRect, placeholder: bool, disabled: bool) {
+    field(
+        ctx,
+        bounds,
+        placeholder.then_some(("筛选项目或会话", 11.5)),
+        disabled,
+    );
+}
+pub(super) fn field(ctx: &CGContext, bounds: NSRect, hint: Option<(&str, f64)>, disabled: bool) {
     use objc2::{MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
-        NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-        NSApplicationActivationPolicy, NSBackingStoreType, NSColorSpace, NSTextField, NSView,
-        NSWindow, NSWindowStyleMask,
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
+        NSColorSpace, NSTextField, NSView, NSWindow, NSWindowStyleMask,
     };
     let mtm = MainThreadMarker::new().expect("AppKit requires main thread");
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
     let frame = NSRect::new(NSPoint::new(0., 0.), bounds.size);
     // SAFETY: create an offscreen, buffered, borderless test window owned by Rust.
     let window = unsafe {
@@ -375,23 +458,7 @@ fn native_field(ctx: &CGContext, bounds: NSRect, placeholder: bool) {
     host.setWantsLayer(true);
     window.setContentView(Some(&host));
     let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), frame);
-    field.setBordered(false);
-    field.setBezeled(false);
-    field.setDrawsBackground(false);
-    let [r, g, b, a] = color(if placeholder { MUTED } else { ACCENT }, 1.);
-    field.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        r, g, b, a,
-    )));
-    if placeholder {
-        field.setFont(Some(&NSFont::systemFontOfSize(11.5)));
-        field.setPlaceholderString(Some(&NSString::from_str("筛选项目或会话")));
-    } else {
-        field.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(
-            10.5,
-            unsafe { NSFontWeightMedium },
-        )));
-        field.setStringValue(&NSString::from_str("Aa 100%"));
-    }
+    configure_field(&field, hint, disabled);
     host.addSubview(&field);
     host.layoutSubtreeIfNeeded();
     host.displayIfNeeded();
@@ -407,7 +474,16 @@ fn native_field(ctx: &CGContext, bounds: NSRect, placeholder: bool) {
     ctx.restore();
 }
 
-fn sidebar(ctx: &CGContext, h: f64) {
+pub(super) fn sidebar(
+    ctx: &CGContext,
+    h: f64,
+    w: f64,
+    projects: usize,
+    hint: bool,
+    scale: u16,
+    modal: bool,
+    live_fields: bool,
+) {
     let (regular, medium, semi) = unsafe {
         (
             NSFontWeightRegular,
@@ -416,12 +492,20 @@ fn sidebar(ctx: &CGContext, h: f64) {
         )
     };
     let compact = h - 78. < 550.;
-    insights(ctx, compact);
+    let shift = w - 244.;
+    let opacity = if modal { 0.5 } else { 1. };
+    let off = ((w - 20.).min(280.) + 8.) / 4.;
+    for (i, delta) in [58. - off, off - 58., 0.].into_iter().enumerate() {
+        ctx.save();
+        ctx.translate(shift / 2. + delta, 0.);
+        draw_insights(ctx, compact, Some(i), opacity);
+        ctx.restore();
+    }
     ctx.save();
     if compact {
         ctx.translate(0., -43.);
     }
-    activity(ctx);
+
     draw_symbol(
         ctx,
         "square.stack.3d.up",
@@ -432,7 +516,16 @@ fn sidebar(ctx: &CGContext, h: f64) {
         Mask::Image,
     );
     text(ctx, "项目索引", 13., semi, TEXT, rect(35., 269., 52., 16.));
-    mono(ctx, "0", 10., regular, MUTED, rect(95., 270.5, 6.5, 13.));
+    mono(
+        ctx,
+        &projects.to_string(),
+        10.,
+        regular,
+        MUTED,
+        rect(95., 270.5, 28., 13.),
+    );
+    ctx.save();
+    ctx.translate(shift, 0.);
     #[cfg(feature = "swiftui-symbols")]
     bridge_symbol(ctx, "folder.badge.plus", 14., 0, MUTED, 219.5, 277.);
     #[cfg(not(feature = "swiftui-symbols"))]
@@ -445,7 +538,8 @@ fn sidebar(ctx: &CGContext, h: f64) {
         rect(210.5, 269.5, 20., 15.),
         Mask::Glyph,
     );
-    rounded(ctx, rect(10., 297., 224., 28.), 5., BASE, 0.86, false);
+    ctx.restore();
+    rounded(ctx, rect(10., 297., w - 20., 28.), 5., BASE, 0.86, false);
     draw_symbol(
         ctx,
         "line.3.horizontal.decrease",
@@ -455,7 +549,9 @@ fn sidebar(ctx: &CGContext, h: f64) {
         rect(20.5, 307.5, 11., 6.5),
         Mask::Image,
     );
-    native_field(ctx, rect(38., 304.5, 189., 13.), true);
+    if hint && !live_fields {
+        native_field(ctx, rect(38., 304.5, w - 55., 13.), true, modal);
+    }
     let layer = CALayer::new();
     layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
     layer.setCornerRadius(5.);
@@ -464,20 +560,22 @@ fn sidebar(ctx: &CGContext, h: f64) {
     layer.setBorderColor(Some(
         &NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a).CGColor(),
     ));
-    render_layer(ctx, &layer, rect(10., 297., 224., 28.));
-    text(
-        ctx,
-        "尚未打开项目",
-        12.,
-        regular,
-        MUTED,
-        rect(16., 347., 72., 15.),
-    );
+    render_layer(ctx, &layer, rect(10., 297., w - 20., 28.));
+    if projects == 0 {
+        text(
+            ctx,
+            "尚未打开项目",
+            12.,
+            regular,
+            MUTED,
+            rect(16., 347., 72., 15.),
+        );
+    }
     ctx.restore();
     ctx.save();
     ctx.translate(0., h - 114.);
     fill_color(ctx, EDGE);
-    ctx.fill_rect(box_at(0., 0., 244., 1.));
+    ctx.fill_rect(box_at(0., 0., w, 1.));
     draw_symbol(
         ctx,
         "chevron.left",
@@ -496,8 +594,22 @@ fn sidebar(ctx: &CGContext, h: f64) {
         rect(48., 11.5, 5., 9.),
         Mask::Shape,
     );
-    native_field(ctx, rect(183., 9.5, 50., 13.), false);
-    for (x, ink, mid, icon, frame, title) in [
+    if !live_fields && scale == 100 {
+        native_field(ctx, rect(w - 61., 9.5, 50., 13.), false, modal);
+    } else if !live_fields {
+        mono(
+            ctx,
+            &format!("Aa {scale}%"),
+            10.5,
+            medium,
+            ACCENT,
+            rect(w - 59., 9.5, 51., 13.),
+        );
+    }
+    if modal {
+        ctx.set_alpha(0.5);
+    }
+    for (mut x, ink, mid, icon, mut frame, title) in [
         (
             9.,
             AMBER,
@@ -515,17 +627,30 @@ fn sidebar(ctx: &CGContext, h: f64) {
             "归档项目",
         ),
     ] {
-        let bounds = rect(x, 31., 109.5, 40.);
+        if x > 10. {
+            x += shift / 2.;
+            frame.origin.x += shift / 2.;
+        }
+        frame.origin.x += shift / 4.;
+        let bounds = rect(x, 31., (w - 25.) / 2., 40.);
         gradient(
             ctx,
             bounds,
             [color(ink, 0.085), mid, color(RAISED, 1.)],
             (0., 0.),
             (1.1136119978661307, 0.14860233911601595),
+            opacity,
         );
         draw_symbol(ctx, icon, 11., semi, ink, frame, Mask::Image);
-        text(ctx, title, 11., semi, TEXT, rect(x + 42.5, 44., 44., 14.));
-        capsule(ctx, bounds, ink, 0.25, 0.8);
+        text(
+            ctx,
+            title,
+            11.,
+            semi,
+            TEXT,
+            rect(x + 42.5 + shift / 4., 44., 44., 14.),
+        );
+        shape(ctx, bounds, ink, 0.25, 0.8, false, opacity);
     }
     ctx.restore();
 }
@@ -533,11 +658,14 @@ fn sidebar(ctx: &CGContext, h: f64) {
 // SwiftUI weights the interpolation by the endpoint opacities. Sample the
 // platform's opaque color ramp in floating point, then convert its coordinates
 // to the corresponding positions on the translucent ramp.
-fn set_gradient(layer: &CAGradientLayer, stops: &[[f64; 4]]) {
+pub(super) fn set_gradient(layer: &CAGradientLayer, stops: &[[f64; 4]]) {
     use core_graphics::{
         base::kCGImageAlphaPremultipliedLast, color_space::kCGColorSpaceExtendedSRGB,
     };
-    const COUNT: usize = 4094;
+    // The analytical mapping below already accounts for premultiplied
+    // interpolation. More than 32 subdivisions per segment adds thousands
+    // of Objective-C objects per button for changes below one sRGB level.
+    const COUNT: usize = 32;
     const FLOAT_COMPONENTS: u32 = 1 << 8;
     let space = CGColorSpace::create_with_name(unsafe { kCGColorSpaceExtendedSRGB }).unwrap();
     let mut colors = Vec::new();
@@ -607,6 +735,7 @@ fn gradient<const N: usize>(
     stops: [[f64; 4]; N],
     start: (f64, f64),
     end: (f64, f64),
+    opacity: f32,
 ) {
     let layer = CAGradientLayer::new();
     set_gradient(&layer, &stops);
@@ -632,18 +761,60 @@ fn gradient<const N: usize>(
         } else {
             shadow(&parent, 0, 0.14, 7.);
         }
+        parent.setOpacity(opacity);
         render_layer(ctx, &parent, bounds);
     } else {
+        layer.setOpacity(opacity);
         render_layer(ctx, &layer, bounds);
     }
 }
 
-fn activity(ctx: &CGContext) {
+#[derive(Debug, Copy, Clone)]
+pub(super) struct ExecutionSignal {
+    pub track: NSRect,
+    pub wave: NSRect,
+    pub beam_width: f64,
+}
+impl ExecutionSignal {
+    pub fn new(sidebar: f64, height: f64) -> Self {
+        let y = if height - 78. < 550. { 170. } else { 213. };
+        // Sidebar inset 12, counter 30, gap 10, waveform padding 8.
+        let width = (sidebar - 64.).max(34.);
+        let track = rect(52., y, width, 34.);
+        let wave = rect(60., y, width - 16., 34.);
+        let beam_width = (wave.size.width * 0.30).max(48.).min(wave.size.width);
+        Self {
+            track,
+            wave,
+            beam_width,
+        }
+    }
+}
+pub(super) fn activity(ctx: &CGContext, height: f64, width: f64, running: usize, animating: bool) {
+    let signal = ExecutionSignal::new(width, height);
+    ctx.save();
+    ctx.translate(0., signal.wave.origin.y - 213.);
     let dot = rect(12.5, 215.5, 29., 29.);
-    circle_layer(ctx, dot, RAISED, 1., 0.);
-    circle_layer(ctx, dot, EDGE, 1., 1.1);
-    circle_layer(ctx, rect(25., 228., 4., 4.), MUTED, 1., 0.);
-    let track = rect(52., 213., 180., 34.);
+    let active = running > 0;
+    if active {
+        circle_layer(ctx, dot, ACCENT, 0.13, 0.);
+        circle_layer(ctx, dot, ACCENT, 0.66, 1.1);
+        mono(
+            ctx,
+            &format!("{:02}", running.min(99)),
+            8.,
+            unsafe { NSFontWeightBold },
+            ACCENT,
+            rect(22., 225., 13., 11.),
+        );
+    } else {
+        circle_layer(ctx, dot, RAISED, 1., 0.);
+        circle_layer(ctx, dot, EDGE, 1., 1.1);
+        circle_layer(ctx, rect(25., 228., 4., 4.), MUTED, 1., 0.);
+    }
+    let track_width = signal.track.size.width;
+    let signal_width = signal.wave.size.width;
+    let track = rect(52., 213., track_width, 34.);
     let mid = [
         0.061185650527477264,
         0.07277859002351761,
@@ -662,41 +833,101 @@ fn activity(ctx: &CGContext) {
         ],
         (0.5, 0.),
         (0.5, 1.),
+        1.,
     );
     capsule(ctx, track, EDGE, 0.92, 1.);
-    capsule(ctx, rect(65., 214., 154., 1.), WHITE, 0.01625, 0.);
+    capsule(
+        ctx,
+        rect(65., 214., track_width - 26., 0.8),
+        WHITE,
+        0.01625,
+        0.,
+    );
+    let scale = ctx.get_ctm().a.abs();
+    let pixels = (signal_width * scale).round();
+    let height = (34. * scale).round();
     let bars = CGContext::create_bitmap_context(
         None,
-        328,
-        68,
+        pixels as usize,
+        height as usize,
         8,
         0,
         &CGColorSpace::create_device_rgb(),
         core_graphics::base::kCGImageAlphaPremultipliedLast,
     );
-    let spacing = 328. / 28.;
-    let [r, g, b, _] = color(MUTED, 1.);
+    let spacing = pixels / 28.;
+    let [r, g, b, _] = color(if active { ACCENT } else { MUTED }, 1.);
     let muted = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.)
         .colorUsingColorSpace(&objc2_app_kit::NSColorSpace::deviceRGBColorSpace())
         .unwrap();
     let w = spacing * 0.43;
     for i in 0..28 {
-        let h = 68. * if i % 4 == 0 { 0.10 } else { 0.065 };
+        let position = (i as f64 + 0.5) / 28.;
+        let envelope = ((position + 0.08) * PI).sin().max(0.).powf(0.45);
+        let h = height
+            * if active {
+                0.10 + envelope * 0.7
+            } else if i % 4 == 0 {
+                0.10
+            } else {
+                0.065
+            };
         let x = spacing * (i as f64 + 0.5) - w / 2.;
         bars.set_rgb_fill_color(
             muted.redComponent(),
             muted.greenComponent(),
             muted.blueComponent(),
-            if i % 4 == 0 { 0.46 } else { 0.22 },
+            if active {
+                if i % 3 == 0 { 0.96 } else { 0.82 }
+            } else if i % 4 == 0 {
+                0.46
+            } else {
+                0.22
+            },
         );
-        bars.add_path(&round_path(box_at(x, 34. - h / 2., w, h), w));
+        let bright = active && matches!(i, 2 | 11 | 16 | 25);
+        if bright {
+            bars.save();
+            bars.set_shadow_with_color(
+                CGSize::new(0., 0.),
+                9.,
+                &core_graphics::color::CGColor::rgb(r, g, b, 0.58),
+            );
+        }
+        bars.add_path(&round_path(box_at(x, (height - h) / 2., w, h), w));
         bars.fill_path();
+        if bright {
+            bars.restore();
+        }
     }
-    shadowed_image(ctx, rect(60., 213., 164., 34.), 0, 0.14, 7., |ctx| {
-        ctx.translate(60., 247.);
-        ctx.scale(1., -1.);
-        ctx.draw_image(box_at(0., 0., 164., 34.), &bars.create_image().unwrap());
-    });
+    shadowed_image(
+        ctx,
+        rect(60., 213., signal_width, 34.),
+        if animating { ACCENT } else { 0 },
+        if animating { 0.21 } else { 0.14 },
+        7.,
+        1.,
+        |ctx| {
+            ctx.translate(60., 247.);
+            ctx.scale(1., -1.);
+            ctx.draw_image(
+                box_at(0., 0., signal_width, 34.),
+                &bars.create_image().unwrap(),
+            );
+        },
+    );
+    ctx.restore();
+}
+#[test]
+fn signal_and_beam_align_across_sidebar_widths() {
+    for (width, wave, beam) in [(176., 96., 48.), (244., 164., 49.2), (540., 460., 138.)] {
+        for (height, y) in [(627., 170.), (628., 213.), (824., 213.)] {
+            let s = ExecutionSignal::new(width, height);
+            assert_eq!(s.track, rect(52., y, width - 64., 34.));
+            assert_eq!(s.wave, rect(60., y, wave, 34.));
+            assert!((s.beam_width - beam).abs() < 1e-6);
+        }
+    }
 }
 
 fn shadowed_image(
@@ -705,8 +936,33 @@ fn shadowed_image(
     ink: u32,
     alpha: f64,
     blur: f64,
+    opacity: f32,
     draw: impl FnOnce(&CGContext),
 ) {
+    let layer = content_layer(bounds, draw);
+    layer_shadow(&layer, ink, alpha, blur, 2.);
+    layer.setOpacity(opacity);
+    render_layer(ctx, &layer, bounds);
+}
+
+// Render each independently shadowed group on a transparent backing store.
+// Keep text and native image masks in their own groups as in AppKit.
+pub(super) fn shadow_content(
+    ctx: &CGContext,
+    bounds: NSRect,
+    ink: u32,
+    alpha: f64,
+    blur: f64,
+    y: f64,
+    draw: impl FnOnce(&CGContext),
+) {
+    let layer = content_layer(bounds, draw);
+    if alpha > 0. {
+        layer_shadow(&layer, ink, alpha, blur, y);
+    }
+    render_layer(ctx, &layer, bounds);
+}
+fn content_layer(bounds: NSRect, draw: impl FnOnce(&CGContext)) -> Retained<CALayer> {
     let (w, h) = (bounds.size.width, bounds.size.height);
     let mut bitmap = CGContext::create_bitmap_context(
         None,
@@ -732,11 +988,10 @@ fn shadowed_image(
     let image = bitmap.create_image().unwrap();
     // SAFETY: layer contents accept a retained CGImage.
     unsafe { layer.setContents(Some(&*image.as_ptr().cast())) };
-    shadow(&layer, ink, alpha, blur);
-    render_layer(ctx, &layer, bounds);
+    layer
 }
 
-fn insights(ctx: &CGContext, compact: bool) {
+pub(super) fn draw_insights(ctx: &CGContext, compact: bool, only: Option<usize>, opacity: f32) {
     let (medium, semi) = unsafe { (NSFontWeightMedium, NSFontWeightSemibold) };
     let d = if compact { 50. } else { 64. };
     let centers = if compact {
@@ -762,7 +1017,7 @@ fn insights(ctx: &CGContext, compact: bool) {
     } else {
         [92.5, 91., 166.]
     };
-    // OneSidebar currently labels both non-overview circles with the same text.
+    // The lower red insight follows the compact sidebar's usage label.
     for (i, (x, ink, mid, symbol, title)) in [
         (
             64.,
@@ -789,6 +1044,9 @@ fn insights(ctx: &CGContext, compact: bool) {
     .into_iter()
     .enumerate()
     {
+        if only.is_some_and(|index| index != i) {
+            continue;
+        }
         let y = centers[i];
         let circle = |inset: f64| {
             rect(
@@ -810,17 +1068,18 @@ fn insights(ctx: &CGContext, compact: bool) {
             ],
             (0., 0.),
             (1., 1.),
+            opacity,
         );
-        circle_layer(ctx, circle(5.), ink, 0.34, 1.);
-        shadowed_image(ctx, circle(0.), ink, 0.06, 4., |ctx| {
+        shape(ctx, circle(5.), ink, 0.34, 1., true, opacity);
+        shadowed_image(ctx, circle(0.), ink, 0.06, 4., opacity, |ctx| {
             ring(ctx, x, y, d, ink)
         });
-        circle_layer(ctx, circle(2.), WHITE, 0.0312, 0.6);
+        shape(ctx, circle(2.), WHITE, 0.0312, 0.6, true, opacity);
         let mut frame = symbols[i];
         if compact || i > 0 {
             frame.origin.y += 0.5;
         }
-        shadowed_image(ctx, frame, ink, 0.06, 4., |ctx| {
+        shadowed_image(ctx, frame, ink, 0.06, 4., opacity, |ctx| {
             let points = if compact { 12. } else { 15. };
             #[cfg(feature = "swiftui-symbols")]
             if i < 2 {
@@ -839,7 +1098,7 @@ fn insights(ctx: &CGContext, compact: bool) {
         });
         let font = if compact { 10. } else { 12. };
         let frame = rect(x - font, labels[i], font * 2., font + 3.);
-        shadowed_image(ctx, frame, ink, 0.06, 4., |ctx| {
+        shadowed_image(ctx, frame, ink, 0.06, 4., opacity, |ctx| {
             text(ctx, title, font, semi, TEXT, frame)
         });
     }
@@ -885,7 +1144,7 @@ fn ring(ctx: &CGContext, x: f64, y: f64, d: f64, ink: u32) {
     render_layer(ctx, &layer, rect(x - d / 2., y - d / 2., d, d));
     ctx.restore();
 }
-fn round_path(bounds: CGRect, radius: f64) -> core_graphics::path::CGPath {
+pub(super) fn round_path(bounds: CGRect, radius: f64) -> core_graphics::path::CGPath {
     use core_graphics::{geometry::CGAffineTransform, path::CGPath};
     unsafe extern "C" {
         fn CGPathCreateWithRoundedRect(
@@ -899,4 +1158,22 @@ fn round_path(bounds: CGRect, radius: f64) -> core_graphics::path::CGPath {
     let path = unsafe { CGPathCreateWithRoundedRect(bounds, radius, radius, std::ptr::null()) };
     assert!(!path.is_null());
     unsafe { CGPath::from_ptr(path) }
+}
+
+pub(super) fn brand(ctx: &CGContext, x: f64) {
+    let semi = unsafe { NSFontWeightSemibold };
+    let badge = rect(x, 7., 107.5, 30.);
+    capsule(ctx, badge, BASE, 0.84, 0.);
+    mark(ctx, x + 12., 12., 20.);
+    let font = NSFont::systemFontOfSize_weight(13., semi);
+    label(
+        ctx,
+        "Nullwave",
+        &font,
+        TEXT,
+        rect(x + 40., 14., 55.5, 16.),
+        -0.2,
+        1.,
+    );
+    badge_edges(ctx, badge, 0.95, 0.9);
 }

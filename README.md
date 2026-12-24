@@ -58,15 +58,13 @@ Nullwave 是 macOS 本地开发工作台。左列按项目组织已打开的会�
 
 ## 实现
 
-SwiftUI 和 AppKit 绘制桌面窗口。每个交互终端持有一个 macOS PTY，通过随包的 `pty-session` 建立控制终端，将输入输出和窗口尺寸直接传给本地 CLI。终端画面由随包的 xterm.js 在 WKWebView 内解析、着色和绘制，包含中文输入、光标移动、滚动和全屏 TUI。xterm.js 的 MIT 许可附于 `mac/Resources/Terminal/LICENSE-xterm.txt`。
+桌面窗口、项目索引、会话列表、文件浏览器、编辑器、弹层和终端由 Rust + GPUI 绘制与协调。每个交互终端在后台线程持有一个 macOS PTY，使用 `vt100` 解析控制序列，输入、滚动和窗口尺寸通过有界通道传给本地 CLI。终端进程退出、输入过快或输出异常都会回收 PTY，不阻塞界面线程。
 
-Rust 核心负责 Codex 定位、Agent 扫描与版本探测、Git 操作、文件搜索和用量聚合。Agent 页面先由 Rust 快速返回路径，再由 Rust 在受限进程组中并发探测版本，单个 CLI 超时或输出过大不会拖住其他工具。原生 Codex 模式通过 `codex app-server --stdio` 协议管理会话、审批和实时通知。工作台和终端使用本机已安装的 CLI 及其账号配置。在 **设置 → Agents** 可查看工具路径。自定义安装可设置 `WORKBENCH_CODEX_BIN`、`WORKBENCH_CLAUDE_BIN`、`WORKBENCH_KIMI_BIN`、`WORKBENCH_GROK_BIN`、`WORKBENCH_ANTIGRAVITY_BIN` 或 `WORKBENCH_SHELL_BIN` 指向可执行文件。
+Rust 核心与 GPUI 应用共同负责 Codex 定位、Agent 扫描与版本探测、Git 操作、文件搜索、Markdown 解析、会话历史、终端计数和协作任务。Agent 页面先快速返回受控路径，再在后台探测版本。原生 Codex 模式通过 `codex app-server --stdio` 管理会话、审批、流式消息和用量。工作台使用本机已安装的 CLI 及其账号配置。在 **设置 → Agents** 可查看工具路径。自定义安装可设置 `WORKBENCH_CODEX_BIN`、`WORKBENCH_CLAUDE_BIN`、`WORKBENCH_KIMI_BIN`、`WORKBENCH_GROK_BIN`、`WORKBENCH_ANTIGRAVITY_BIN` 或 `WORKBENCH_SHELL_BIN` 指向可执行文件。
 
-会话界面通过 `mac/WorkbenchCore.h` 直接调用 Rust 静态库。Rust 负责 Markdown 分块、表格解析、流式追加的重解析起点、Token 估算和终端计数时的控制序列过滤。调用只借用本次输入的 UTF-8 字节，逐行交付表格，无需为每段输出启动进程。SwiftUI 负责可见行的排版、文字选择和滚动。可用 `tests/run-macos-tests.sh markdown-parser --benchmark-stream` 测试解析，用 `tests/run-macos-tests.sh markdown-first-frame` 检查长会话首屏。
+项目扫描、Git 状态、文件搜索、历史读取和协作数据库查询全部在后台执行。结果发布前会校验项目和请求标识，切换项目或文件时会取消过期工作。路径使用规范化和相对路径校验，Git 子进程通过独立参数、受控环境和有界输出运行。工作区状态以原有 JSON 格式保存，保留项目顺序、标签、草稿和恢复设置。
 
-恢复工作区时，工作台先还原终端标签、顺序和会话标识。选中标签、打开分屏或向终端提交任务时才启动对应进程。切换项目不会停止已启动的任务。每个打开的项目仍保留原生 Codex 历史连接。
-
-侧栏通过 Rust 增量读取会话记录，核对 Git 已登记的工作树。每份记录首次最多读取末尾 256 MiB，跳过超过 1 MiB 的行，最多保留 256 个不同的目录线索。文件名搜索返回排名最高的 100 个结果。内容搜索最多返回 200 行，每行保留匹配位置附近最多 16 KiB 的文字，点击结果仍可跳到源文件对应行。
+`workbench-core` 仍提供静态库接口，供旧版 Swift 客户端或其他本地工具复用 Markdown、终端统计和搜索能力。默认构建脚本生成 Rust/GPUI 应用。需要回退到旧 SwiftUI 客户端时，可运行 `./script/build_and_run.sh --swift --build`。
 
 ## 构建
 

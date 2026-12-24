@@ -1,0 +1,9 @@
+// 工作区名称
+pub fn title(name: &str) -> String {
+    let version = 2;
+    format!("{} v{}", name, version)
+}
+
+fn main() {
+    println!("{}", title("Nullwave"));
+}

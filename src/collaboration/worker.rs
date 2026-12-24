@@ -94,7 +94,9 @@ fn write_response(output: &mut impl Write, response: &Response) -> io::Result<()
     output.flush()
 }
 
-fn handle_request(store: &mut CollaborationStore, request: Request) -> Response {
+/// In-process entry point for trusted desktop clients. Uses the same schema,
+/// capability checks and idempotency records as the JSON-lines worker.
+pub fn handle_request(store: &mut CollaborationStore, request: Request) -> Response {
     let request_id = request.request_id.clone();
     if let Err(error) = protocol::validate_request(&request) {
         return Response::failure(request_id, error);
@@ -104,7 +106,7 @@ fn handle_request(store: &mut CollaborationStore, request: Request) -> Response 
             return response;
         }
     }
-    let result = dispatch(store, &request);
+    let result = dispatch(store, &request, None);
     let response = match result {
         Ok(value) => Response::success(&request.request_id, value),
         Err(error) => Response::failure(&request.request_id, map_error(error)),
@@ -115,7 +117,71 @@ fn handle_request(store: &mut CollaborationStore, request: Request) -> Response 
     response
 }
 
-fn dispatch(store: &mut CollaborationStore, request: &Request) -> StoreResult<Value> {
+/// Submit a private-channel approval from the embedded desktop. Keep the signing
+/// key out of the process environment and reuse external.event scope and replay checks.
+pub fn submit_wechat_approval(
+    store: &mut CollaborationStore,
+    workspace: &str,
+    approval_id: &str,
+    action: &str,
+    content: &str,
+    subject: &str,
+    nonce: &str,
+    secret: &[u8],
+) -> StoreResult<Value> {
+    let approval = store.approval(workspace, approval_id)?;
+    if approval["status"] != "pending" || !matches!(action, "approve" | "reject" | "information") {
+        return Err(StoreError::Invalid(
+            "approval is no longer pending or action is invalid".into(),
+        ));
+    }
+    let task_id = required_string(&approval, "taskId")?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let mut payload = json!({"source":"wechat","nonce":nonce,"action":action,"content":content,
+        "taskId":task_id,"runId":approval["runId"],"approvalId":approval_id});
+    let scopes = [json!("approval")];
+    let canonical = canonical_external_payload(
+        &payload,
+        workspace,
+        "wechat",
+        action,
+        Some(task_id),
+        subject,
+        now,
+        now + 300,
+        &scopes,
+    )?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret)
+        .map_err(|_| StoreError::Invalid("external authorization secret is invalid".into()))?;
+    mac.update(canonical.as_bytes());
+    let signature = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    payload["authorization"] = json!({"subject":subject,"source":"wechat","scopes":scopes,"issuedAt":now,
+        "expiresAt":now+300,"taskId":task_id,"signature":signature,"proof":"keychain-ticket"});
+    let request = Request {
+        schema_version: SCHEMA_VERSION,
+        request_id: format!("wechat-{nonce}"),
+        operation: "external.event".into(),
+        workspace_id: Some(workspace.into()),
+        project_path: None,
+        payload,
+    };
+    protocol::validate_request(&request).map_err(|e| StoreError::Invalid(e.message))?;
+    dispatch(store, &request, Some(secret))
+}
+
+fn dispatch(
+    store: &mut CollaborationStore,
+    request: &Request,
+    desktop_secret: Option<&[u8]>,
+) -> StoreResult<Value> {
     let caller = actor(&request.payload);
     let agent_call = caller != "user" && caller != "system";
     if agent_call {
@@ -345,8 +411,13 @@ fn dispatch(store: &mut CollaborationStore, request: &Request) -> StoreResult<Va
             };
             let role = value_str(&request.payload, "role").unwrap_or(template.role.as_str());
             let name = value_str(&request.payload, "name").unwrap_or(template.name.as_str());
-            let capability =
-                value_str(&request.payload, "capability").unwrap_or(template.capability.as_str());
+            // A delegated invite already uses capability for the plugin grant.
+            let capability = if agent_call {
+                value_str(&request.payload, "agentCapability")
+            } else {
+                value_str(&request.payload, "capability")
+            }
+            .unwrap_or(template.capability.as_str());
             let agent = if let Some(task_id) = value_str(&request.payload, "taskId") {
                 let agent = store.create_task_agent(
                     &workspace_id,
@@ -2138,6 +2209,7 @@ fn dispatch(store: &mut CollaborationStore, request: &Request) -> StoreResult<Va
                 source,
                 action,
                 task_id,
+                desktop_secret,
             )?;
             store.consume_external_nonce(&workspace_id, source, nonce, &request.request_id)?;
             if let Some(approval_id) = value_str(&request.payload, "approvalId") {
@@ -3216,6 +3288,7 @@ fn validate_external_authorization(
     source: &str,
     action: &str,
     task_id: Option<&str>,
+    desktop_secret: Option<&[u8]>,
 ) -> StoreResult<()> {
     let authorization = payload
         .get("authorization")
@@ -3277,9 +3350,16 @@ fn validate_external_authorization(
             ));
         }
     }
-    let secret = std::env::var("NULLWAVE_COLLABORATION_WEBHOOK_SECRET").map_err(|_| {
-        StoreError::Invalid("external authorization secret is not configured".into())
-    })?;
+    let from_environment;
+    let secret = if let Some(secret) = desktop_secret {
+        secret
+    } else {
+        from_environment =
+            std::env::var("NULLWAVE_COLLABORATION_WEBHOOK_SECRET").map_err(|_| {
+                StoreError::Invalid("external authorization secret is not configured".into())
+            })?;
+        from_environment.as_bytes()
+    };
     if secret.len() < 32 || secret.len() > 4096 {
         return Err(StoreError::Invalid(
             "external authorization secret has an invalid length".into(),
@@ -3303,7 +3383,7 @@ fn validate_external_authorization(
         decoded[index] = u8::from_str_radix(text, 16)
             .map_err(|_| StoreError::Invalid("authorization signature is invalid".into()))?;
     }
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret)
         .map_err(|_| StoreError::Invalid("external authorization secret is invalid".into()))?;
     mac.update(canonical.as_bytes());
     mac.verify_slice(&decoded).map_err(|_| {
@@ -5366,6 +5446,56 @@ mod tests {
         );
         assert!(store.list_agents(&workspace_id).unwrap().is_empty());
         assert_eq!(store.list_agent_templates(&workspace_id).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn desktop_wechat_approvals_are_project_scoped_and_single_use() {
+        let mut store = CollaborationStore::in_memory().unwrap();
+        let ws = store.ensure_workspace("/tmp/desktop-wechat", None).unwrap();
+        let task = store
+            .create_task(TaskCreateInput {
+                workspace_id: ws.clone(),
+                parent_id: None,
+                title: "测试".into(),
+                objective: "确认授权".into(),
+                kind: TaskKind::Exploration,
+                owner_agent_id: None,
+                success_conditions: vec![],
+                required_artifacts: vec![],
+                risk_level: "normal".into(),
+                auto_complete_allowed: false,
+                workspace_mode: "shared_write".into(),
+                worktree_enabled: false,
+                actor_id: "user".into(),
+            })
+            .unwrap();
+        let secret = [42; 48];
+        for (i, action) in ["approve", "reject"].iter().enumerate() {
+            let item = store
+                .create_approval(
+                    &ws,
+                    Some(&task.id),
+                    None,
+                    ApprovalKind::Network,
+                    "网络",
+                    "访问",
+                    "agent",
+                )
+                .unwrap();
+            let send = |s: &mut CollaborationStore, workspace: &str, nonce: &str| {
+                submit_wechat_approval(s, workspace, &item.id, action, "", "user", nonce, &secret)
+            };
+            assert!(send(&mut store, "other", "invalid").is_err());
+            if i > 0 {
+                assert!(send(&mut store, &ws, "first").is_err())
+            }
+            send(&mut store, &ws, if i == 0 { "first" } else { "second" }).unwrap();
+            assert!(send(&mut store, &ws, "duplicate").is_err());
+            assert_eq!(
+                store.approval(&ws, &item.id).unwrap()["resolvedBy"],
+                "external:wechat:user"
+            );
+        }
     }
 
     #[test]

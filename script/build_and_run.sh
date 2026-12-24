@@ -1,37 +1,33 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mode="${1:-run}"
+launch_dir="$PWD"
 case "$mode" in
   run|--verify|--build) ;;
-  *) echo "Usage: $0 [run|--verify|--build] [project-directory] [app-options ...]" >&2; exit 2 ;;
+  --swift) exec "$repo/script/build_swift_and_run.sh" "${@:2}" ;;
+  *) echo "Usage: $0 [run|--verify|--build] [project-directory] [--isolated]" >&2; exit 2 ;;
 esac
 
-source "$PWD/script/build_core.sh"
-bundle="$PWD/dist/Nullwave.app"
-stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
+cd "$repo/gpui-parity"
+echo "Building Rust/GPUI Nullwave…"
+cargo build --release --locked --target-dir "$repo/gpui-parity/target"
+
+bundle="$repo/dist/Nullwave.app"
+mkdir -p "$repo/dist"
+stage="$(mktemp -d "$repo/dist/.gpui-build.XXXXXX")"
+trap 'rm -r "$stage"' EXIT
 contents="$stage/Nullwave.app/Contents"
-mkdir -p "$contents/MacOS" "$PWD/dist"
-build_workbench_core "$PWD"
-install -m 755 "$build_root/release/workbench-core" "$contents/MacOS/workbench-core"
-xcrun clang -Wall -Wextra -Werror -O2 mac/pty-session.c -o "$contents/MacOS/pty-session"
-xcrun swiftc -swift-version 5 -O -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
-  "${swift_core_args[@]}" mac/*.swift -o "$contents/MacOS/Nullwave"
-install -m 644 mac/Info.plist "$contents/Info.plist"
-mkdir -p "$contents/Resources"
-install -m 644 mac/Resources/AppIcon.icns "$contents/Resources/AppIcon.icns"
-install -m 644 mac/Resources/ToolIcons-codex.svg "$contents/Resources/ToolIcons-codex.svg"
-install -m 644 mac/Resources/ToolIcons-claude.svg "$contents/Resources/ToolIcons-claude.svg"
-install -m 644 mac/Resources/ToolIcons-cursor.svg "$contents/Resources/ToolIcons-cursor.svg"
-/usr/bin/ditto mac/Resources/FileSyntax "$contents/Resources/FileSyntax"
-/usr/bin/ditto mac/Resources/Terminal "$contents/Resources/Terminal"
-codesign --force --sign - "$contents/MacOS/workbench-core"
-codesign --force --sign - "$contents/MacOS/pty-session"
+mkdir -p "$contents/MacOS" "$contents/Resources" "$repo/dist"
+install -m 755 "$repo/gpui-parity/target/release/nullwave-gpui-parity" "$contents/MacOS/Nullwave"
+install -m 644 "$repo/mac/Info.plist" "$contents/Info.plist"
+install -m 644 "$repo/mac/Resources/AppIcon.icns" "$contents/Resources/AppIcon.icns"
+install -m 644 "$repo/mac/Resources/FileSyntax/LICENSE-seti.txt" "$contents/Resources/LICENSE-seti.txt"
+codesign --force --sign - "$contents/MacOS/Nullwave"
 codesign --force --sign - "$stage/Nullwave.app"
 codesign --verify --strict --deep "$stage/Nullwave.app"
 
-# Stop only this project's previous binary, after a successful build.
 if [[ "$mode" != "--build" ]]; then
   expected="$bundle/Contents/MacOS/Nullwave"
   for pid in $(/usr/bin/pgrep -x Nullwave || true); do
@@ -42,26 +38,26 @@ if [[ "$mode" != "--build" ]]; then
         /bin/kill -0 "$pid" 2>/dev/null || break
         sleep 0.25
       done
-      if /bin/kill -0 "$pid" 2>/dev/null; then
-        echo "The previous Nullwave process is still running: $expected" >&2
-        exit 1
-      fi
+      /bin/kill -0 "$pid" 2>/dev/null && { echo "The previous Nullwave process is still running: $expected" >&2; exit 1; }
     fi
   done
 fi
-# Install the complete signed bundle only after a successful build.
+
 previous="$stage/previous.app"
 if [[ -d "$bundle" ]]; then mv "$bundle" "$previous"; fi
 if ! mv "$stage/Nullwave.app" "$bundle"; then
-  if [[ -d "$previous" ]]; then mv "$previous" "$bundle"; fi
+  [[ -d "$previous" ]] && mv "$previous" "$bundle"
   exit 1
 fi
 echo "$bundle"
 if [[ "$mode" != "--build" ]]; then
-  if [[ "${2:-}" == "--match-display" ]]; then
+  # Resolve relative paths before handing them to Launch Services.
+  if [[ -n "${2:-}" && "$2" != --* ]]; then
+    project="$2"
+    [[ "$project" == /* ]] || project="$launch_dir/$project"
+    /usr/bin/open -n "$bundle" --args --project "$project" "${@:3}"
+  elif (( $# > 1 )); then
     /usr/bin/open -n "$bundle" --args "${@:2}"
-  elif [[ -n "${2:-}" ]]; then
-    /usr/bin/open -n "$bundle" --args --project "$2" "${@:3}"
   else
     /usr/bin/open -n "$bundle"
   fi
@@ -70,17 +66,11 @@ if [[ "$mode" != "--build" ]]; then
     for attempt in {1..40}; do
       for pid in $(/usr/bin/pgrep -x Nullwave || true); do
         executable=$(/bin/ps -p "$pid" -o command= || true)
-        if [[ "$executable" == "$expected" || "$executable" == "$expected "* ]]; then
-          launched=true
-          break
-        fi
+        if [[ "$executable" == "$expected" || "$executable" == "$expected "* ]]; then launched=true; break; fi
       done
       [[ "$launched" == true ]] && break
       sleep 0.25
     done
-    if [[ "$launched" != true ]]; then
-      echo "Nullwave did not start from the freshly built bundle: $expected" >&2
-      exit 1
-    fi
+    [[ "$launched" == true ]] || { echo "Nullwave did not start from the freshly built Rust bundle: $expected" >&2; exit 1; }
   fi
 fi

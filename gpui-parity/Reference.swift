@@ -7,6 +7,8 @@ enum PixelControl {
     static let live = UserDefaults.standard.bool(forKey: "pixelLive")
     static var pointer: CGPoint?
     static var pressed = false
+    static var dial = false
+    static var state = ""
 }
 
 @MainActor
@@ -18,6 +20,8 @@ enum Fixture {
                 .environment(\.colorScheme, .dark).environment(\.displayScale, CGFloat(scale))
                 .environment(\.locale, Locale(identifier: "zh_CN")))
         }
+        PixelControl.state = name
+        PixelControl.dial = name == "desktop-wheel"
         PixelControl.pressed = name == "launcher-pressed"
         PixelControl.pointer = (PixelControl.pressed || name == "launcher-hover") ? CGPoint(x: 38, y: 14) : nil
         switch name {
@@ -47,7 +51,7 @@ enum Fixture {
                 return component(SignalDisplay.sample(phase: phase, pointer: pointer))
             }
             guard name.hasPrefix("desktop") else { throw CocoaError(.fileReadCorruptFile) }
-            return NSHostingView(rootView: emptyDesktop().environment(\.colorScheme, .dark))
+            return NSHostingView(rootView: referenceDesktop(name).environment(\.colorScheme, .dark))
         }
     }
 }
@@ -103,13 +107,16 @@ enum Reference {
             guard fields.count == 4, let width = Int(fields[1]), let height = Int(fields[2]),
                   let scale = Int(fields[3]) else { throw CocoaError(.fileReadCorruptFile) }
             let name = String(fields[0])
+            if let filter = ProcessInfo.processInfo.environment["SAMPLE"], !filter.isEmpty, name != "edges",
+               !filter.split(separator: ",").contains(where: { name.hasPrefix($0) }) { continue }
             guard (name == "desktop-plain") == plain else { continue }
             if PixelControl.live ? scale != 2 : name == "edges" { continue }
             let destination = output.appendingPathComponent("\(name)@\(scale)x.swift.png")
             let host = try Fixture.make(name, width, height, scale)
             if PixelControl.live {
                 guard #available(macOS 14.4, *) else { throw CocoaError(.featureUnsupported) }
-                let rect = NSRect(x: 100, y: 200, width: width, height: height)
+                let size = NSSize(width: width, height: height)
+                let rect = NSRect(origin: WindowCapture.captureOrigin(for: size), size: size)
                 let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false
                 window.contentView = host

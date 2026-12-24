@@ -35,6 +35,11 @@ struct Git<'a> {
     cancel: &'a dyn Fn() -> bool,
 }
 
+/// Resolve the same branch label used by the sidebar query protocol.
+pub fn branch(dir: &Path, cancel: &dyn Fn() -> bool) -> GitResult<String> {
+    Git { dir, cancel }.branch()
+}
+
 impl Git<'_> {
     fn run(&self, args: &[&str]) -> GitResult<Vec<u8>> {
         read_git(command(self.dir).args(args), OUTPUT_LIMIT, self.cancel)

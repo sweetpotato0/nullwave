@@ -421,12 +421,24 @@ fn usage(value: Option<&JsonValue>) -> Option<Usage> {
     })
 }
 
-fn parse_thread(thread: &ThreadInput) -> RolloutResult<Summary> {
+fn parse_thread(thread: &ThreadInput, cancelled: &dyn Fn() -> bool) -> RolloutResult<Summary> {
     let metadata = fs::symlink_metadata(&thread.path)?;
     if !metadata.file_type().is_file() {
         return Err("rollout 路径必须是普通文件。".into());
     }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&thread.path)?
+    };
+    #[cfg(not(unix))]
     let file = File::open(&thread.path)?;
+    if !file.metadata()?.is_file() {
+        return Err("rollout 路径必须是普通文件。".into());
+    }
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut summary = Summary::new();
     let mut current_model = String::from("未标记模型");
@@ -442,6 +454,9 @@ fn parse_thread(thread: &ThreadInput) -> RolloutResult<Summary> {
         let mut too_long = false;
         let complete;
         loop {
+            if cancelled() {
+                return Err("已取消".into());
+            }
             let buffer = reader.fill_buf()?;
             if buffer.is_empty() {
                 complete = !line.is_empty();
@@ -833,6 +848,14 @@ fn fields(input: &[u8]) -> RolloutResult<Vec<Vec<u8>>> {
 
 pub fn run(input: &mut dyn Read, project: &Path) -> RolloutResult<Vec<u8>> {
     let _ = project;
+    run_cancellable(input, &|| false)
+}
+
+/// The desktop reader cancels superseded scans even inside a very long JSONL line.
+pub fn run_cancellable(
+    input: &mut dyn Read,
+    cancelled: &dyn Fn() -> bool,
+) -> RolloutResult<Vec<u8>> {
     let mut bytes = Vec::new();
     input
         .take((INPUT_LIMIT + 1) as u64)
@@ -859,7 +882,10 @@ pub fn run(input: &mut dyn Read, project: &Path) -> RolloutResult<Vec<u8>> {
             forked,
             created_at,
         };
-        let summary = parse_thread(&thread)?;
+        if cancelled() {
+            return Err("已取消".into());
+        }
+        let summary = parse_thread(&thread, cancelled)?;
         if !first {
             output.push(',');
         }

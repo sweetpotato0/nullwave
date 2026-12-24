@@ -16,12 +16,10 @@ mkdir "$folder"
 /usr/bin/ditto dist/Nullwave.app "$app"
 ln -s /Applications "$folder/Applications"
 
-for executable in Nullwave workbench-core pty-session; do
-    if [[ ! -x "$app/Contents/MacOS/$executable" ]]; then
-        echo "应用包缺少可执行文件 $executable" >&2
-        exit 1
-    fi
-done
+if [[ ! -x "$app/Contents/MacOS/Nullwave" ]]; then
+    echo "应用包缺少 Rust/GPUI 可执行文件 Nullwave" >&2
+    exit 1
+fi
 /usr/bin/codesign --verify --strict --deep "$app"
 version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
 if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then

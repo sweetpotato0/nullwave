@@ -1,27 +1,27 @@
-//! Per-window index. The Swift main actor owns one handle. Streamed text
+//! Per-window index. Swift and GPUI share the same completion semantics. Streamed text
 //! never enters this index. Only a changed workspace sends a slot snapshot.
 use std::collections::HashMap;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Counts {
-    total: usize,
-    running: usize,
-    attention: usize,
-    failed: usize,
-    unread: usize,
+    pub total: usize,
+    pub running: usize,
+    pub attention: usize,
+    pub failed: usize,
+    pub unread: usize,
 }
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub struct Slot {
-    id: [u8; 16],
-    run: u64,
-    running: bool,
-    attention: bool,
-    failed: bool,
-    completed: bool,
-    visible: bool,
+    pub id: [u8; 16],
+    pub run: u64,
+    pub running: bool,
+    pub attention: bool,
+    pub failed: bool,
+    pub completed: bool,
+    pub visible: bool,
 }
 
 #[derive(Default)]
@@ -37,7 +37,18 @@ pub struct Index {
 }
 
 impl Index {
-    fn replace(&mut self, key: usize, slots: &[Slot]) {
+    pub fn counts(&self) -> Counts {
+        self.counts
+    }
+
+    pub fn is_unread(&self, key: usize, id: [u8; 16]) -> bool {
+        self.projects
+            .get(&key)
+            .and_then(|p| p.slots.get(&id))
+            .is_some_and(|entry| entry.2)
+    }
+
+    pub fn replace(&mut self, key: usize, slots: &[Slot]) {
         let old = self.projects.remove(&key).unwrap_or_default();
         self.counts.total -= old.counts.total;
         self.counts.running -= old.counts.running;
@@ -78,7 +89,7 @@ impl Index {
         self.projects.insert(key, project);
     }
 
-    fn unread(&mut self, key: usize, id: [u8; 16], clear: bool) -> bool {
+    pub fn unread(&mut self, key: usize, id: [u8; 16], clear: bool) -> bool {
         let Some(project) = self.projects.get_mut(&key) else {
             return false;
         };

@@ -81,7 +81,7 @@ fn add_launcher(parent: &CALayer, size: CGSize, state: Control, logical_height: 
         signal(ctx, CGSize::new(width, h), (0., 0., 0.));
     })?;
     painted(parent, frame, |ctx| {
-        launcher_controls(ctx, size, state, logical_height)
+        launcher_controls(ctx, size, state, logical_height, false)
     })
 }
 
@@ -97,63 +97,13 @@ fn add_desktop(parent: &CALayer, size: CGSize) -> Result<()> {
     let (header, height) = header_height(h, 2.);
     add_launcher(&panel, CGSize::new(w, height), Control::Rest, header)?;
     painted(&panel, rect(0., height, w, h - height), |ctx| {
-        tool_list(ctx, w)
+        tool_list(ctx, w, false)
     })?;
     place(parent, &corner_layer(13., 0x252c38, 1., true), frame);
     Ok(())
 }
 
-fn add_aurora(parent: &CALayer, size: CGSize, frame: NSRect) {
-    // Keep the hue when fading to zero opacity.
-    let radius = size.width.max(size.height);
-    let cyan = [
-        0.36078429222106934,
-        0.8823529481887817,
-        0.9019607901573181,
-        0.085,
-    ];
-    let sky = gradient_layer(
-        size,
-        [
-            cyan,
-            [0.3607849180698395, 0.882352888584137, cyan[2], 0.055],
-            [cyan[0], cyan[1], cyan[2], 0.025],
-            [0.36078453063964844, cyan[1], cyan[2], 0.0125],
-            [0.36078453063964844, cyan[1], cyan[2], 0.],
-        ],
-        [0., 0.25, 0.5, 0.75, 1.],
-        Some((0.58, -0.06, 12., radius * 0.58)),
-    );
-    let light = gradient_layer(
-        size,
-        [
-            [
-                0.9490196108818054,
-                0.6627451181411743,
-                0.3137255012989044,
-                0.045,
-            ],
-            [
-                0.9490196108818054,
-                0.6627451777458191,
-                0.3137255609035492,
-                0.0225,
-            ],
-            [
-                0.9490196108818054,
-                0.6627451777458191,
-                0.3137255609035492,
-                0.,
-            ],
-        ],
-        [0., 0.5, 1.],
-        Some((0.92, 0.96, 8., radius * 0.42)),
-    );
-    place(parent, &sky, frame);
-    place(parent, &light, frame);
-}
-
-pub(crate) fn view(sample: Sample) -> Result<Retained<NSView>> {
+pub(crate) fn view(sample: Sample, app_signal: bool) -> Result<Retained<NSView>> {
     let mtm = MainThreadMarker::new().context("AppKit requires main thread")?;
     let size = CGSize::new(sample.width.into(), sample.height.into());
     let frame = rect(0., 0., size.width, size.height);
@@ -191,6 +141,16 @@ pub(crate) fn view(sample: Sample) -> Result<Retained<NSView>> {
             );
             place(&canvas, &corner_layer(5., MUTED, 0.28, true), bounds);
         }
+        Scene::Tick(_) | Scene::Signal { .. } if app_signal => {
+            let layer = CALayer::new();
+            place(&canvas, &layer, frame);
+            let viewport = trace::Viewport::new(size.width, size.height, 2.)
+                .context("invalid trace dimensions")?;
+            let pixels = trace::Raster::new(viewport)
+                .render(sample.scene.signal_input().unwrap(), || false)
+                .context("trace cancelled")?;
+            window::install_trace(&layer, viewport, pixels);
+        }
         Scene::Tick(_) | Scene::Signal { .. } => {
             let paint = surface(sample, 2, false);
             image_layer(
@@ -202,7 +162,7 @@ pub(crate) fn view(sample: Sample) -> Result<Retained<NSView>> {
         _ => anyhow::bail!("unexpected sample for the native layer test"),
     }
     if matches!(sample.scene, Scene::Aurora | Scene::Desktop) {
-        add_aurora(&canvas, size, frame);
+        super::window::add_aurora(&canvas, size, frame, 2.);
     }
     Ok(view)
 }

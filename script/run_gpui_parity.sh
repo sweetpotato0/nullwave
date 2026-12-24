@@ -11,12 +11,12 @@ case "$mode" in
 run)
     # Build the SwiftUI reference and run the complete off-screen GPUI suite.
     ./reference.sh
-    exec cargo run --locked
+    exec cargo run --release --locked -- --parity --app
     ;;
 live)
-    # Capture one real-window reference set and compare the Rust layer path.
+    # Capture one real-window reference set and compare the interactive Rust root.
     ./reference.sh --live
-    exec env PARITY_RECHECK=0 cargo run --locked --features live-capture -- --live-layers
+    exec env PARITY_RECHECK=0 cargo run --locked --features live-capture -- --parity --live-app
     ;;
 test)
     cargo fmt --check
@@ -24,13 +24,13 @@ test)
     cargo check --locked --all-features
     ;;
 fixtures)
-    exec cargo run --locked -- --fixtures
+    exec cargo run --locked -- --parity --fixtures
     ;;
 help|-h|--help)
     cat <<'USAGE'
 用法：
-  ./script/run_gpui_parity.sh             编译并运行完整离屏像素核验
-  ./script/run_gpui_parity.sh live        编译并运行真实窗口分层核验
+  ./script/run_gpui_parity.sh             编译并运行应用离屏像素核验
+  ./script/run_gpui_parity.sh live        编译并运行应用实窗核验
   ./script/run_gpui_parity.sh test        运行格式、测试和编译检查
   ./script/run_gpui_parity.sh fixtures    只打印测试样本
 USAGE

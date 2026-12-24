@@ -246,9 +246,9 @@ fn app_paths() -> Vec<PathBuf> {
         .collect()
 }
 
-fn configured_paths() -> std::collections::HashMap<String, ConfiguredPaths> {
+fn configured_paths(input: &[u8]) -> std::collections::HashMap<String, ConfiguredPaths> {
     let mut configured = std::collections::HashMap::new();
-    for line in read_input().split(|byte| *byte == b'\n') {
+    for line in input.split(|byte| *byte == b'\n') {
         let Some(separator) = line.iter().position(|byte| *byte == b'\t') else {
             continue;
         };
@@ -376,7 +376,7 @@ fn drain_probe_stream<R: Read>(
     }
 }
 
-fn read_probe_output(mut child: std::process::Child) -> Option<String> {
+fn read_probe_output(mut child: std::process::Child, cancel: &dyn Fn() -> bool) -> Option<String> {
     let mut stdout = child.stdout.take()?;
     let mut stderr = child.stderr.take()?;
     if set_nonblocking(&stdout).is_err() || set_nonblocking(&stderr).is_err() {
@@ -390,7 +390,8 @@ fn read_probe_output(mut child: std::process::Child) -> Option<String> {
     let mut stderr_closed = false;
     let mut bytes = Vec::with_capacity(OUTPUT_LIMIT);
     loop {
-        if drain_probe_stream(&mut stdout, &mut bytes, &mut stdout_closed).is_err()
+        if cancel()
+            || drain_probe_stream(&mut stdout, &mut bytes, &mut stdout_closed).is_err()
             || drain_probe_stream(&mut stderr, &mut bytes, &mut stderr_closed).is_err()
         {
             terminate_process_group(&mut child);
@@ -436,7 +437,10 @@ unsafe extern "C" {
     fn setpgid(pid: i32, process_group: i32) -> i32;
 }
 
-fn version(path: &Path) -> Option<String> {
+fn version(path: &Path, cancel: &dyn Fn() -> bool) -> Option<String> {
+    if cancel() {
+        return None;
+    }
     let mut command = Command::new(path);
     command
         .arg("--version")
@@ -454,7 +458,7 @@ fn version(path: &Path) -> Option<String> {
         });
     }
     let child = command.spawn().ok()?;
-    let output = read_probe_output(child)?;
+    let output = read_probe_output(child, cancel)?;
     let mut token = None;
     for part in output.split_whitespace() {
         let clean = part.trim_matches(|character: char| {
@@ -476,8 +480,42 @@ fn version(path: &Path) -> Option<String> {
     token
 }
 
+/// Desktop discovery must never read the CLI configuration stream on stdin.
+pub fn installed() -> Vec<(&'static str, PathBuf)> {
+    let directories = search_directories();
+    let configured = std::collections::HashMap::new();
+    TOOLS
+        .iter()
+        .filter_map(|tool| {
+            let key = format!("WORKBENCH_{}_BIN", tool.id.to_uppercase());
+            let path = match env::var_os(key).filter(|s| !s.is_empty()) {
+                Some(path) => PathBuf::from(path),
+                None => locate(*tool, &configured, &directories)
+                    .into_iter()
+                    .next()?,
+            };
+            (path.is_absolute() && executable_file(&path)).then_some((tool.id, path))
+        })
+        .collect()
+}
+
 pub fn scan(with_versions: bool) -> Vec<u8> {
-    let configured = configured_paths();
+    scan_with_input(with_versions, &read_input())
+}
+
+/// Scan Agent installations using an explicit configuration protocol. The
+/// desktop embedding uses this entry point instead of stdin so the app can
+/// refresh in the background and preserve user-added executable paths.
+pub fn scan_with_input(with_versions: bool, input: &[u8]) -> Vec<u8> {
+    scan_cancellable(with_versions, input, |_| false)
+}
+
+pub fn scan_cancellable(
+    with_versions: bool,
+    input: &[u8],
+    cancelled: impl Fn(&str) -> bool + Sync,
+) -> Vec<u8> {
+    let configured = configured_paths(input);
     let directories = search_directories();
     let locations: Vec<_> = TOOLS
         .iter()
@@ -492,17 +530,24 @@ pub fn scan(with_versions: bool) -> Vec<u8> {
             .collect();
         let mut versions = std::collections::HashMap::new();
         for batch in jobs.chunks(VERSION_WORKERS) {
-            let handles: Vec<_> = batch
-                .iter()
-                .map(|(id, path)| {
-                    let id = *id;
-                    let path = path.clone();
-                    (id, path.clone(), thread::spawn(move || version(&path)))
-                })
-                .collect();
-            for (id, path, handle) in handles {
-                versions.insert((id, path.clone()), handle.join().ok().flatten());
-            }
+            std::thread::scope(|scope| {
+                let cancelled = &cancelled;
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|(id, path)| {
+                        let id = *id;
+                        let path = path.clone();
+                        (
+                            id,
+                            path.clone(),
+                            scope.spawn(move || version(&path, &|| cancelled(id))),
+                        )
+                    })
+                    .collect();
+                for (id, path, handle) in handles {
+                    versions.insert((id, path.clone()), handle.join().ok().flatten());
+                }
+            });
         }
         versions
     } else {

@@ -8,7 +8,19 @@ import ScreenCaptureKit
 @MainActor
 enum WindowCapture {
     enum Failure: Error {
-        case missingWindow, unexpectedSize, unexpectedFormat, writeFailed
+        case missingWindow, unexpectedSize, unexpectedFormat, writeFailed, pointerEntered
+    }
+
+    // SwiftUI can update continuous hover when a window appears, even with
+    // ignoresMouseEvents. Keep both renderers away from the physical pointer
+    // without moving it or changing the user's active window.
+    static func captureOrigin(for size: NSSize) -> NSPoint {
+        guard let screen = NSScreen.main else { return NSPoint(x: 100, y: 200) }
+        let area = screen.visibleFrame
+        let pointer = NSEvent.mouseLocation
+        let right = pointer.x < area.midX
+        let x = right ? max(pointer.x + 32, area.maxX - size.width) : min(pointer.x - size.width - 32, area.minX)
+        return NSPoint(x: round(x), y: round(area.midY - size.height / 2))
     }
 
     private static func registered(_ window: NSWindow) async throws -> SCWindow {
@@ -37,7 +49,7 @@ enum WindowCapture {
         // Keep both surfaces exactly the size of the requested content.
         window.contentView?.clipsToBounds = true
         window.setContentSize(points)
-        window.setFrameOrigin(NSPoint(x: 100, y: 200))
+        window.setFrameOrigin(captureOrigin(for: points))
         window.orderBack(nil)
         defer { window.orderOut(nil) }
         window.displayIfNeeded()
@@ -64,6 +76,7 @@ enum WindowCapture {
         config.colorSpaceName = CGColorSpace.sRGB
         for repeatCapture in [false, true] {
             if repeatCapture { try await Task.sleep(nanoseconds: 100_000_000) }
+            guard !window.frame.contains(NSEvent.mouseLocation) else { throw Failure.pointerEntered }
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             guard image.width == width * 2, image.height == height * 2, image.bitsPerComponent == 8,
                   image.colorSpace?.name == CGColorSpace.sRGB else { throw Failure.unexpectedFormat }

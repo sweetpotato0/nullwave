@@ -6,28 +6,56 @@ publish = false
 
 [features]
 swiftui-symbols = []
-live-capture = ["dep:raw-window-handle", "dep:futures-channel", "dep:objc2-core-graphics", "objc2-quartz-core/CAShapeLayer"]
+live-capture = ["dep:futures-channel"]
 
 [dependencies]
-raw-window-handle = { version = "0.6", optional = true }
+base64 = "0.23"
+qrcode = { version = "0.15", default-features = false, features = ["image"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "query"] }
+security-framework = "3.7"
+security-framework-sys = "2"
+tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
+workbench-core = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+resvg = { version = "0.49", default-features = false }
+regex = "1"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+percent-encoding = "2"
+portable-pty = "0.9"
+vt100 = "0.16"
+libc = "0.2"
+mach2 = "0.6"
+async-channel = "2"
+dispatch2 = "0.3"
+rusqlite = "0.32"
+uuid = { version = "1", features = ["v4", "serde"] }
+jiff = "0.2"
+objc2-user-notifications = {version = "0.3.2", default-features = false, features = ["std", "UNUserNotificationCenter", "UNNotificationSettings", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "block2"]}
+block2 = "0.6"
+unicode-segmentation = "1"
+rustix = { version = "1", features = ["fs"] }
+
+raw-window-handle = "0.6"
 futures-channel = { version = "0.3", optional = true }
 anyhow = "1"
 objc2 = "0.6"
-objc2-core-graphics = { version = "0.3.2", optional = true, default-features = false, features = ["CGPath", "CGAffineTransform"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGPath", "CGWindow", "CGAffineTransform"] }
 half = "2"
 foreign-types = "0.5"
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CAGradientLayer", "objc2-core-foundation", "objc2-core-graphics"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "NSString", "NSData"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CAAnimation", "CAMediaTiming", "CAMediaTimingFunction", "CATransaction", "CALayer", "CAGradientLayer", "CAShapeLayer", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSBundle", "NSUserDefaults", "NSGeometry", "NSString", "NSURL", "NSData"] }
 core-graphics = "0.24"
 core-foundation = "0.10"
 core-text = "21"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSBitmapImageRep","NSImageRep","NSApplication", "NSRunningApplication","NSTextField","NSWindow","NSView","NSControl","NSResponder","NSGraphics","NSAppearance","objc2-quartz-core","NSFont", "NSFontDescriptor", "NSImage", "NSGraphicsContext", "NSColor", "NSColorSpace", "objc2-core-graphics", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSOpenPanel", "NSSavePanel", "NSPanel", "block2", "NSFontManager", "NSParagraphStyle", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSMenu", "NSMenuItem", "NSAccessibilityProtocols", "NSImageView", "NSCell", "NSScrollView", "NSText", "NSTextContainer", "NSTextView", "NSWorkspace", "NSAccessibility", "NSBitmapImageRep","NSImageRep","NSApplication", "NSRunningApplication","NSTextField","NSWindow","NSView","NSControl","NSResponder","NSGraphics","NSAppearance","objc2-quartz-core","NSFont", "NSFontDescriptor", "NSImage", "NSGraphicsContext", "NSColor", "NSColorSpace", "objc2-core-graphics", "objc2-core-foundation"] }
 gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "test-support", "runtime_shaders"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
 
-[dev-dependencies]
 tempfile = "3"
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy"] }
 
 [profile.dev]
 debug = 0

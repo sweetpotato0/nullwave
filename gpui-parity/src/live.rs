@@ -28,6 +28,7 @@ extern "C" fn finished(token: *mut c_void, success: bool) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
+    App,
     Direct,
     Quartz,
     Layers,
@@ -57,37 +58,45 @@ async fn record(cx: &mut AsyncApp, sample: Sample, path: &Path, mode: Mode) -> R
         ..Default::default()
     };
     let path = CString::new(path.as_os_str().as_encoded_bytes())?;
-    let handle: gpui::AnyWindowHandle = if matches!(mode, Mode::Host { .. } | Mode::Layers) {
-        let view = if mode == Mode::Layers {
-            quartz::layers::view(sample)?
-        } else {
-            let name = CString::new(sample.name)?;
-            // SAFETY: The factory returns a retained NSHostingView from the test
-            // bundle on the main thread. It is unattached until NativeView::new.
-            unsafe {
-                objc2::rc::Retained::from_raw(parity_load_host(
-                    name.as_ptr(),
-                    width as i32,
-                    height as i32,
-                ))
-            }
-            .context("missing view, run ./reference.sh --host")?
-        };
-        cx.open_window(options, move |window, cx| {
-            // SAFETY: GPUI retains the live view for the attachment lifetime.
-            let native = unsafe {
-                gpui::NativeView::new(std::ptr::NonNull::from(&*view).cast(), window, cx)
-            }
-            .expect("GPUI native views require macOS");
-            cx.new(|_| Hosted(native))
-        })
-        .await?
-        .into()
-    } else {
-        cx.open_window(options, move |_, cx| cx.new(|_| sample))
+    let app_signal = mode == Mode::App && sample.scene.signal_input().is_some();
+    let handle: gpui::AnyWindowHandle =
+        if app_signal || matches!(mode, Mode::Host { .. } | Mode::Layers) {
+            let view = if mode == Mode::Layers || app_signal {
+                quartz::layers::view(sample, app_signal)?
+            } else {
+                let name = CString::new(sample.name)?;
+                // SAFETY: The factory returns a retained NSHostingView from the test
+                // bundle on the main thread. It is unattached until NativeView::new.
+                unsafe {
+                    objc2::rc::Retained::from_raw(parity_load_host(
+                        name.as_ptr(),
+                        width as i32,
+                        height as i32,
+                    ))
+                }
+                .context("missing view, run ./reference.sh --host")?
+            };
+            cx.open_window(options, move |window, cx| {
+                // SAFETY: GPUI retains the live view for the attachment lifetime.
+                let native = unsafe {
+                    gpui::NativeView::new(std::ptr::NonNull::from(&*view).cast(), window, cx)
+                }
+                .expect("GPUI native views require macOS");
+                cx.new(|_| Hosted(native))
+            })
             .await?
             .into()
-    };
+        } else if mode == Mode::App {
+            cx.open_window(options, move |window, cx| {
+                cx.new(|cx| app::NullwaveApp::fixture(window, cx, sample))
+            })
+            .await?
+            .into()
+        } else {
+            cx.open_window(options, move |_, cx| cx.new(|_| sample))
+                .await?
+                .into()
+        };
     let (sender, receiver) = oneshot::channel::<bool>();
     handle.update(cx, |_, window, _| -> Result<()> {
         let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window)
@@ -131,13 +140,25 @@ async fn capture_all(cx: &mut AsyncApp, mode: Mode) -> Result<()> {
     let filter = std::env::var("SAMPLE").ok();
     let mut checked = 0;
     let mut failures = 0;
-    let suite = if mode == Mode::Direct {
+    ensure!(
+        mode != Mode::App || !cfg!(feature = "swiftui-symbols"),
+        "use the Rust renderer for --live-app"
+    );
+    let suite = if mode == Mode::App {
+        Suite::App
+    } else if mode == Mode::Direct {
         Suite::Direct
     } else {
         Suite::All
     };
-    let fixtures = suite
-        .fixtures()
+    let signals = COMPONENTS
+        .iter()
+        .copied()
+        .filter(|s| mode == Mode::App && s.scene.signal_input().is_some())
+        .map(|s| (s, 2));
+    let fixtures = signals
+        .chain(suite.fixtures())
+        .chain((mode == Mode::App).then_some((crate::EDITOR_SAMPLE, 2)))
         .filter_map(|(sample, scale)| (scale == 2).then_some(sample));
     println!("fixture\tbackend\tdifferent\ttotal\tmax_delta");
     for sample in std::iter::once(EDGE_SAMPLE).chain(fixtures) {
@@ -161,6 +182,7 @@ async fn capture_all(cx: &mut AsyncApp, mode: Mode) -> Result<()> {
             mode
         };
         let backend = match render_mode {
+            Mode::App => "app-gpui",
             Mode::Host { .. } => "swiftui-host-gpui",
             Mode::Layers => "layers-gpui",
             _ => sample.backend(),

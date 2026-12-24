@@ -1,0 +1,1826 @@
+use super::*;
+use gpui::{Window, uniform_list};
+
+fn composer_hint(
+    token: &'static str,
+    detail: &'static str,
+    cx: &Context<NullwaveApp>,
+) -> Stateful<Div> {
+    action(
+        format!("composer-hint-{token}"),
+        format!("{token} {detail}"),
+        cx,
+        move |app, _, cx| app.append_composer_hint(token, cx),
+    )
+    .h(px(25.))
+    .px(px(8.))
+    .gap(px(6.))
+    .rounded(px(4.))
+    .bg(rgb(theme_base()))
+    .border_1()
+    .border_color(rgb(theme_edge()))
+    .child(label(token, 12., theme_accent()).font_weight(Weight::BOLD))
+    .child(label(detail, 10., theme_muted()))
+}
+
+impl NullwaveApp {
+    pub(super) fn activity_preview_view(
+        &mut self,
+        height: f32,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let preview = self.activity_preview.as_ref()?;
+        let op = self
+            .project()
+            .filter(|p| !p.files)
+            .and_then(|p| preview.resolve((p.instance, p.selected?), p.chat()?));
+        let Some(op) = op else {
+            self.activity_preview = None;
+            return None;
+        };
+        let title = sidebar_row::single_line(&op.title);
+        let subtitle = op.subtitle();
+        let icon = if op.command {
+            "terminal"
+        } else if op.change {
+            "doc.text.magnifyingglass"
+        } else {
+            "wrench.and.screwdriver"
+        };
+        let good = theme_palette().swatches[2];
+        let bad = theme_palette().swatches[4];
+        let tint = if op.change { good } else { theme_accent() };
+        let size = self.font_size * 0.86;
+        let panel_height = (height - 28.)
+            .max(1.)
+            .min((height * 0.58).clamp(260., 420.));
+        let mut content = col()
+            .id(format!("activity-{preview:?}"))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(px(11.))
+            .p(px(12.))
+            .whitespace_normal()
+            .font_family(self.typography.family())
+            .text_size(px(size))
+            .line_height(px(self.typography.line(size)));
+        for (value, color) in [(&op.input, theme_accent()), (&op.detail, theme_text())] {
+            if !value.is_empty() {
+                content = content.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .text_color(rgb(color))
+                        .child(value.clone()),
+                );
+            }
+        }
+        if op.input.is_empty() && op.detail.is_empty() {
+            content = content.child(label(
+                if op.running {
+                    "等待输出…"
+                } else {
+                    "无输出"
+                },
+                size,
+                theme_muted(),
+            ));
+        }
+        let (status, ink) = if let Some(code) = op.exit_code {
+            (format!("退出码 {code}"), if code == 0 { good } else { bad })
+        } else if op.declined {
+            ("已拒绝".into(), AMBER)
+        } else if op.interrupted {
+            ("已中断".into(), AMBER)
+        } else if op.failed {
+            ("调用失败".into(), bad)
+        } else if op.running {
+            ("执行中…".into(), theme_accent())
+        } else {
+            (String::new(), theme_muted())
+        };
+        let dismiss = |app: &mut NullwaveApp, _: &mut Window, _: &mut Context<Self>| {
+            app.activity_preview = None
+        };
+        let target = preview.clone();
+        let footer = row()
+            .h(px(42.))
+            .flex_none()
+            .px(px(11.))
+            .gap(px(9.))
+            .border_t_1()
+            .border_color(rgb(theme_edge()))
+            .child(label(status, 12., ink))
+            .when_some(op.duration_ms, |d, ms| {
+                d.child(label(
+                    format!("{:.2} 秒", ms as f64 / 1000.),
+                    11.,
+                    theme_muted(),
+                ))
+            })
+            .child(div().flex_1())
+            .child(chip("复制", cx, move |app, _, cx| {
+                if let Some(op) = app
+                    .active_owner()
+                    .zip(app.chat())
+                    .and_then(|(owner, chat)| target.resolve(owner, chat))
+                {
+                    let value = [op.input.as_str(), op.detail.as_str()]
+                        .into_iter()
+                        .filter(|v| !v.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    cx.write_to_clipboard(ClipboardItem::new_string(value));
+                }
+            }))
+            .child(chip("关闭", cx, dismiss).bg(rgb(theme_raised())));
+        let header = row()
+            .h(px(47.))
+            .flex_none()
+            .gap(px(8.))
+            .px(px(12.))
+            .border_b_1()
+            .border_color(rgb(theme_edge()))
+            .child(self.symbol(icon, 14, tint, 16., window))
+            .child(
+                col()
+                    .flex_1()
+                    .gap(px(2.))
+                    .font_family(MONO)
+                    .child(label(title, 11., theme_text()).font_weight(Weight::SEMIBOLD))
+                    .child(label(subtitle, 10., theme_muted())),
+            )
+            .child(
+                action("close-activity-preview", "关闭预览", cx, dismiss)
+                    .size(px(24.))
+                    .child(self.symbol("xmark", 12, theme_muted(), 14., window)),
+            );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x00000029))
+                .child(div().absolute().inset_0().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, _, _, cx| {
+                        app.activity_preview = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    col()
+                        .absolute()
+                        .occlude()
+                        .top(px(14.))
+                        .w_full()
+                        .h(px(panel_height))
+                        .rounded(px(12.))
+                        .overflow_hidden()
+                        .bg(rgb(theme_panel()))
+                        .border_1()
+                        .border_color(rgb(theme_edge()))
+                        .shadow(vec![
+                            gpui::BoxShadow::new(px(0.), px(8.), rgba(0x0000005c).into())
+                                .blur_radius(px(18.)),
+                        ])
+                        .child(header)
+                        .child(content)
+                        .child(footer),
+                ),
+        )
+    }
+
+    // Only the visible part of an unfinished or over-budget document is
+    // laid out. Share the finished result across fragments of the same reply.
+    fn markdown_document(
+        &mut self,
+        id: Uuid,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Option<Arc<markdown::Reading>> {
+        let project = self.project_mut().filter(|p| p.selected == Some(id))?;
+        let owner = project.instance;
+        let chat = project.chat_mut()?;
+        let (role, _) = chat.messages.get(index)?;
+        if !matches!(role.as_str(), "你" | "Codex" | "Claude Code") {
+            return None;
+        }
+        let source = chat.message_body(index);
+        if source.len() <= markdown::MAX_RENDERED_LINE_BYTES {
+            return chat.markdown(index, source);
+        }
+        if let Some(parsed) = chat.transcript.parsed(index) {
+            return parsed;
+        }
+        if chat.stream_open && index + 1 == chat.messages.len() {
+            return None;
+        }
+        let request = chat.transcript.begin(index)?;
+        let source = chat.message_body(index).to_owned();
+        let cancel = request.clone();
+        let task = cx.background_spawn(async move {
+            let doc = markdown::Reading::parse_reply(&source, &|| cancel.load(Ordering::Acquire))
+                .map(Arc::new);
+            let cost = doc.as_ref().map_or(0, |d| d.memory_cost());
+            (doc, cost)
+        });
+        cx.spawn(async move |app, cx| {
+            let (doc, cost) = task.await;
+            let _ = app.update(cx, |app, cx| {
+                let active = app.active_owner() == Some((owner, id));
+                if let Some(Slot {
+                    kind: Kind::Chat(chat),
+                    ..
+                }) = app
+                    .projects
+                    .iter_mut()
+                    .find(|p| p.instance == owner)
+                    .and_then(|p| p.slot_mut(id))
+                    && chat.finish_markdown(index, &request, doc, cost)
+                    && active
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        None
+    }
+
+    pub(super) fn console(
+        &mut self,
+        id: Uuid,
+        width: f32,
+        height: f32,
+        split: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let font = self.font_size;
+        let line = self.typography.line(font);
+        let mut face = gpui::font(self.typography.family());
+        face.weight = self.typography.font_weight();
+        let system = cx.text_system();
+        let advance = system
+            .ch_advance(system.resolve_font(&face), px(font))
+            .map(f32::from)
+            .unwrap_or(font * 0.605)
+            .max(1.);
+        let focused = self.field == Field::Terminal(id);
+        let mut body = col()
+            .size_full()
+            .bg(rgb(theme_base()))
+            .p(px(10.))
+            .font_family(self.typography.family())
+            .font_weight(self.typography.font_weight())
+            .text_size(px(font))
+            .line_height(px(line))
+            .overflow_hidden();
+        let Some(t) = self.terminal_mut(id) else {
+            return body.justify_center().items_center().child(
+                chip("启动终端", cx, move |a, _, cx| a.activate(id, cx)).bg(rgb(theme_raised())),
+            );
+        };
+        let exit = t.exit.clone();
+        let head = if split || exit.is_some() { 28. } else { 0. };
+        t.resize(
+            ((height - 20. - head) / line) as u16,
+            ((width - 20.) / advance) as u16,
+        );
+        let lines = t.lines(focused);
+        if split || exit.is_some() {
+            let mut header = row()
+                .w_full()
+                .h(px(head))
+                .flex_none()
+                .gap(px(8.))
+                .child(label(
+                    if split { "分屏终端" } else { "终端" },
+                    11.,
+                    theme_muted(),
+                ));
+            if let Some(reason) = exit {
+                header = header.child(label(reason, 11., AMBER)).child(chip(
+                    "重新启动",
+                    cx,
+                    move |a, _, cx| {
+                        if let Some(Slot {
+                            kind: Kind::Cli(_, term),
+                            ..
+                        }) = a.project_mut().and_then(|p| p.slot_mut(id))
+                        {
+                            *term = None;
+                        }
+                        a.activate(id, cx);
+                    },
+                ));
+            }
+            if split {
+                header = header
+                    .child(div().flex_1())
+                    .child(button("收起分屏", Action::Split, cx).child("⌄"));
+            }
+            body = body.child(header);
+        }
+        let mut content = col()
+            .relative()
+            .flex_1()
+            .overflow_hidden()
+            .cursor_text()
+            .whitespace_nowrap()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |a, _, win, cx| {
+                    a.focus(Field::Terminal(id));
+                    win.focus(&a.focus, cx);
+                    cx.notify();
+                }),
+            )
+            .on_scroll(cx.listener(move |a, event: &gpui::ScrollEvent, _, cx| {
+                let amount = match event.delta {
+                    gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / line,
+                    gpui::ScrollDelta::Lines(p) => p.y,
+                };
+                if amount != 0.
+                    && let Some(t) = a.terminal_mut(id)
+                {
+                    t.scroll((amount.abs().ceil() * amount.signum()) as isize);
+                    cx.notify();
+                    cx.stop_propagation()
+                }
+            }));
+        for text in lines {
+            content = content.child(div().flex_none().h(px(line)).child(text));
+        }
+        if focused {
+            content = content.child(self.input_target(cx));
+            if !self.marked.is_empty() {
+                content = content.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .bg(rgb(theme_raised()))
+                        .text_color(rgb(theme_accent()))
+                        .child(self.marked.clone()),
+                )
+            }
+        }
+        body.child(content)
+    }
+    pub(super) fn composer(&self, first: bool, busy: bool, cx: &Context<NullwaveApp>) -> Div {
+        let Some(chat) = self.chat() else {
+            return col();
+        };
+        let mut frame = col()
+            .relative()
+            .flex_none()
+            .mx(px(14.))
+            .px(px(12.))
+            .py(px(17.5))
+            .gap(px(6.))
+            .rounded(px(11.))
+            .bg(rgb(theme_panel()))
+            .border_1()
+            .border_color(rgb(theme_edge()));
+        if !chat.images.is_empty() {
+            let group: Arc<[chat::Attachment]> = chat.images.as_slice().into();
+            let mut images = row()
+                .id("draft-images")
+                .gap(px(8.))
+                .px(px(5.))
+                .pt(px(3.))
+                .overflow_x_scroll();
+            for (index, image) in chat.images.iter().enumerate() {
+                images = images.child(
+                    col()
+                        .relative()
+                        .size(px(62.))
+                        .flex_none()
+                        .rounded(px(7.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgb(theme_edge()))
+                        .child(image_gallery::tile(
+                            group.clone(),
+                            index,
+                            format!("draft-image-{index}"),
+                            true,
+                            false,
+                            cx,
+                        ))
+                        .child(
+                            action(
+                                ("remove-composer-image", index),
+                                format!("移除图片 {}", image.name),
+                                cx,
+                                move |app, _, cx| {
+                                    app.remove_image(index);
+                                    cx.notify()
+                                },
+                            )
+                            .absolute()
+                            .top(px(2.))
+                            .right(px(2.))
+                            .size(px(20.))
+                            .rounded_full()
+                            .bg(rgba(0x090b0edb))
+                            .child(label("×", 14., theme_text())),
+                        ),
+                );
+            }
+            frame = frame.child(images);
+        }
+        let attachment = action(
+            "attach-session-image",
+            "添加图片或截图",
+            cx,
+            |app, _, cx| {
+                app.composer_image_menu = !app.composer_image_menu;
+                cx.notify();
+            },
+        )
+        .size(px(27.))
+        .rounded_full()
+        .child(label("⊕", 16., theme_accent()));
+        frame = frame.child(
+            row()
+                .h(px(38.))
+                .gap(px(3.))
+                .text_size(px(self.font_size))
+                .font_family(self.typography.family())
+                .font_weight(self.typography.font_weight())
+                .child(attachment)
+                .child(
+                    label("❯", self.font_size, theme_accent())
+                        .font_weight(Weight::BOLD)
+                        .flex_none(),
+                )
+                .child(self.input(Field::Composer, "输入消息，@ 引用文件，/ 选择命令", cx))
+                .when(busy, |d| {
+                    d.child(
+                        action("stop-session", "停止当前回合", cx, |app, _, cx| {
+                            app.chat_request(Some(Request::Stop), cx)
+                        })
+                        .h(px(23.))
+                        .px(px(7.))
+                        .gap(px(4.))
+                        .rounded(px(5.))
+                        .bg(rgb(theme_raised()))
+                        .text_color(rgb(AMBER))
+                        .child(label("■", 8., AMBER))
+                        .child(label("停止", 10., theme_text())),
+                    )
+                })
+                .when(
+                    busy && chat.agent == schedule::Agent::Codex
+                        && chat.turn.is_some()
+                        && (!chat.draft.trim().is_empty() || !chat.images.is_empty()),
+                    |d| {
+                        d.child(
+                            action(
+                                "queue-session",
+                                "Tab 排队到后续回合",
+                                cx,
+                                |app, _, cx| app.submit_composer(true, cx),
+                            )
+                            .size(px(26.))
+                            .child(label("＋", 15., theme_muted())),
+                        )
+                    },
+                )
+                .when(
+                    (!busy && (!chat.draft.trim().is_empty() || !chat.images.is_empty()))
+                        || (busy
+                            && chat.agent == schedule::Agent::Codex
+                            && chat.turn.is_some()
+                            && (!chat.draft.trim().is_empty() || !chat.images.is_empty())),
+                    |d| {
+                        d.child(
+                            action(
+                                "send-session",
+                                if busy {
+                                    "补充到当前回合"
+                                } else {
+                                    "发送消息"
+                                },
+                                cx,
+                                |app, _, cx| app.submit_composer(false, cx),
+                            )
+                            .size(px(29.))
+                            .rounded(px(5.))
+                            .bg(rgb(if busy { theme_raised() } else { theme_accent() }))
+                            .text_color(rgb(if busy { theme_muted() } else { theme_base() }))
+                            .child(if busy { "↵" } else { "↑" }),
+                        )
+                    },
+                ),
+        );
+        if chat.preparing {
+            frame = frame.child(label("正在准备图片…", 10., theme_muted()))
+        }
+        if self.composer_image_menu {
+            frame = frame.child(
+                col()
+                    .absolute()
+                    .left(px(8.))
+                    .bottom(px(52.))
+                    .w(px(210.))
+                    .gap(px(3.))
+                    .p(px(6.))
+                    .rounded(px(9.))
+                    .bg(rgb(theme_panel()))
+                    .border_1()
+                    .border_color(rgb(theme_edge()))
+                    .child(chip("截取屏幕选区…", cx, |app, _, cx| {
+                        app.composer_image_menu = false;
+                        app.capture_image(cx);
+                    }))
+                    .child(chip("选择图片…", cx, |app, _, cx| {
+                        app.composer_image_menu = false;
+                        app.choose_images(cx);
+                    }))
+                    .child(chip("从剪贴板粘贴图片", cx, |app, _, cx| {
+                        if !app.paste_image(cx) {
+                            app.notice = "剪贴板中没有可用图片".into();
+                        }
+                        app.composer_image_menu = false;
+                        cx.notify();
+                    })),
+            );
+        }
+        if first {
+            frame = frame.child(
+                row()
+                    .gap(px(6.))
+                    .child(composer_hint("/", "查看命令", cx))
+                    .child(composer_hint("@", "引用文件", cx))
+                    .child(composer_hint("$", "选择技能", cx)),
+            );
+        }
+        frame
+    }
+    fn work_row(&mut self, id: Uuid, index: usize, window: &mut Window, cx: &Context<Self>) -> Div {
+        let size = self.font_size;
+        let Some(chat) = self
+            .projects
+            .get(self.current.unwrap())
+            .and_then(Project::chat)
+        else {
+            return div();
+        };
+        let Some(group) = chat.work.get(&index) else {
+            return div();
+        };
+        let expanded = chat.expanded.contains(&index);
+        let mut summary = row().flex_1().flex_wrap().gap_x(px(10.)).gap_y(px(4.));
+        for &(symbol, ref text) in &group.segments {
+            let ink = match symbol {
+                _ if group.running => theme_accent(),
+                "exclamationmark.circle" | "pencil.line" | "arrow.left.arrow.right" => {
+                    theme_palette().swatches[4]
+                }
+                "stop.circle" | "folder" | "trash" => AMBER,
+                "book.closed" | "person.2" | "photo" | "doc.badge.plus" => {
+                    theme_palette().swatches[2]
+                }
+                "rectangle.compress.vertical" | "list.bullet" => theme_muted(),
+                _ => theme_accent(),
+            };
+            summary = summary.child(
+                row()
+                    .gap(px(4.))
+                    .child(self.art.element(
+                        Art::Symbol(symbol, size.round() as u8, ink),
+                        size,
+                        size,
+                        window,
+                    ))
+                    .child(
+                        label(
+                            text.clone(),
+                            size,
+                            if group.running { ink } else { theme_muted() },
+                        )
+                        .font_family(self.typography.family()),
+                    ),
+            );
+        }
+        let mut body = col().w_full().px(px(3.)).gap(px(6.)).child(
+            action(
+                format!("work-{id}-{index}"),
+                chat.messages[index].1.clone(),
+                cx,
+                move |app, _, _| {
+                    if let Some(c) = app
+                        .project_mut()
+                        .filter(|p| p.selected == Some(id))
+                        .and_then(Project::chat_mut)
+                        && c.work.contains_key(&index)
+                    {
+                        if !c.expanded.insert(index) {
+                            c.expanded.remove(&index);
+                        }
+                        c.remeasure_message(index);
+                    }
+                },
+            )
+            .aria_expanded(expanded)
+            .justify_start()
+            .gap(px(8.))
+            .child(summary)
+            .when(group.failed, |d| {
+                d.child(self.art.element(
+                    Art::Symbol(
+                        "exclamationmark.circle",
+                        size.round() as u8,
+                        theme_palette().swatches[4],
+                    ),
+                    size,
+                    size,
+                    window,
+                ))
+            })
+            .child(self.art.element(
+                Art::Symbol(
+                    if expanded {
+                        "chevron.down"
+                    } else {
+                        "chevron.right"
+                    },
+                    (size * 0.68) as u8,
+                    theme_muted(),
+                ),
+                12.,
+                12.,
+                window,
+            )),
+        );
+        if expanded {
+            let mut details = col()
+                .ml(px(size * 0.5))
+                .pl(px(size * 1.4))
+                .border_l_1()
+                .border_color(rgb(theme_edge()))
+                .gap(px(6.));
+            let owner = self.active_owner().unwrap();
+            let mut operations = group
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, op)| !op.hidden)
+                .peekable();
+            while let Some((j, op)) = operations.next() {
+                if !op.images.is_empty() {
+                    let mut urls = op.images.clone();
+                    let photo = op.symbol() == "photo";
+                    if photo {
+                        while operations.peek().is_some_and(|(_, next)| {
+                            next.symbol() == "photo"
+                                && !next.images.is_empty()
+                                && urls.len() + next.images.len() <= 16
+                        }) {
+                            urls.extend(operations.next().unwrap().1.images.iter().cloned());
+                        }
+                    }
+                    details = details.child(image_gallery::referenced(
+                        self,
+                        &urls,
+                        format!("work-images-{id}-{index}-{j}"),
+                        true,
+                        false,
+                        false,
+                        cx,
+                    ));
+                    if photo {
+                        continue;
+                    }
+                }
+                let ink = if op.failed {
+                    theme_palette().swatches[4]
+                } else if op.running {
+                    theme_accent()
+                } else if op.interrupted {
+                    AMBER
+                } else {
+                    theme_muted()
+                };
+                for (k, (icon, title)) in op.labels().enumerate() {
+                    let target = op.preview(owner);
+                    details = details.child(
+                        action(
+                            format!("preview-operation-{id}-{index}-{j}-{k}"),
+                            title.clone(),
+                            cx,
+                            move |app, _, _| {
+                                if app.active_owner() == Some(owner) {
+                                    app.activity_preview = Some(target.clone());
+                                }
+                            },
+                        )
+                        .w_full()
+                        .justify_start()
+                        .gap(px(8.))
+                        .child(self.art.element(
+                            Art::Symbol(icon, (size * 0.9).round() as u8, ink),
+                            size * 0.9,
+                            size * 0.9,
+                            window,
+                        ))
+                        .child(
+                            label(title, size * 0.9, ink)
+                                .font_family(self.typography.family())
+                                .min_w_0()
+                                .flex_1(),
+                        ),
+                    );
+                }
+            }
+            body = body.child(details);
+        }
+        body
+    }
+    fn transcript_row(
+        &mut self,
+        id: Uuid,
+        item: usize,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let Some(fragment) = self.chat().and_then(|c| c.fragment(item)) else {
+            return div();
+        };
+        let index = fragment.message;
+        let first = fragment.part == 0;
+        let last = fragment.part + 1 == fragment.count;
+        let document = self.markdown_document(id, index, cx);
+        let Some(chat) = self
+            .project()
+            .filter(|p| p.selected == Some(id))
+            .and_then(Project::chat)
+        else {
+            return div();
+        };
+        let Some((role, _)) = chat.messages.get(index) else {
+            return div();
+        };
+        let spacing = (self.font_size * (0.6 + self.typography.height - 1.)).max(8.);
+        let frame = col()
+            .w_full()
+            .px(px(20.))
+            .when(first, |d| d.pt(px(if index == 0 { 18. } else { spacing })))
+            .when(last && index + 1 == chat.messages.len(), |d| {
+                d.pb(px(18. + spacing))
+            });
+        let frame = frame.when(index == 0 && first && chat.history_trimmed, |d| {
+            d.child(label(
+                "已达到会话内存上限，仅显示最近的记录",
+                11.,
+                theme_muted(),
+            ))
+        });
+        if chat.work.contains_key(&index) {
+            return frame.child(self.work_row(id, index, window, cx));
+        }
+        let user = role == "你";
+        let attachments = chat
+            .source_parts
+            .get(&index)
+            .map_or(&[][..], |s| s.images.as_slice());
+        let body = chat.message_body(index);
+        let content = if let Some(data) = document {
+            let lines = fragment.lines(&data);
+            let reader = reading::Reader {
+                data,
+                app: cx.weak_entity(),
+                style: self.typography.clone(),
+                size: self.font_size,
+                wrap: true,
+                file: false,
+                inspector: false,
+                hit: None,
+            };
+            col()
+                .w_full()
+                .children(lines.map(|line| reader.row(line, self, cx)))
+        } else {
+            div()
+                .w_full()
+                .whitespace_normal()
+                .child(fragment.raw(body).to_owned())
+        };
+        let mut message = if user {
+            row()
+                .flex_none()
+                .w_full()
+                .items_start()
+                .gap(px(8.))
+                .px(px(12.))
+                .when(first, |d| {
+                    d.pt(px((self.font_size * 0.62 - 1.).max(0.)))
+                        .rounded_t(px(10.))
+                        .border_t_1()
+                })
+                .when(last, |d| {
+                    d.pb(px((self.font_size * 0.62 - 1.).max(0.)))
+                        .rounded_b(px(10.))
+                        .border_b_1()
+                })
+                .bg(rgb(theme_raised()))
+                .border_l_1()
+                .border_r_1()
+                .border_color(preferences::surface_ink(theme_accent(), 0.30))
+        } else {
+            row()
+                .flex_none()
+                .w_full()
+                .items_start()
+                .gap(px(7.))
+                .pl(px(2.))
+                .pr(px(9.))
+        };
+        let mark = if !user && role != "命令" {
+            let size = (self.font_size * 0.42).round();
+            div()
+                .flex_none()
+                .size(px(size))
+                .rounded_full()
+                .mt(px((self.typography.line(self.font_size) - size) * 0.5))
+                .bg(rgb(if role == "错误" {
+                    0xf87171
+                } else if matches!(role.as_str(), "Codex" | "Claude Code") {
+                    theme_palette().swatches[2]
+                } else {
+                    theme_muted()
+                }))
+        } else {
+            label(
+                if user { "›" } else { "⌘" },
+                self.font_size * 1.12,
+                if role == "错误" {
+                    0xf87171
+                } else if user {
+                    theme_accent()
+                } else if role == "命令" {
+                    AMBER
+                } else {
+                    theme_accent()
+                },
+            )
+            .line_height(px(self.typography.line(self.font_size)))
+        };
+        message = message
+            .child(mark.when(!first, |d| d.invisible()))
+            .when(!user && role != "Codex", |d| {
+                d.child(label(role.clone(), 10., theme_muted()).when(!first, |d| d.invisible()))
+            })
+            .child(
+                col()
+                    .id(("message-body", item))
+                    .gap(px(6.))
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(self.typography.family())
+                    .font_weight(self.typography.font_weight())
+                    .text_size(px(self.font_size))
+                    .line_height(px(self.typography.line(self.font_size)))
+                    .when(role == "命令", |d| {
+                        d.p(px(9.)).bg(rgb(theme_panel())).rounded(px(6.))
+                    })
+                    .when(first && !attachments.is_empty(), |d| {
+                        d.child(image_gallery::strip(attachments, index, cx))
+                    })
+                    .when_some(
+                        chat.source_parts
+                            .get(&index)
+                            .filter(|s| first && !s.local_images.is_empty()),
+                        |d, parts| {
+                            d.child(image_gallery::referenced(
+                                self,
+                                &parts.local_images,
+                                format!("local-images-{id}-{index}"),
+                                false,
+                                false,
+                                false,
+                                cx,
+                            ))
+                        },
+                    )
+                    .when(!body.is_empty(), |d| d.child(content)),
+            )
+            .relative()
+            .group("conversation-message")
+            .child(
+                action(
+                    ("copy-message", item),
+                    "复制消息",
+                    cx,
+                    move |app, _, cx| {
+                        if let Some(text) = app
+                            .project()
+                            .filter(|project| project.selected == Some(id))
+                            .and_then(Project::chat)
+                            .and_then(|chat| chat.messages.get(index))
+                            .map(|(_, text)| text.clone())
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    },
+                )
+                .absolute()
+                .right(px(1.))
+                .top(px(2.))
+                .invisible()
+                .group_hover("conversation-message", |style| style.visible())
+                .child(label("⧉", 10., theme_muted())),
+            );
+        frame.child(message)
+    }
+    pub(super) fn conversation(&mut self, window: &mut Window, cx: &Context<Self>) -> Div {
+        let empty = self.chat().is_some_and(|chat| chat.messages.is_empty());
+        let paused = self.chat().is_some_and(|c| c.paused);
+        let desktop = self.desktop_button().then(|| {
+            self.art.element(
+                Art::Symbol("arrow.up.forward.app", 11, theme_muted()),
+                14.,
+                14.,
+                window,
+            )
+        });
+        let follow = self.art.element(
+            Art::Symbol(
+                if paused {
+                    "pause"
+                } else {
+                    "arrow.down.to.line"
+                },
+                11,
+                theme_muted(),
+            ),
+            13.,
+            13.,
+            window,
+        );
+        let prompts = self.art.element(
+            Art::Symbol("clock.arrow.circlepath", 11, theme_muted()),
+            13.,
+            13.,
+            window,
+        );
+        let mut signal = if empty {
+            Some(self.art.element(Art::Signal, 100., 61., window))
+        } else {
+            None
+        };
+        let Some(Slot {
+            id,
+            kind: Kind::Chat(chat),
+            ..
+        }) = self.project().and_then(Project::active)
+        else {
+            return col();
+        };
+        let id = *id;
+        let mut view = col().size_full().relative();
+        let mut header = row()
+            .absolute()
+            .top(px(8.))
+            .right(px(16.))
+            .h(px(38.))
+            .border_1()
+            .border_color(rgb(theme_edge()))
+            .px(px(10.))
+            .rounded(px(10.))
+            .bg(rgba((theme_panel() << 8) | 236))
+            .justify_end();
+        if chat.agent == schedule::Agent::Codex {
+            let enabled = chat.can_transfer() && self.tools[0].is_some();
+            header = header.child(
+                action(
+                    "open-codex-cli",
+                    "在 CLI 中打开此会话",
+                    cx,
+                    move |app, _, cx| {
+                        if enabled {
+                            app.open_cli_session(cx)
+                        }
+                    },
+                )
+                .h(px(24.))
+                .px(px(12.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(theme_edge()))
+                .bg(rgba(0xffffff30))
+                .when(!enabled, |d| d.opacity(0.45).cursor_default())
+                .child(label("在 CLI 中打开", 12., theme_text())),
+            );
+        } else {
+            header = div();
+        }
+        let mut log = col()
+            .id(id)
+            .flex_1()
+            .gap(px(14.))
+            .px(px(20.))
+            .pt(px(18.))
+            .pb(px(4.));
+        if chat.messages.is_empty() && (chat.connecting || chat.read_only) {
+            log = log.child(label("正在读取会话记录…", 13., theme_muted()));
+        } else if chat.messages.is_empty() {
+            log = log.child(
+                col()
+                    .flex_none()
+                    .gap(px(12.))
+                    .pb(px(9.))
+                    .child(
+                        row()
+                            .gap(px(12.))
+                            .items_center()
+                            .child(signal.take().unwrap())
+                            .child(
+                                col()
+                                    .gap(px(2.))
+                                    .child(
+                                        label("新建对话", 22., theme_text())
+                                            .font_weight(Weight::SEMIBOLD),
+                                    )
+                                    .child(
+                                        label(
+                                            self.project().map_or("Codex", |p| p.name.as_str()),
+                                            11.,
+                                            theme_muted(),
+                                        )
+                                        .font_family(MONO),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(7.))
+                            .child(composer_hint("/", "查看命令", cx))
+                            .child(composer_hint("@", "引用文件", cx))
+                            .child(composer_hint("$", "选择技能", cx)),
+                    ),
+            );
+        }
+        let log = if empty {
+            log.into_any_element()
+        } else {
+            let state = chat.transcript_list();
+            let entity = cx.weak_entity();
+            state.set_scroll_handler(move |event, _, cx| {
+                let _ = entity.update(cx, |a, cx| {
+                    if a.project().and_then(|p| p.selected) == Some(id)
+                        && let Some(c) = a.chat_mut()
+                        && c.paused == event.is_following_tail
+                    {
+                        c.paused = !event.is_following_tail;
+                        cx.notify();
+                    }
+                });
+            });
+            let entity = cx.weak_entity();
+            let rows = gpui::list(state, move |index, window, app| {
+                entity
+                    .update(app, |a, cx| a.transcript_row(id, index, window, cx))
+                    .unwrap_or_else(|_| div())
+                    .into_any_element()
+            })
+            .size_full();
+            col()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(rows)
+                .when(paused, |d| {
+                    d.child(
+                        row()
+                            .absolute()
+                            .bottom(px(14.))
+                            .w_full()
+                            .justify_center()
+                            .gap(px(8.))
+                            .child(
+                                action("return-top", "回到顶部", cx, |a, _, _| {
+                                    if let Some(c) = a.chat_mut() {
+                                        c.jump_to_start();
+                                    }
+                                })
+                                .rounded_full()
+                                .px(px(14.))
+                                .py(px(8.))
+                                .bg(rgb(theme_raised()))
+                                .border_1()
+                                .border_color(rgb(theme_edge()))
+                                .child(label(
+                                    "↑  回到顶部",
+                                    14.,
+                                    theme_text(),
+                                )),
+                            )
+                            .child(
+                                action("return-latest", "回到最新", cx, |a, _, _| {
+                                    if let Some(c) = a.chat_mut() {
+                                        c.follow_output(true);
+                                    }
+                                })
+                                .rounded_full()
+                                .px(px(14.))
+                                .py(px(8.))
+                                .bg(rgb(theme_raised()))
+                                .border_1()
+                                .border_color(rgb(theme_edge()))
+                                .child(label(
+                                    "↓  回到最新",
+                                    14.,
+                                    theme_text(),
+                                )),
+                            ),
+                    )
+                })
+                .into_any_element()
+        };
+        view = view.child(log).child(header);
+        if self.field == Field::Composer
+            && self.picker.token.is_some()
+            && self.picker.owner == Some(id)
+        {
+            let rows = self.picker.rows.clone();
+            let selected = self.picker.selected;
+            let entity = cx.weak_entity();
+            let list = uniform_list("composer-suggestions", rows.len(), move |range, _, _| {
+                range
+                    .map(|index| {
+                        let item = &rows[index];
+                        let app = entity.clone();
+                        let name = item.name.clone();
+                        let detail = item.detail.clone();
+                        row()
+                            .id(("composer-row", index))
+                            .h(px(27.))
+                            .gap(px(7.))
+                            .px(px(7.))
+                            .cursor_pointer()
+                            .rounded(px(4.))
+                            .when(index == selected, |d| d.bg(rgba(0x5ce1e628)))
+                            .on_click(move |_, window, cx| {
+                                let _ = app.update(cx, |app, cx| {
+                                    window.focus(&app.focus, cx);
+                                    app.accept_choice(index, cx);
+                                    cx.notify()
+                                });
+                            })
+                            .child(label(name, 11., theme_text()).flex_1())
+                            .child(label(detail, 10., theme_muted()))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .max_h(px(180.))
+            .track_scroll(&self.picker.scroll);
+            let mut picker = col()
+                .id("composer-suggestion-picker")
+                .flex_none()
+                .max_h(px(210.))
+                .rounded(px(9.))
+                .bg(rgb(theme_panel()))
+                .border_1()
+                .border_color(rgb(theme_edge()))
+                .overflow_hidden();
+            if self.picker.token.as_ref().is_some_and(|t| t.kind == '@') {
+                picker = picker.child(
+                    row()
+                        .gap(px(6.))
+                        .px(px(7.))
+                        .py(px(5.))
+                        .child(chip("全部", cx, |app, _, cx| {
+                            app.picker.filter = 0;
+                            app.refresh_picker();
+                            cx.notify()
+                        }))
+                        .child(chip("文件", cx, |app, _, cx| {
+                            app.picker.filter = 1;
+                            app.refresh_picker();
+                            cx.notify()
+                        }))
+                        .child(chip("技能", cx, |app, _, cx| {
+                            app.picker.filter = 2;
+                            app.refresh_picker();
+                            cx.notify()
+                        })),
+                );
+            }
+            if self.picker.loading {
+                picker = picker.child(label("正在查找…", 10., theme_muted()))
+            }
+            if self.picker.rows.is_empty() && !self.picker.loading {
+                picker = picker.child(label(
+                    if self.picker.problem.is_empty() {
+                        "没有匹配结果"
+                    } else {
+                        self.picker.problem.as_str()
+                    },
+                    11.,
+                    theme_muted(),
+                ));
+            }
+            view = view.child(picker.child(list));
+        }
+        if let Some(start) = chat
+            .started_at
+            .filter(|_| chat.busy && chat.pending.is_none() && chat.questions.is_empty())
+        {
+            let elapsed = start.elapsed().as_secs();
+            let operation = chat
+                .work
+                .values()
+                .rev()
+                .flat_map(|g| g.items.iter().rev())
+                .find(|op| op.running)
+                .map_or("Working", |op| op.title.as_str());
+            let size = self.font_size;
+            view = view.child(
+                col()
+                    .flex_none()
+                    .px(px(3.))
+                    .py(px(size * 0.75))
+                    .font_family(self.typography.family())
+                    .gap(px(3.))
+                    .child(
+                        row()
+                            .gap(px(size * 0.65))
+                            .child(label("◌", size, theme_accent()))
+                            .child(
+                                label(
+                                    format!("{operation} ({elapsed}s • esc to interrupt)"),
+                                    size,
+                                    theme_muted(),
+                                )
+                                .flex_1(),
+                            ),
+                    )
+                    .when(elapsed >= 30, |d| {
+                        d.child(
+                            label(
+                                "└ Tip: Type $ to mention a skill inline.",
+                                size,
+                                theme_muted(),
+                            )
+                            .pl(px(size)),
+                        )
+                    }),
+            );
+        }
+        if let Some((request, message)) = &chat.pending {
+            let allow = request.clone();
+            let decline = request.clone();
+            view = view.child(
+                col()
+                    .flex_none()
+                    .gap(px(6.))
+                    .p(px(10.))
+                    .rounded(px(9.))
+                    .bg(rgb(theme_raised()))
+                    .child(label("需要批准", 12., AMBER).font_weight(Weight::SEMIBOLD))
+                    .child(
+                        div()
+                            .id("approval")
+                            .max_h(px(96.))
+                            .overflow_y_scroll()
+                            .child(message.clone()),
+                    )
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(chip("拒绝", cx, move |app, _, cx| {
+                                app.chat_request(
+                                    Some(Request::Decision(decline.clone(), false)),
+                                    cx,
+                                )
+                            }))
+                            .child(
+                                chip("允许本次", cx, move |app, _, cx| {
+                                    app.chat_request(
+                                        Some(Request::Decision(allow.clone(), true)),
+                                        cx,
+                                    )
+                                })
+                                .text_color(rgb(theme_accent())),
+                            ),
+                    ),
+            );
+        }
+        if let Some(question) = chat.questions.front() {
+            let qid = question.id.clone();
+            let mut panel = col()
+                .flex_none()
+                .gap(px(7.))
+                .p(px(10.))
+                .rounded(px(9.))
+                .bg(rgb(theme_raised()))
+                .border_1()
+                .border_color(rgba(0x5ce1e649))
+                .child(
+                    label("Codex 正在等待回答", 12., theme_accent()).font_weight(Weight::SEMIBOLD),
+                );
+            for (index, item) in question.items.iter().enumerate() {
+                panel = panel.child(
+                    col()
+                        .gap(px(4.))
+                        .child(label(item.header.clone(), 10., theme_muted()))
+                        .child(label(item.prompt.clone(), 12., theme_text())),
+                );
+                for (option, (name, description)) in item.options.iter().enumerate() {
+                    let selected = item.selected == Some(option);
+                    let label_text = name.clone();
+                    let question_id = qid.clone();
+                    panel = panel.child(
+                        action(
+                            ("answer-option", index * 64 + option),
+                            label_text.clone(),
+                            cx,
+                            move |app, _, cx| {
+                                if let Some(question) = app
+                                    .chat_mut()
+                                    .and_then(|chat| chat.questions.front_mut())
+                                    .filter(|q| q.id == question_id)
+                                    && let Some(item) = question.items.get_mut(index)
+                                {
+                                    item.selected = Some(option)
+                                }
+                                cx.notify()
+                            },
+                        )
+                        .justify_start()
+                        .gap(px(6.))
+                        .h(px(25.))
+                        .child(label(
+                            if selected { "◉" } else { "○" },
+                            12.,
+                            if selected {
+                                theme_accent()
+                            } else {
+                                theme_muted()
+                            },
+                        ))
+                        .child(label(label_text, 11., theme_text()).flex_1())
+                        .child(label(
+                            description.clone(),
+                            10.,
+                            theme_muted(),
+                        )),
+                    );
+                }
+                if item.free {
+                    let secret = item.secret;
+                    panel = panel.child(self.input(
+                        Field::Answer(index),
+                        if secret {
+                            "输入机密回答…"
+                        } else {
+                            "输入回答…"
+                        },
+                        cx,
+                    ));
+                }
+            }
+            panel = panel.child(chip("提交回答", cx, |app, _, cx| app.answer(cx)));
+            view = view.child(panel);
+        }
+        if !chat.queued.is_empty()
+            || !chat.server_queue.is_empty()
+            || !chat.pending_queue.is_empty()
+        {
+            let mut queued = col()
+                .flex_none()
+                .p(px(7.))
+                .gap(px(4.))
+                .rounded(px(8.))
+                .bg(rgb(theme_panel()))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(label(
+                            format!(
+                                "等待队列 · {}",
+                                chat.queued.len()
+                                    + chat.server_queue.len()
+                                    + chat.pending_queue.len()
+                            ),
+                            10.,
+                            AMBER,
+                        ))
+                        .child(div().flex_1())
+                        .when(
+                            !chat.busy && chat.queued.is_empty() && !chat.server_queue.is_empty(),
+                            |d| {
+                                d.child(chip("运行下一条", cx, |app, _, cx| {
+                                    if let Some(chat) = app.chat_mut()
+                                        && let Err(error) = chat.request(Request::QueueStart(None))
+                                    {
+                                        app.notice = error.to_string();
+                                    }
+                                    cx.notify();
+                                }))
+                            },
+                        )
+                        .when(!chat.busy && !chat.queued.is_empty(), |d| {
+                            d.child(chip("运行本地消息", cx, |app, _, cx| {
+                                if let Some(chat) = app.chat_mut()
+                                    && let Err(error) = chat.start_next()
+                                {
+                                    app.notice = error.to_string();
+                                }
+                                cx.notify();
+                            }))
+                        }),
+                );
+            for (index, item) in chat.queued.iter().enumerate() {
+                queued = queued.child(
+                    row()
+                        .gap(px(4.))
+                        .child(
+                            label(
+                                format!("{}. {}", index + 1, item.preview()),
+                                10.,
+                                theme_text(),
+                            )
+                            .flex_1(),
+                        )
+                        .child(
+                            action(("queue-up", index), "提前", cx, move |app, _, cx| {
+                                if index > 0 {
+                                    if let Some(chat) = app.chat_mut() {
+                                        chat.queued.swap(index, index - 1)
+                                    }
+                                    cx.notify()
+                                }
+                            })
+                            .child("↑"),
+                        )
+                        .child(
+                            action(("queue-down", index), "延后", cx, move |app, _, cx| {
+                                if let Some(chat) = app.chat_mut()
+                                    && index + 1 < chat.queued.len()
+                                {
+                                    chat.queued.swap(index, index + 1)
+                                }
+                                cx.notify()
+                            })
+                            .child("↓"),
+                        )
+                        .child(
+                            action(
+                                ("queue-remove", index),
+                                "移出队列",
+                                cx,
+                                move |app, _, cx| {
+                                    if let Some(chat) = app.chat_mut()
+                                        && index < chat.queued.len()
+                                    {
+                                        chat.queued.remove(index);
+                                    }
+                                    cx.notify()
+                                },
+                            )
+                            .child("×"),
+                        ),
+                );
+            }
+            for (index, item) in chat.server_queue.iter().enumerate() {
+                queued = queued.child(
+                    row()
+                        .gap(px(4.))
+                        .child(
+                            label(
+                                format!("{}. {}", index + 1, item.preview),
+                                10.,
+                                theme_text(),
+                            )
+                            .flex_1(),
+                        )
+                        .when(item.image_count > 0, |d| {
+                            d.child(label(
+                                format!("+{} 图", item.image_count),
+                                9.,
+                                theme_muted(),
+                            ))
+                        })
+                        .child(
+                            action(
+                                ("server-queue-up", index),
+                                "提前",
+                                cx,
+                                move |app, _, cx| {
+                                    if index > 0
+                                        && let Some(chat) = app.chat_mut()
+                                    {
+                                        let mut ids = chat
+                                            .server_queue
+                                            .iter()
+                                            .map(|item| item.id.clone())
+                                            .collect::<Vec<_>>();
+                                        ids.swap(index, index - 1);
+                                        if let Err(error) = chat.request(Request::QueueReorder(ids))
+                                        {
+                                            app.notice = error.to_string();
+                                        }
+                                    }
+                                    cx.notify();
+                                },
+                            )
+                            .child("↑"),
+                        )
+                        .child(
+                            action(
+                                ("server-queue-down", index),
+                                "延后",
+                                cx,
+                                move |app, _, cx| {
+                                    if let Some(chat) = app.chat_mut()
+                                        && index + 1 < chat.server_queue.len()
+                                    {
+                                        let mut ids = chat
+                                            .server_queue
+                                            .iter()
+                                            .map(|item| item.id.clone())
+                                            .collect::<Vec<_>>();
+                                        ids.swap(index, index + 1);
+                                        if let Err(error) = chat.request(Request::QueueReorder(ids))
+                                        {
+                                            app.notice = error.to_string();
+                                        }
+                                    }
+                                    cx.notify();
+                                },
+                            )
+                            .child("↓"),
+                        )
+                        .child(
+                            action(
+                                ("server-queue-remove", index),
+                                "移出队列",
+                                cx,
+                                move |app, _, cx| {
+                                    if let Some(chat) = app.chat_mut()
+                                        && let Some(item) = chat.server_queue.get(index)
+                                        && let Err(error) =
+                                            chat.request(Request::QueueRemove(item.id.clone()))
+                                    {
+                                        app.notice = error.to_string();
+                                    }
+                                    cx.notify();
+                                },
+                            )
+                            .child("×"),
+                        ),
+                );
+            }
+            for (index, item) in chat.pending_queue.values().enumerate() {
+                queued = queued.child(
+                    label(format!("{} · 正在加入", item.preview()), 10., theme_muted())
+                        .id(("pending-queue", index)),
+                );
+            }
+            view = view.child(queued);
+        }
+        if !chat.read_only && !chat.pending_steers.is_empty() {
+            let mut pending = col()
+                .flex_none()
+                .mx(px(14.))
+                .mb(px(5.))
+                .px(px(10.))
+                .py(px(7.))
+                .gap(px(5.))
+                .rounded(px(9.))
+                .bg(preferences::surface_ink(theme_panel(), 0.84))
+                .border_1()
+                .border_color(rgba((theme_accent() << 8) | 64))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(label(
+                            format!("等待 Codex 确认消息 · {}", chat.pending_steers.len()),
+                            10.,
+                            theme_accent(),
+                        ))
+                        .child(div().flex_1())
+                        .child(label("补充消息尚未加入记录", 9., theme_muted())),
+                );
+            for item in &chat.pending_steers {
+                pending = pending.child(
+                    row()
+                        .gap(px(6.))
+                        .child(label("›", 11., theme_accent()))
+                        .child(label(item.preview.clone(), 10., theme_text()).flex_1())
+                        .when(item.image_count > 0, |d| {
+                            d.child(label(
+                                format!("+{} 图", item.image_count),
+                                9.,
+                                theme_muted(),
+                            ))
+                        })
+                        .when(item.accepted, |d| {
+                            d.child(label("已接受", 9., theme_accent()))
+                        }),
+                );
+            }
+            view = view.child(pending);
+        }
+        if chat.read_only {
+            let problem = chat.read_error.clone().unwrap_or_else(|| {
+                "其他 Codex 客户端正在使用此会话，正在跟随已保存的记录。".into()
+            });
+            view = view.child(
+                col()
+                    .flex_none()
+                    .gap(px(8.))
+                    .mx(px(14.))
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(rgb(theme_raised()))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(AMBER))
+                            .child(problem),
+                    )
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(
+                                chip("重试写入连接", cx, |app, _, cx| {
+                                    app.switch_client(chat::Switch::Retry, cx)
+                                })
+                                .bg(rgb(theme_edge()))
+                                .when(!chat.can_transfer(), |d| d.opacity(0.45)),
+                            )
+                            .child(
+                                button("新建 Codex 会话", Action::NewChat, cx)
+                                    .px(px(8.))
+                                    .h(px(24.))
+                                    .bg(rgb(theme_edge()))
+                                    .child("新建 Codex 会话"),
+                            ),
+                    ),
+            );
+        } else {
+            view = view.child(self.composer(false, chat.busy, cx));
+        }
+        let footer_size = (self.font_size * 0.65).max(10.);
+        let mut footer = row()
+            .font_family(self.typography.family())
+            .flex_none()
+            .h(px(30.))
+            .gap(px(8.))
+            .px(px(20.))
+            .child(row().w(px(12.)).justify_center().child(
+                div().size(px(5.)).rounded_full().bg(rgb(if chat.busy {
+                    AMBER
+                } else {
+                    theme_accent()
+                })),
+            ))
+            .child(label(
+                if chat.switching.is_some() || chat.connecting {
+                    "连接中"
+                } else if chat.read_only {
+                    "只读"
+                } else if chat.pending.is_some() {
+                    "等待审批"
+                } else if chat.busy {
+                    "执行中"
+                } else if chat.interrupted {
+                    "已中断"
+                } else {
+                    "就绪"
+                },
+                footer_size,
+                theme_accent(),
+            ))
+            .child(
+                label(
+                    if !chat.writable() {
+                        ""
+                    } else if chat.busy {
+                        if chat.agent == schedule::Agent::Codex && chat.turn.is_some() {
+                            if store::flag("oneComposerCommandReturn", false) {
+                                "⌘↵ 补充 · Tab 排队 · Esc 中断 · ↵ 换行"
+                            } else {
+                                "↵ 补充 · Tab 排队 · Esc 中断 · ⇧↵ 换行"
+                            }
+                        } else {
+                            "Esc 中断 · Tab 排队 · ⇧↵ 换行"
+                        }
+                    } else {
+                        if store::flag("oneComposerCommandReturn", false) {
+                            "⌘↵ 发送 · ↵ 换行"
+                        } else {
+                            "↵ 发送 · ⇧↵ 换行"
+                        }
+                    },
+                    footer_size,
+                    theme_muted(),
+                )
+                .flex_1(),
+            );
+        if let Some(icon) = desktop {
+            let enabled = chat.can_transfer() && !chat.messages.is_empty();
+            footer = footer.child(
+                action(
+                    "open-codex-desktop",
+                    "在 Codex 中打开此会话",
+                    cx,
+                    move |app, _, cx| {
+                        if enabled {
+                            app.switch_client(chat::Switch::Desktop, cx)
+                        }
+                    },
+                )
+                .when(!enabled, |d| d.opacity(0.4).cursor_default())
+                .child(icon),
+            );
+        }
+        footer = footer.child(
+            action("session-menu", "更多会话操作", cx, |app, _, cx| {
+                app.picker.token = if app.picker.token.as_ref().is_some_and(|t| t.kind == '!') {
+                    None
+                } else {
+                    Some(composer::Token {
+                        kind: '!',
+                        query: String::new(),
+                        range: 0..0,
+                    })
+                };
+                cx.notify()
+            })
+            .border_1()
+            .border_color(rgb(theme_edge()))
+            .rounded(px(3.))
+            .px(px(4.))
+            .child(label("⌘1", 10., theme_muted()).font_family(MONO)),
+        );
+        footer = footer.child(
+            action(
+                "session-follow",
+                if chat.paused {
+                    "跟随最新输出"
+                } else {
+                    "暂停跟随输出"
+                },
+                cx,
+                |app, _, cx| {
+                    if let Some(chat) = app.chat_mut() {
+                        chat.follow_output(chat.paused);
+                    }
+                    cx.notify()
+                },
+            )
+            .child(follow),
+        );
+        footer =
+            footer.child(button("提示词足迹", Action::Panel(Panel::Prompts), cx).child(prompts));
+        view = view.child(footer);
+        if self.picker.token.as_ref().is_some_and(|t| t.kind == '!') {
+            view = view.child(
+                col()
+                    .absolute()
+                    .right(px(8.))
+                    .bottom(px(31.))
+                    .w(px(175.))
+                    .gap(px(3.))
+                    .p(px(6.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme_panel()))
+                    .border_1()
+                    .border_color(rgb(theme_edge()))
+                    .child(chip("重命名会话", cx, |app, _, cx| {
+                        app.picker = Default::default();
+                        app.rename_session();
+                        cx.notify()
+                    }))
+                    .child(chip("在 CLI 中打开", cx, |app, _, cx| {
+                        app.open_cli_session(cx)
+                    }))
+                    .child(chip("复制会话 ID", cx, |app, _, cx| {
+                        app.act(Action::CopySessionId, cx)
+                    }))
+                    .child(chip("文件", cx, |app, _, cx| {
+                        app.picker = Default::default();
+                        app.act(Action::Files, cx)
+                    }))
+                    .child(chip("变更", cx, |app, _, cx| {
+                        app.picker = Default::default();
+                        app.act(Action::Changes, cx)
+                    }))
+                    .child(chip("关闭会话", cx, |app, _, cx| {
+                        app.picker = Default::default();
+                        app.act(Action::CloseTab, cx)
+                    })),
+            );
+        }
+        view
+    }
+}

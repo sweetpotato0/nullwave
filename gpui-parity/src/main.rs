@@ -1,4 +1,5 @@
 //! Component parity experiment. Only the comparator opens Swift reference images.
+mod app;
 mod audit;
 #[cfg(feature = "live-capture")]
 mod live;
@@ -52,6 +53,22 @@ enum Scene {
     PlainDesktop,
     Tick(i32),
     Signal { hover: bool },
+}
+
+impl Scene {
+    fn signal_input(self) -> Option<(f64, f64, f64)> {
+        use std::f64::consts::PI;
+        match self {
+            Self::Signal { hover: true } => Some((PI / 4., 0.25, -0.25)),
+            Self::Signal { hover: false } => Some((0., 0., 0.)),
+            Self::Tick(t) => Some((
+                f64::from(t) / 12. * (PI / 32.),
+                f64::from(t % 3 - 1) / 4.,
+                f64::from(t % 5 - 2) / 5.,
+            )),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +170,80 @@ const EXTRA: &[Sample] = &[
     S::new("desktop-extra-1512", 1512, 982, Scene::Desktop),
 ];
 
+// NSTextView is composited by AppKit and needs a real window.
+const EDITOR_SAMPLE: Sample = S::new("desktop-files-edit", 1340, 824, Scene::Desktop);
+const STATES: &[Sample] = &[
+    S::new("desktop-files-graph", 1340, 824, Scene::Desktop),
+    S::new("desktop-files-history", 1340, 824, Scene::Desktop),
+    S::new("desktop-files-compare", 1340, 824, Scene::Desktop),
+    S::new("desktop-chat-activity-filled", 1340, 824, Scene::Desktop),
+    S::new(
+        "desktop-chat-activity-wide-filled",
+        1440,
+        900,
+        Scene::Desktop,
+    ),
+    S::new(
+        "desktop-chat-activity-small-filled",
+        800,
+        590,
+        Scene::Desktop,
+    ),
+    S::new("desktop-chat-resources-filled", 1340, 824, Scene::Desktop),
+    S::new("desktop-chat-menu-filled", 1340, 824, Scene::Desktop),
+    S::new("desktop-chat-menu-small-filled", 800, 510, Scene::Desktop),
+    S::new("desktop-chat-reviews-filled", 1340, 824, Scene::Desktop),
+    S::new("desktop-chat-rename-filled", 1340, 824, Scene::Desktop),
+    S::new("desktop-chat-stats-filled", 1340, 824, Scene::Desktop),
+    S::new("desktop-chat-stats-small-filled", 800, 510, Scene::Desktop),
+    S::new("desktop-chat-sources-filled", 1340, 824, Scene::Desktop),
+    S::new(
+        "desktop-chat-sources-small-filled",
+        800,
+        510,
+        Scene::Desktop,
+    ),
+    S::new("desktop-chat-handoff-filled", 1340, 824, Scene::Desktop),
+    S::new("desktop-chat-summary-filled", 1340, 824, Scene::Desktop),
+    S::new("desktop-overview-states-filled", 1340, 824, Scene::Desktop),
+    S::new("desktop-new-project", 1340, 824, Scene::Desktop),
+    S::new("desktop-new-project-small", 800, 510, Scene::Desktop),
+    S::new("desktop-overview-filled", 1340, 824, Scene::Desktop),
+    S::new("desktop-overview-small", 800, 510, Scene::Desktop),
+    S::new("desktop-usage-small", 800, 510, Scene::Desktop),
+    S::new("desktop-archive-small", 800, 510, Scene::Desktop),
+    S::new("desktop-files-markdown-small", 800, 510, Scene::Desktop),
+    S::new("desktop-files-diff-small", 800, 510, Scene::Desktop),
+    S::new("desktop-chat-prompts-filled", 1340, 824, Scene::Desktop),
+    S::new("desktop-files-code", 1340, 824, Scene::Desktop),
+    S::new("desktop-files-markdown", 1340, 824, Scene::Desktop),
+    S::new("desktop-files-diff", 1340, 824, Scene::Desktop),
+    S::new("desktop-chat", 1340, 824, Scene::Desktop),
+    S::new("desktop-chat-small", 800, 510, Scene::Desktop),
+    S::new("desktop-chat-filled", 1340, 824, Scene::Desktop),
+    S::new("desktop-files", 1340, 824, Scene::Desktop),
+    S::new("desktop-files-small", 800, 510, Scene::Desktop),
+    S::new("desktop-settings-agents", 1080, 760, Scene::Desktop),
+    S::new("desktop-settings-permissions", 1080, 760, Scene::Desktop),
+    S::new("desktop-archive", 1340, 824, Scene::Desktop),
+    S::new("desktop-archive-filled", 1340, 824, Scene::Desktop),
+    S::new("desktop-prompts", 1340, 824, Scene::Desktop),
+    S::new("desktop-overview", 1340, 824, Scene::Desktop),
+    S::new("desktop-usage", 1340, 824, Scene::Desktop),
+    S::new("desktop-scheduled", 1340, 824, Scene::Desktop),
+    S::new("desktop-room", 1340, 824, Scene::Desktop),
+    S::new("desktop-room-small", 800, 510, Scene::Desktop),
+    S::new("desktop-settings", 1080, 760, Scene::Desktop),
+    S::new("desktop-settings-workspace", 1080, 760, Scene::Desktop),
+    S::new("desktop-settings-plugins", 1080, 760, Scene::Desktop),
+    S::new("desktop-settings-collaboration", 1080, 760, Scene::Desktop),
+    S::new("desktop-project", 1340, 824, Scene::Desktop),
+    S::new("desktop-project-small", 800, 510, Scene::Desktop),
+    S::new("desktop-palette", 1340, 824, Scene::Desktop),
+    S::new("desktop-wheel", 1340, 824, Scene::Desktop),
+    S::new("desktop-hidden", 1340, 824, Scene::Desktop),
+];
+
 impl Render for Sample {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let root = div()
@@ -235,7 +326,7 @@ impl Render for Sample {
     }
 }
 
-fn capture(sample: Sample, scale: u32) -> Result<RgbaImage> {
+fn capture(sample: Sample, scale: u32, interactive: bool) -> Result<RgbaImage> {
     let (width, height) = (sample.width, sample.height);
     let text_system = gpui_platform::current_platform(true).text_system();
     if let Some(family) = match sample.scene {
@@ -254,13 +345,19 @@ fn capture(sample: Sample, scale: u32) -> Result<RgbaImage> {
         Arc::new(()),
         gpui_platform::current_headless_renderer,
     );
-    let handle = cx.open_window(size(px(width as f32), px(height as f32)), |_, cx| {
-        cx.new(|_| sample)
-    })?;
-    cx.simulate_window_scale_factor_change(handle.into(), scale as f32);
+    let bounds = size(px(width as f32), px(height as f32));
+    let handle: gpui::AnyWindowHandle = if interactive {
+        cx.open_window(bounds, |window, cx| {
+            cx.new(|cx| app::NullwaveApp::fixture(window, cx, sample))
+        })?
+        .into()
+    } else {
+        cx.open_window(bounds, |_, cx| cx.new(|_| sample))?.into()
+    };
+    cx.simulate_window_scale_factor_change(handle, scale as f32);
     cx.run_until_parked();
-    cx.update_window(handle.into(), |_, window, app| window.draw(app).clear(app))?;
-    let frame = cx.capture_screenshot(handle.into())?;
+    cx.update_window(handle, |_, window, app| window.draw(app).clear(app))?;
+    let frame = cx.capture_screenshot(handle)?;
     ensure!(
         frame.dimensions() == (width * scale, height * scale),
         "unexpected Metal viewport"
@@ -297,6 +394,7 @@ enum Suite {
     Components,
     Direct,
     FullWindow,
+    App,
 }
 
 fn reference(output: &Path, name: &str, dimensions: (u32, u32)) -> Result<RgbaImage> {
@@ -347,6 +445,12 @@ impl Suite {
             ],
             Suite::Components => &[(COMPONENTS, &[1, 2]), (DESKTOPS, &[2])],
             Suite::Direct => &[(DIRECT, &[1, 2])],
+            Suite::App => &[
+                (DESKTOPS, &[2]),
+                (BREAKPOINTS, &[2]),
+                (EXTRA, &[2]),
+                (STATES, &[2]),
+            ],
             Suite::FullWindow => &[(DESKTOPS, &[2]), (BREAKPOINTS, &[2]), (EXTRA, &[2])],
         }
     }
@@ -372,8 +476,14 @@ fn run(suite: Suite, filter: Option<&str>) -> Result<()> {
         {
             continue;
         }
-        let backend = sample.backend();
-        let frame = objc2::rc::autoreleasepool(|_| capture(sample, scale))?;
+        let backend = if suite == Suite::App && cfg!(feature = "swiftui-symbols") {
+            "app-symbols-gpui"
+        } else if suite == Suite::App {
+            "app-gpui"
+        } else {
+            sample.backend()
+        };
+        let frame = objc2::rc::autoreleasepool(|_| capture(sample, scale, suite == Suite::App))?;
         let expected = reference(&output, &name, frame.dimensions())?;
         let (name, frame, expected) =
             if sample.scene == Scene::Desktop && suite == Suite::Components {
@@ -414,10 +524,13 @@ fn run(suite: Suite, filter: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let suite = match args.as_slice() {
+fn parity_main(args: &[String]) -> Result<()> {
+    let suite = match args {
+        [arg] if arg == "--native-clicks" => return app::interaction::native_benchmark(),
+        [arg] if arg == "--clicks" => return app::interaction::benchmark(),
         [arg] if arg == "--audit-live" => return audit::run(),
+        #[cfg(feature = "live-capture")]
+        [arg] if arg == "--live-app" => return live::run(live::Mode::App),
         #[cfg(feature = "live-capture")]
         [arg] if arg == "--live" => return live::run(live::Mode::Quartz),
         #[cfg(feature = "live-capture")]
@@ -431,7 +544,11 @@ fn main() -> Result<()> {
             });
         }
         [arg] if arg == "--fixtures" => {
-            for (sample, scale) in std::iter::once((EDGE_SAMPLE, 2)).chain(Suite::All.fixtures()) {
+            for (sample, scale) in std::iter::once((EDGE_SAMPLE, 2))
+                .chain(Suite::All.fixtures())
+                .chain(STATES.iter().map(|&s| (s, 2)))
+                .chain([(EDITOR_SAMPLE, 2)])
+            {
                 println!(
                     "{}\t{}\t{}\t{scale}",
                     sample.name, sample.width, sample.height
@@ -442,12 +559,35 @@ fn main() -> Result<()> {
         [] => Suite::All,
         [arg] if arg == "--components" => Suite::Components,
         [arg] if arg == "--direct" => Suite::Direct,
+        [arg] if arg == "--app" => Suite::App,
         [arg] if arg == "--full-window" => Suite::FullWindow,
         _ => anyhow::bail!(
-            "usage: nullwave-gpui-parity [--fixtures|--components|--direct|--full-window|--audit-live|--live|--live-direct|--live-layers] (capture requires --features live-capture)"
+            "usage: nullwave-gpui-parity [--fixtures|--components|--direct|--app|--full-window|--audit-live|--live|--live-app|--live-direct|--live-layers] (capture requires --features live-capture)"
         ),
     };
     run(suite, std::env::var("SAMPLE").ok().as_deref())
+}
+
+fn main() -> Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|arg| arg == "--parity") {
+        return parity_main(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| {
+        matches!(
+            arg.as_str(),
+            "--fixtures"
+                | "--audit-live"
+                | "--components"
+                | "--direct"
+                | "--full-window"
+                | "--clicks"
+                | "--native-clicks"
+        ) || arg.starts_with("--live")
+    }) {
+        return parity_main(&args);
+    }
+    app::run()
 }
 
 #[test]
