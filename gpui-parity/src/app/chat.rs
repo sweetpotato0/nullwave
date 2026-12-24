@@ -939,6 +939,12 @@ fn sandbox_policy(mode: &str) -> Option<(&'static str, Value)> {
         _ => None,
     }
 }
+fn is_missing_rollout_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("no rollout found")
+        || message.contains("rollout not found")
+        || message.contains("no rollout")
+}
 fn restored_prompt(
     mut text: String,
     parts: super::inspector::Parts,
@@ -1164,6 +1170,16 @@ impl Protocol {
                 {
                     self.reader = Some(follow::Reader::new(thread.into(), self.visible.clone()));
                     return emit(tx, Event::ReadOnly(None));
+                }
+                if id == Some(2) && resume.is_some() && is_missing_rollout_error(err) {
+                    self.released = true;
+                    return emit(
+                        tx,
+                        Event::ReadOnly(Some(
+                            "本机没有该会话的 Codex 记录，无法恢复历史。请同步原机器的 Codex 数据目录（默认 ~/.codex）后重试，或新建 Codex 会话。"
+                                .into(),
+                        )),
+                    );
                 }
                 if matches!(id, Some(1 | 2)) {
                     anyhow::bail!("{err}")
@@ -2595,6 +2611,36 @@ mod tests {
                 assert!(result.is_err() && rx.is_empty());
             }
         }
+        Ok(())
+    }
+    #[test]
+    fn missing_rollout_enters_read_only_recovery_state() -> Result<()> {
+        let mut state = Protocol::default();
+        let mut out = Vec::new();
+        let (tx, rx) = async_channel::bounded(4);
+        let path = std::path::Path::new("/original");
+        state.receive(
+            json!({"id":1,"result":{}}),
+            path,
+            Some("abc"),
+            &mut out,
+            &tx,
+        )?;
+        state.receive(
+            json!({"id":2,"error":{"message":"No Rollout Found for thread id abc"}}),
+            path,
+            Some("abc"),
+            &mut out,
+            &tx,
+        )?;
+        let event = rx.try_recv()?;
+        assert!(matches!(
+            event,
+            Event::ReadOnly(Some(message))
+                if message.contains("本机没有") && message.contains("Codex 记录")
+        ));
+        assert!(state.released);
+        assert!(!String::from_utf8_lossy(&out).contains("thread/start"));
         Ok(())
     }
     #[test]
