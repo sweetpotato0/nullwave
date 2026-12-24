@@ -473,7 +473,8 @@ actions!(
         CloseTab,
         OpenByName,
         SearchContent,
-        GoToDefinition
+        GoToDefinition,
+        FindReferences
     ]
 );
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -924,6 +925,10 @@ struct Browser {
     listing: Revision,
     reading: Revision,
     navigation: Revision,
+    reference_peek: Option<file_actions::ReferencePeek>,
+    caret_timer: Option<gpui::Task<()>>,
+    caret_hidden: bool,
+    reveal_column: Option<(gpui::ScrollHandle, std::rc::Rc<std::cell::Cell<bool>>)>,
     loading: bool,
     loaded: bool,
     problem: String,
@@ -1277,7 +1282,6 @@ pub(crate) struct NullwaveApp {
     screen_capture_permission: SystemPermissionStatus,
     collaboration_budget: [String; 5],
     collaboration_budget_on_limit: String,
-    backdrop_more: bool,
     appearance: Appearance,
     backdrop_name: String,
     word_wrap: bool,
@@ -1296,6 +1300,8 @@ pub(crate) struct NullwaveApp {
     loaded: bool,
     still: bool,
     aurora: bool,
+    backdrop_phase: f32,
+    backdrop_frame_pending: bool,
     open_state: Control,
     meter_task: Option<gpui::Task<()>>,
     telemetry: Option<meter::Reading>,
@@ -1369,7 +1375,11 @@ impl NullwaveApp {
             main_visible: true,
             desktop_installed: false,
             visible_chat: None,
-            language_server: lsp::Controller::new(store::flag(lsp::PREFERENCE, false)),
+            language_server: lsp::Controller::new([
+                store::flag(lsp::PREFERENCE, false),
+                store::flag(lsp::GO_PREFERENCE, false),
+                store::flag(lsp::PYTHON_PREFERENCE, false),
+            ]),
             plugin_open: [false, true, false],
             wechat: Default::default(),
             wechat_guide: false,
@@ -1449,7 +1459,6 @@ impl NullwaveApp {
             collaboration_budget_on_limit: store::string("nullwave.collaboration.budget.onLimit")
                 .filter(|value| ["approval", "pause", "deny"].contains(&value.as_str()))
                 .unwrap_or_else(|| "approval".into()),
-            backdrop_more: false,
             appearance,
             backdrop_name: store::string("oneBackdrop").unwrap_or_else(|| "光学极光".into()),
             word_wrap: store::flag("nullwave.fileWordWrap", true),
@@ -1471,6 +1480,8 @@ impl NullwaveApp {
             loaded: false,
             still: true,
             aurora: true,
+            backdrop_phase: 0.,
+            backdrop_frame_pending: false,
             open_state: Control::Rest,
             meter_task: None,
             telemetry: None,
@@ -4736,6 +4747,18 @@ impl NullwaveApp {
         query: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.load_preview(path, line, column, query, false, cx);
+    }
+
+    fn load_preview(
+        &mut self,
+        path: PathBuf,
+        line: Option<usize>,
+        column: Option<usize>,
+        query: Option<String>,
+        library: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(i) = self.current else { return };
         let p = &mut self.projects[i];
         let root = p.root.clone();
@@ -4749,6 +4772,7 @@ impl NullwaveApp {
         b.formatting.cancel();
         b.copying.cancel();
         b.copied = false;
+        b.reference_peek = None;
         b.find = Default::default();
         if let Some(query) = query.filter(|query| !query.is_empty()) {
             b.find.visible = true;
@@ -4756,6 +4780,8 @@ impl NullwaveApp {
             b.find.requested_line = line;
         }
         b.markdown_source = line.is_some();
+        b.navigation.cancel();
+        b.reset_caret();
         b.column = column.filter(|column| *column > 0);
         b.editor = None;
         b.document = None;
@@ -4767,8 +4793,12 @@ impl NullwaveApp {
         let check = token.clone();
         let task = cx.background_spawn(async move {
             ensure!(!check.load(Ordering::Acquire), "已取消");
-            let document =
-                files::preview_cancellable(&root, &path, diff, &|| check.load(Ordering::Acquire))?;
+            let cancelled = || check.load(Ordering::Acquire);
+            let document = if library {
+                files::library_preview(&path, &cancelled)?
+            } else {
+                files::preview_cancellable(&root, &path, diff, &cancelled)?
+            };
             ensure!(!check.load(Ordering::Acquire), "已取消");
             anyhow::Ok(document)
         });
@@ -4793,6 +4823,7 @@ impl NullwaveApp {
                         p.browser.wrapped = Some(wrapped.clone());
                         p.browser.line = line.filter(|n| *n > 0 && *n <= d.starts.len());
                         if let Some(n) = p.browser.line {
+                            p.browser.reveal_caret();
                             wrapped.scroll_to(gpui::ListOffset {
                                 item_ix: n - 1,
                                 offset_in_item: px(0.),
@@ -4823,7 +4854,7 @@ impl NullwaveApp {
         let (Some(d), Some(editor)) = (b.document.clone(), b.editor.as_ref()) else {
             return;
         };
-        if !p.files || b.saving || d.diff {
+        if !p.files || b.saving || d.diff || d.is_library() {
             return;
         }
         let instance = p.instance;
@@ -5229,6 +5260,7 @@ pub(crate) fn run() -> Result<()> {
             KeyBinding::new("cmd-p", OpenByName, None),
             KeyBinding::new("cmd-shift-f", SearchContent, None),
             KeyBinding::new("f12", GoToDefinition, None),
+            KeyBinding::new("shift-f12", FindReferences, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         cx.on_window_closed(|cx, _| {

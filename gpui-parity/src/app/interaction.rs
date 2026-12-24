@@ -89,22 +89,30 @@ fn steps() -> impl Iterator<Item = (&'static str, f32, f32, Option<Panel>)> {
 }
 
 fn click(w: &mut Window, c: &mut App, x: f32, y: f32) {
+    mouse_click(w, c, x, y, false, 1);
+}
+
+fn mouse_click(w: &mut Window, c: &mut App, x: f32, y: f32, command: bool, click_count: usize) {
     let position = point(px(x), px(y));
+    let modifiers = gpui::Modifiers {
+        platform: command,
+        ..Default::default()
+    };
 
     let events = [
         MouseDownEvent {
             position,
             button: MouseButton::Left,
-            modifiers: Default::default(),
-            click_count: 1,
+            modifiers,
+            click_count,
             first_mouse: false,
         }
         .to_platform_input(),
         MouseUpEvent {
             position,
             button: MouseButton::Left,
-            modifiers: Default::default(),
-            click_count: 1,
+            modifiers,
+            click_count,
         }
         .to_platform_input(),
     ];
@@ -159,5 +167,135 @@ pub(crate) fn native_benchmark() -> Result<()> {
             })
             .detach();
         });
+    Ok(())
+}
+
+// Run on the main thread via --parity --file-clicks. The server is disabled
+// so the modifier test is deterministic and never accesses a user's projects.
+pub(crate) fn file_clicks() -> Result<()> {
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let sample = *crate::STATES
+        .iter()
+        .find(|s| s.name == "desktop-files-code")
+        .unwrap();
+    let window = cx.open_window(size(px(1340.), px(824.)), |w, c| {
+        c.new(|cx| {
+            let mut a = NullwaveApp::fixture(w, cx, sample);
+            a.language_server = lsp::Controller::new([false; 3]);
+            a.typography = Default::default();
+            a.sidebar = true;
+            a
+        })
+    })?;
+    let handle = window.into();
+    let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, c| w.draw(c).clear(c))?;
+    cx.update_window(handle, |_, w, c| click(w, c, 651., 148.))?;
+    cx.capture_screenshot(handle)?
+        .save(output.join("file-caret.png"))?;
+    cx.update(|c| {
+        window.update(c, |a, _, _| {
+            let b = &a.projects[0].browser;
+            ensure!(
+                b.line == Some(2) && b.column.is_some_and(|x| x > 1),
+                "click got {:?}:{:?}",
+                b.line,
+                b.column
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+    })??;
+    cx.update_window(handle, |_, w, c| mouse_click(w, c, 651., 148., true, 1))?;
+    cx.update(|c| {
+        window.update(c, |a, _, cx| {
+            ensure!(
+                a.notice.contains("启用语言服务器"),
+                "command click did not attempt a definition lookup: {}",
+                a.notice
+            );
+            a.notice.clear();
+            let browser = &mut a.projects[0].browser;
+            let source = browser.document.as_ref().unwrap().text.repeat(15);
+            let doc = Document::new("main.rs".into(), false, source);
+            browser.wrapped = Some(gpui::ListState::new(
+                doc.starts.len(),
+                gpui::ListAlignment::Top,
+                px(100.),
+            ));
+            browser.document = Some(Arc::new(doc));
+            let locations = [(2, 8), (8, 20)]
+                .into_iter()
+                .map(|(line, character)| lsp::Definition {
+                    path: "main.rs".into(),
+                    line,
+                    character,
+                    end_line: line,
+                    end_character: character + 5,
+                })
+                .collect();
+            a.projects[0].browser.reference_peek =
+                Some(file_actions::ReferencePeek::results(locations));
+            a.select_reference(0, cx);
+            Ok::<_, anyhow::Error>(())
+        })
+    })??;
+    cx.update_window(handle, |_, w, c| w.draw(c).clear(c))?;
+    cx.update_window(handle, |_, w, c| click(w, c, 1160., 530.))?;
+    cx.capture_screenshot(handle)?
+        .save(output.join("file-references.png"))?;
+    cx.update(|c| {
+        window.update(c, |a, _, _| {
+            let b = &a.projects[0].browser;
+            ensure!(
+                b.reference_peek
+                    .as_ref()
+                    .is_some_and(|p| p.selected == 1 && p.preview.is_some())
+                    && b.line == Some(2),
+                "single click must preview the second location"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+    })??;
+    cx.update_window(handle, |_, w, c| {
+        w.dispatch_event(
+            gpui::ScrollEvent {
+                position: point(px(780.), px(584.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-230.))),
+                ..Default::default()
+            }
+            .to_platform_input(),
+            c,
+        );
+        w.draw(c).clear(c);
+    })?;
+    cx.update(|c| {
+        window.update(c, |a, _, _| {
+            let peek = a.projects[0].browser.reference_peek.as_ref().unwrap();
+            ensure!(
+                peek.selected == 1
+                    && peek.code_scroll.0.borrow().base_handle.offset().y < px(0.)
+                    && peek.scroll.0.borrow().base_handle.offset().y == px(0.),
+                "code preview did not scroll independently"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+    })??;
+    cx.update_window(handle, |_, w, c| mouse_click(w, c, 1160., 530., false, 2))?;
+    cx.update(|c| {
+        window.update(c, |a, _, _| {
+            let b = &a.projects[0].browser;
+            ensure!(
+                b.reference_peek.is_none() && (b.line, b.column) == (Some(8), Some(20)),
+                "double click must jump to the reference"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+    })??;
+    println!("Source click, Command-click, preview, scroll and double-click passed");
     Ok(())
 }

@@ -9,8 +9,112 @@ pub(super) enum Pending {
     ClosePane,
     Preview(PathBuf, Option<usize>, Option<usize>, Option<String>),
     Link(PathBuf, Option<usize>, Option<usize>),
+    Library(lsp::Definition),
     List(Source),
     Reference(PathBuf),
+}
+
+#[derive(Default)]
+pub(super) struct ReferencePeek {
+    pub locations: Arc<Vec<lsp::Definition>>,
+    pub loading: bool,
+    pub selected: usize,
+    pub scroll: gpui::UniformListScrollHandle,
+    pub code_scroll: gpui::UniformListScrollHandle,
+    pub preview: Option<Arc<Document>>,
+    pub problem: String,
+    preview_request: Revision,
+}
+
+impl ReferencePeek {
+    pub(super) fn results(mut locations: Vec<lsp::Definition>) -> Self {
+        locations
+            .sort_by(|a, b| (&a.path, a.line, a.character).cmp(&(&b.path, b.line, b.character)));
+        locations
+            .dedup_by(|a, b| a.path == b.path && a.line == b.line && a.character == b.character);
+        Self {
+            locations: Arc::new(locations),
+            ..Default::default()
+        }
+    }
+
+    fn show(&mut self, doc: Arc<Document>) {
+        let Some(target) = self
+            .locations
+            .get(self.selected)
+            .filter(|loc| loc.path == doc.path)
+        else {
+            return;
+        };
+        let row = target.line.saturating_sub(1);
+        if row >= doc.starts.len() {
+            self.problem = "引用位置已失效，请重新查找".into();
+            self.preview = None;
+            return;
+        }
+        self.code_scroll = Default::default();
+        self.code_scroll
+            .scroll_to_item(row, gpui::ScrollStrategy::Center);
+        self.preview = Some(doc);
+    }
+
+    pub fn target(&self) -> Option<&lsp::Definition> {
+        self.locations.get(self.selected)
+    }
+}
+
+struct SymbolRequest {
+    root: PathBuf,
+    instance: Uuid,
+    language: lsp::Language,
+    document: Arc<Document>,
+    path: PathBuf,
+    draft: Option<String>,
+    text: String,
+    line: usize,
+    character: usize,
+}
+
+fn symbol_position(browser: &Browser, document: &Document, text: &str) -> (usize, usize) {
+    if let Some(editor) = &browser.editor {
+        let (line, character) = lsp::position_at_utf16_offset(text, editor.selection_location());
+        return (line.saturating_add(1), character);
+    }
+    let line = browser.line.unwrap_or(1).min(document.starts.len().max(1));
+    let source_line = document.line(line.saturating_sub(1));
+    let character = browser.column.map_or_else(
+        || {
+            source_line
+                .char_indices()
+                .find(|(_, character)| !character.is_whitespace())
+                .map_or(0, |(byte, _)| source_line[..byte].encode_utf16().count())
+        },
+        |column| column.saturating_sub(1),
+    );
+    (line, character)
+}
+
+fn definition_contains_position(
+    definition: &lsp::Definition,
+    path: &Path,
+    line: usize,
+    character: usize,
+) -> bool {
+    if definition.path != path || line < definition.line || line > definition.end_line {
+        return false;
+    }
+    let position = character.saturating_add(1);
+    if definition.line == definition.end_line {
+        line == definition.line
+            && position >= definition.character
+            && position < definition.end_character
+    } else if line == definition.line {
+        position >= definition.character
+    } else if line == definition.end_line {
+        position < definition.end_character
+    } else {
+        true
+    }
 }
 
 #[derive(Default)]
@@ -87,6 +191,19 @@ fn match_index_on_line(starts: &[usize], hits: &[Range<usize>], line: usize) -> 
 }
 
 impl Browser {
+    pub(super) fn reveal_caret(&mut self) {
+        self.reset_caret();
+        self.reveal_column = Some((
+            Default::default(),
+            std::rc::Rc::new(std::cell::Cell::new(true)),
+        ));
+    }
+
+    pub(super) fn reset_caret(&mut self) {
+        self.caret_timer = None;
+        self.caret_hidden = false;
+    }
+
     fn reader(&self) -> Option<&Arc<markdown::Reading>> {
         if self.markdown_source || self.editor.is_some() {
             return None;
@@ -122,7 +239,8 @@ impl Browser {
                 .partition_point(|start| *start <= hit.start)
                 .saturating_sub(1);
             self.line = Some(i + 1);
-            self.column = None;
+            self.column = Some(doc.text[doc.starts[i]..hit.start].encode_utf16().count() + 1);
+            self.reveal_caret();
             self.scroll.scroll_to_item(i, gpui::ScrollStrategy::Center);
             if let Some(wrapped) = &self.wrapped {
                 wrapped.scroll_to(gpui::ListOffset {
@@ -135,13 +253,42 @@ impl Browser {
 }
 
 impl NullwaveApp {
-    pub(super) fn set_language_server_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.language_server.enabled() == enabled {
+    pub(super) fn file_row_context_menu(
+        &mut self,
+        path: PathBuf,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = path.clone();
+        self.popup_options(
+            window,
+            cx,
+            0,
+            vec!["在新窗口打开".into()],
+            move |app, _, cx| app.open_file_in_window(target, cx),
+        );
+    }
+
+    pub(super) fn set_language_server_enabled_for(
+        &mut self,
+        language: lsp::Language,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.language_server.enabled(language) == enabled {
             return;
         }
-        store::set_flag(lsp::PREFERENCE, enabled);
-        self.language_server.set_enabled(enabled);
-        if !enabled && let Some(project) = self.project_mut() {
+        store::set_flag(language.preference(), enabled);
+        self.language_server.set_enabled(language, enabled);
+        if !enabled
+            && let Some(project) = self.project_mut()
+            && project
+                .browser
+                .document
+                .as_ref()
+                .and_then(|document| lsp::Language::for_path(&document.path))
+                == Some(language)
+        {
             project.browser.navigation.cancel();
         }
         cx.notify();
@@ -156,6 +303,7 @@ impl NullwaveApp {
         let Some((generation, events)) = self.language_server.activate(root, language) else {
             return;
         };
+        let root = root.to_owned();
         cx.spawn(async move |this, cx| {
             while let Ok(status) = events.recv().await {
                 let terminal = matches!(status, lsp::Status::Failed(_));
@@ -166,6 +314,8 @@ impl NullwaveApp {
                         }
                         if let lsp::Status::Failed(error) = &status {
                             app.notice = error.clone();
+                            app.language_server
+                                .fail_active(&root, language, error.clone());
                         }
                         cx.notify();
                         !terminal
@@ -179,66 +329,94 @@ impl NullwaveApp {
         .detach();
     }
 
+    pub(super) fn retry_language_server(
+        &mut self,
+        root: &Path,
+        language: lsp::Language,
+        cx: &mut Context<Self>,
+    ) {
+        self.language_server.restart(root, language);
+        self.activate_language_server(root, language, cx);
+        cx.notify();
+    }
+
     pub(super) fn go_to_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.project().filter(|project| project.files) else {
-            return;
-        };
-        let Some(document) = project.browser.document.clone() else {
-            self.notice = "请先在文件浏览器中打开 Rust、Go 或 Python 源文件".into();
-            cx.notify();
-            return;
-        };
-        let Some(language) = lsp::Language::for_path(&document.path).filter(|_| !document.diff)
-        else {
-            self.notice = "代码跳转支持 Rust、Go 和 Python 源文件".into();
-            cx.notify();
-            return;
-        };
-        let root = project.root.clone();
-        let instance = project.instance;
-        let source_path = document.path.clone();
+        self.request_symbol_definition(window, cx, false);
+    }
+
+    pub(super) fn go_to_definition_from_click(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_symbol_definition(window, cx, true);
+    }
+
+    fn symbol_request(&self) -> Result<SymbolRequest, String> {
+        let project = self
+            .project()
+            .filter(|project| project.files)
+            .ok_or_else(|| "请先在文件浏览器中打开源文件".to_owned())?;
+        let document = project
+            .browser
+            .document
+            .clone()
+            .ok_or_else(|| "请先在文件浏览器中打开 Rust、Go 或 Python 源文件".to_owned())?;
+        let language = lsp::Language::for_path(&document.path)
+            .filter(|_| !document.diff)
+            .ok_or_else(|| "代码跳转支持 Rust、Go 和 Python 源文件".to_owned())?;
         let draft = project.browser.editor.as_ref().map(Editor::value);
         let text = draft.clone().unwrap_or_else(|| document.text.to_string());
-        let (line, character) = if let Some(editor) = &project.browser.editor {
-            let (line, character) =
-                lsp::position_at_utf16_offset(&text, editor.selection_location());
-            (line.saturating_add(1), character)
-        } else {
-            let line = project
-                .browser
-                .line
-                .unwrap_or(1)
-                .min(document.starts.len().max(1));
-            let source_line = document.line(line.saturating_sub(1));
-            let character = project.browser.column.map_or_else(
-                || {
-                    source_line
-                        .char_indices()
-                        .find(|(_, character)| !character.is_whitespace())
-                        .map_or(0, |(byte, _)| source_line[..byte].encode_utf16().count())
-                },
-                |column| column.saturating_sub(1),
-            );
-            (line, character)
+        let (line, character) = symbol_position(&project.browser, &document, &text);
+        Ok(SymbolRequest {
+            root: project.root.clone(),
+            instance: project.instance,
+            path: document.path.clone(),
+            document,
+            draft,
+            text,
+            line,
+            character,
+            language,
+        })
+    }
+
+    fn request_symbol_definition(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        references_if_self: bool,
+    ) {
+        let request = match self.symbol_request() {
+            Ok(request) => request,
+            Err(error) => {
+                self.notice = error;
+                cx.notify();
+                return;
+            }
         };
-        if !self.language_server.enabled() {
+        if !self.language_server.enabled(request.language) {
             self.notice = "请在设置的插件页面启用语言服务器".into();
             cx.notify();
             return;
         }
-        self.activate_language_server(&root, language, cx);
-        let receiver =
-            match self
-                .language_server
-                .definition(source_path.clone(), text, line, character)
-            {
-                Ok(receiver) => receiver,
-                Err(error) => {
-                    self.notice = error;
-                    cx.notify();
-                    return;
-                }
-            };
+        self.activate_language_server(&request.root, request.language, cx);
+        let receiver = match self.language_server.definition(
+            request.language,
+            request.path.clone(),
+            request.text.clone(),
+            request.line,
+            request.character,
+        ) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.language_server
+                    .fail_active(&request.root, request.language, error.clone());
+                self.notice = error;
+                cx.notify();
+                return;
+            }
+        };
         let token = self
             .project_mut()
             .expect("project checked above")
@@ -246,7 +424,15 @@ impl NullwaveApp {
             .navigation
             .next();
         self.notice = "正在查找定义…".into();
-        let project_document = document;
+        let project_document = request.document.clone();
+        let source_path = request.path.clone();
+        let source_text = request.text.clone();
+        let source_line = request.line;
+        let source_character = request.character;
+        let root = request.root;
+        let language = request.language;
+        let instance = request.instance;
+        let draft = request.draft;
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver
                 .recv()
@@ -261,6 +447,8 @@ impl NullwaveApp {
                     return;
                 };
                 let project = &app.projects[index];
+                let current_draft = project.browser.editor.as_ref().map(Editor::value);
+                let current_text = current_draft.as_deref().unwrap_or(&project_document.text);
                 if app.current != Some(index)
                     || !project.files
                     || !project.browser.navigation.accepts(&token)
@@ -269,23 +457,38 @@ impl NullwaveApp {
                         .document
                         .as_ref()
                         .is_some_and(|current| Arc::ptr_eq(current, &project_document))
-                    || project.browser.editor.as_ref().map(Editor::value) != draft
+                    || current_draft != draft
+                    || symbol_position(&project.browser, &project_document, current_text)
+                        != (source_line, source_character)
                 {
                     return;
                 }
                 match result {
-                    Ok(Some(definition)) => app.perform_pending(
-                        Pending::Link(
-                            definition.path,
-                            Some(definition.line),
-                            Some(definition.character),
-                        ),
-                        window,
-                        cx,
-                    ),
-                    Ok(None) => {
-                        app.notice = "未找到定义，或项目索引仍在加载。请稍后重试".into()
+                    Ok(Some(definition))
+                        if references_if_self
+                            && definition_contains_position(
+                                &definition,
+                                &source_path,
+                                source_line,
+                                source_character,
+                            ) =>
+                    {
+                        app.begin_references_query(
+                            root,
+                            language,
+                            instance,
+                            project_document,
+                            draft,
+                            source_path,
+                            source_text,
+                            source_line,
+                            source_character,
+                            window,
+                            cx,
+                        );
                     }
+                    Ok(Some(definition)) => app.navigate_to_location(definition, window, cx),
+                    Ok(None) => app.notice = "未找到定义，或项目索引仍在加载。请稍后重试".into(),
                     Err(error) => app.notice = error,
                 }
                 cx.notify();
@@ -295,12 +498,297 @@ impl NullwaveApp {
         cx.notify();
     }
 
+    pub(super) fn find_references_at_cursor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = match self.symbol_request() {
+            Ok(request) => request,
+            Err(error) => {
+                self.notice = error;
+                cx.notify();
+                return;
+            }
+        };
+        self.begin_references_query(
+            request.root,
+            request.language,
+            request.instance,
+            request.document,
+            request.draft,
+            request.path,
+            request.text,
+            request.line,
+            request.character,
+            window,
+            cx,
+        );
+    }
+
+    fn begin_references_query(
+        &mut self,
+        root: PathBuf,
+        language: lsp::Language,
+        instance: Uuid,
+        document: Arc<Document>,
+        draft: Option<String>,
+        path: PathBuf,
+        text: String,
+        line: usize,
+        character: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.language_server.enabled(language) {
+            self.notice = "请在设置的插件页面启用语言服务器".into();
+            cx.notify();
+            return;
+        }
+        self.activate_language_server(&root, language, cx);
+        let receiver = match self
+            .language_server
+            .references(language, path, text, line, character)
+        {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.language_server
+                    .fail_active(&root, language, error.clone());
+                self.notice = error;
+                cx.notify();
+                return;
+            }
+        };
+        let token = {
+            let Some(project) = self
+                .projects
+                .iter_mut()
+                .find(|project| project.instance == instance)
+            else {
+                return;
+            };
+            project.browser.reference_peek = Some(ReferencePeek {
+                loading: true,
+                ..Default::default()
+            });
+            project.browser.navigation.next()
+        };
+        self.focus(Field::None);
+        window.focus(&self.focus, cx);
+        self.notice.clear();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("语言服务器请求已取消".into()));
+            let _ = this.update_in(cx, |app, _, cx| {
+                let Some(index) = app
+                    .projects
+                    .iter()
+                    .position(|project| project.instance == instance)
+                else {
+                    return;
+                };
+                let project = &mut app.projects[index];
+                let current_draft = project.browser.editor.as_ref().map(Editor::value);
+                let current_text = current_draft.as_deref().unwrap_or(&document.text);
+                if !project.browser.navigation.accepts(&token)
+                    || project.browser.reference_peek.is_none()
+                {
+                    return;
+                }
+                if app.current != Some(index)
+                    || !project.files
+                    || !project
+                        .browser
+                        .document
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &document))
+                    || current_draft != draft
+                    || symbol_position(&project.browser, &document, current_text)
+                        != (line, character)
+                {
+                    project.browser.reference_peek = None;
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(locations) => {
+                        project.browser.reference_peek = Some(ReferencePeek::results(locations));
+                        app.select_reference(0, cx);
+                    }
+                    Err(error) => {
+                        project.browser.reference_peek = None;
+                        app.notice = error;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn close_references(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.project_mut() else { return };
+        p.browser.navigation.cancel();
+        p.browser.reference_peek = None;
+        if let Some(editor) = &p.browser.editor {
+            window.focus(&editor.view.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_reference(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(p) = self.project_mut().filter(|p| p.files) else {
+            return;
+        };
+        let Some(peek) = p.browser.reference_peek.as_mut() else {
+            return;
+        };
+        let Some(target) = peek.locations.get(index) else {
+            return;
+        };
+        let path = target.path.clone();
+        peek.selected = index;
+        peek.problem.clear();
+        peek.preview_request.cancel();
+        cx.notify();
+        if let Some(d) = peek.preview.take().filter(|d| d.path == path) {
+            peek.show(d);
+            return;
+        }
+        let mut draft = None;
+        if let Some(doc) = p.browser.document.as_ref().filter(|d| d.path == path) {
+            if let Some(editor) = &p.browser.editor {
+                draft = Some(editor.value());
+            } else {
+                peek.show(doc.clone());
+                return;
+            }
+        }
+        let root = p.root.clone();
+        let instance = p.instance;
+        let token = peek.preview_request.next();
+        let cancel = token.clone();
+        let task = cx.background_spawn(async move {
+            let cancelled = || cancel.load(Ordering::Acquire);
+            ensure!(!cancelled(), "已取消");
+            if let Some(text) = draft {
+                return Ok(Document::new(path, false, text));
+            }
+            files::preview_cancellable(&root, &path, false, &cancelled)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(p) = app
+                    .project_mut()
+                    .filter(|p| p.files && p.instance == instance)
+                else {
+                    return;
+                };
+                let Some(peek) = p
+                    .browser
+                    .reference_peek
+                    .as_mut()
+                    .filter(|peek| peek.preview_request.accepts(&token))
+                else {
+                    return;
+                };
+                match result {
+                    Ok(doc) => peek.show(Arc::new(doc)),
+                    Err(error) => peek.problem = error.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn navigate_to_location(
+        &mut self,
+        location: lsp::Definition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(project) = self.project_mut() {
+            project.browser.reference_peek = None;
+        }
+        if let Some(project) = self.project_mut()
+            && project
+                .browser
+                .document
+                .as_ref()
+                .is_some_and(|document| document.path == location.path)
+        {
+            let browser = &mut project.browser;
+            browser.line = Some(location.line.max(1));
+            browser.column = Some(location.character.max(1));
+            browser.blame_popup = None;
+            browser.reveal_caret();
+            if let Some(editor) = &browser.editor {
+                let text = editor.value();
+                let offset = lsp::utf16_offset_at_position(
+                    &text,
+                    location.line.saturating_sub(1),
+                    location.character.saturating_sub(1),
+                );
+                editor.select(offset, 0);
+                window.focus(&editor.view.focus_handle(cx), cx);
+            } else {
+                let doc = browser.document.as_ref().unwrap();
+                let index = location
+                    .line
+                    .saturating_sub(1)
+                    .min(doc.starts.len().saturating_sub(1));
+                browser.line = Some(index + 1);
+                browser
+                    .scroll
+                    .scroll_to_item(index, gpui::ScrollStrategy::Center);
+                if let Some(wrapped) = &browser.wrapped {
+                    wrapped.scroll_to(gpui::ListOffset {
+                        item_ix: index,
+                        offset_in_item: px(0.),
+                    });
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let pending = if location.path.is_absolute() {
+            Pending::Library(location)
+        } else {
+            Pending::Link(location.path, Some(location.line), Some(location.character))
+        };
+        if !self.request_file_action(pending.clone(), window, cx) {
+            self.perform_pending(pending, window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn open_file_window(&mut self, cx: &mut Context<Self>) {
+        self.open_file_window_for(None, cx);
+    }
+
+    pub(super) fn open_file_in_window(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.open_file_window_for(Some(path), cx);
+    }
+
+    fn open_file_window_for(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(p) = self.project() else { return };
         let root = p.root.clone();
         if let Some(handle) = self.file_windows.get(&root)
             && handle
-                .update(cx, |_, window, _| window.activate_window())
+                .update(cx, |app, window, cx| {
+                    window.activate_window();
+                    if let Some(path) = path.clone() {
+                        let pending = Pending::Link(path, None, None);
+                        if !app.request_file_action(pending.clone(), window, cx) {
+                            app.perform_pending(pending, window, cx);
+                        }
+                    }
+                })
                 .is_ok()
         {
             return;
@@ -308,6 +796,7 @@ impl NullwaveApp {
         let bounds = Bounds::centered(None, size(px(1040.), px(720.)), cx);
         let title = format!("文件 · {}", p.name);
         let project = root.clone();
+        let target_path = path.clone();
         let parent = cx.weak_entity();
         let task = cx.open_window(
             WindowOptions {
@@ -332,7 +821,11 @@ impl NullwaveApp {
                     app.projects.push(p);
                     app.current = Some(0);
                     app.branch(0, cx);
-                    app.list(Source::Root, cx);
+                    if let Some(path) = target_path {
+                        app.perform_pending(Pending::Link(path, None, None), window, cx);
+                    } else {
+                        app.list(Source::Root, cx);
+                    }
                     let weak = cx.weak_entity();
                     window.on_window_should_close(cx, move |_window, cx| {
                         weak.update_in(cx, |app, window, cx| {
@@ -375,6 +868,21 @@ impl NullwaveApp {
             Pending::ClosePane => self.act(Action::Files, cx),
             Pending::Preview(path, line, column, query) => {
                 self.preview(path, line, column, query, cx)
+            }
+            Pending::Library(location) => {
+                self.focus(Field::None);
+                window.focus(&self.focus, cx);
+                if let Some(project) = self.project_mut() {
+                    project.browser.quick_open = false;
+                }
+                self.load_preview(
+                    location.path,
+                    Some(location.line),
+                    Some(location.character),
+                    None,
+                    true,
+                    cx,
+                );
             }
             Pending::Link(path, line, column) => {
                 self.focus(Field::None);
@@ -529,11 +1037,17 @@ impl NullwaveApp {
         let Some(p) = self.project() else { return };
         let b = &p.browser;
         let Some(d) = &b.document else { return };
-        if b.saving || d.diff || (d.image.is_some() && d.text.is_empty()) || b.editor.is_some() {
+        if b.saving
+            || d.diff
+            || d.is_library()
+            || (d.image.is_some() && d.text.is_empty())
+            || b.editor.is_some()
+        {
             return;
         }
         match Editor::new(
             &d.text,
+            &d.syntax,
             self.font_size * b.zoom as f32 / 100.,
             self.word_wrap,
             self.tab_size,
@@ -542,10 +1056,125 @@ impl NullwaveApp {
             cx,
         ) {
             Ok(editor) => {
+                if let Some(row) = b.line {
+                    let offset = lsp::utf16_offset_at_position(
+                        &d.text,
+                        row.saturating_sub(1),
+                        b.column.unwrap_or(1).saturating_sub(1),
+                    );
+                    editor.select(offset, 0);
+                }
+                let click_events = editor.command_clicks();
+                let instance = p.instance;
+                let document = d.clone();
+                let click_document = document.clone();
+                let syntax_updates = editor.syntax_updates();
                 self.focus(Field::None);
                 let b = &mut self.project_mut().unwrap().browser;
                 b.editor = Some(editor);
                 b.find = Default::default();
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(offset) = click_events.recv().await {
+                        let _ =
+                            this.update_in(cx, |app, window, cx| {
+                                let Some(index) = app
+                                    .projects
+                                    .iter()
+                                    .position(|project| project.instance == instance)
+                                else {
+                                    return;
+                                };
+                                let project = &app.projects[index];
+                                if app.current != Some(index)
+                                    || !project.files
+                                    || !project.browser.document.as_ref().is_some_and(|current| {
+                                        Arc::ptr_eq(current, &click_document)
+                                    })
+                                {
+                                    return;
+                                }
+                                let Some(editor) = &project.browser.editor else {
+                                    return;
+                                };
+                                editor.select(offset, 0);
+                                app.go_to_definition_from_click(window, cx);
+                            });
+                    }
+                })
+                .detach();
+                {
+                    let syntax_path = document.path.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        while syntax_updates.recv().await.is_ok() {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(120))
+                                .await;
+                            while syntax_updates.try_recv().is_ok() {}
+                            let snapshot =
+                                match this.update(cx, |app, _| {
+                                    app.projects
+                                        .iter()
+                                        .find(|project| project.instance == instance)
+                                        .filter(|project| project.files)
+                                        .filter(|project| {
+                                            project.browser.document.as_ref().is_some_and(
+                                                |current| Arc::ptr_eq(current, &document),
+                                            )
+                                        })
+                                        .and_then(|project| project.browser.editor.as_ref())
+                                        .map(Editor::value)
+                                }) {
+                                    Ok(Some(snapshot)) => snapshot,
+                                    _ => continue,
+                                };
+                            let path = syntax_path.clone();
+                            let source = snapshot.clone();
+                            let (starts, spans) = cx
+                                .background_spawn(async move {
+                                    let starts = editor::line_starts(&source);
+                                    let spans = (source.len() <= syntax::MAX_INPUT)
+                                        .then(|| syntax::source(&path, &source, &|| false));
+                                    (starts, spans)
+                                })
+                                .await;
+                            let _ = this.update_in(cx, |app, _, _| {
+                                let Some(index) = app
+                                    .projects
+                                    .iter()
+                                    .position(|project| project.instance == instance)
+                                else {
+                                    return;
+                                };
+                                if app.current != Some(index) {
+                                    return;
+                                }
+                                let Some(project) = app.projects.get_mut(index) else {
+                                    return;
+                                };
+                                if !project.files {
+                                    return;
+                                }
+                                let Some(current_document) = project.browser.document.as_ref()
+                                else {
+                                    return;
+                                };
+                                if !Arc::ptr_eq(current_document, &document)
+                                    || project
+                                        .browser
+                                        .editor
+                                        .as_ref()
+                                        .is_none_or(|editor| editor.value() != snapshot)
+                                {
+                                    return;
+                                }
+                                if let Some(editor) = &project.browser.editor {
+                                    editor.apply_layout(&snapshot, starts, spans.as_deref());
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }
             }
             Err(e) => self.notice = e.to_string(),
         }
@@ -607,7 +1236,8 @@ impl NullwaveApp {
         let Some(doc) = b.document.clone() else {
             return;
         };
-        if doc.diff || b.saving || (doc.image.is_some() && doc.text.is_empty()) {
+        if doc.diff || doc.is_library() || b.saving || (doc.image.is_some() && doc.text.is_empty())
+        {
             return;
         }
         let token = b.formatting.next();
@@ -740,8 +1370,12 @@ impl NullwaveApp {
                 "开启折行"
             });
         }
-        if doc.is_some() {
-            options.push("复制项目相对路径");
+        if let Some(document) = &doc {
+            options.push(if document.is_library() {
+                "复制库文件路径"
+            } else {
+                "复制项目相对路径"
+            });
         }
         let instance = p.instance;
         self.popup_options(
@@ -754,7 +1388,7 @@ impl NullwaveApp {
                     return;
                 };
                 match options[index] {
-                    "复制项目相对路径" => {
+                    "复制项目相对路径" | "复制库文件路径" => {
                         if let Some(d) = doc {
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 d.path.display().to_string(),
@@ -785,6 +1419,10 @@ impl NullwaveApp {
         let b = &mut p.browser;
         b.collapsed = false;
         if let Some(doc) = &b.document {
+            if doc.is_library() {
+                self.notice = "库源码位于项目文件树之外".into();
+                return;
+            }
             b.reveal = Some(doc.path.clone());
             for dir in doc
                 .path
@@ -937,6 +1575,28 @@ impl NullwaveApp {
             cx.notify();
             return true;
         }
+        if let Some(peek) = &b.reference_peek {
+            match key {
+                "escape" => self.close_references(window, cx),
+                "up" | "down" if !peek.locations.is_empty() => {
+                    let index = if key == "up" {
+                        peek.selected.saturating_sub(1)
+                    } else {
+                        (peek.selected + 1).min(peek.locations.len() - 1)
+                    };
+                    peek.scroll
+                        .scroll_to_item(index, gpui::ScrollStrategy::Center);
+                    self.select_reference(index, cx);
+                }
+                "enter" => {
+                    if let Some(target) = peek.target().cloned() {
+                        self.navigate_to_location(target, window, cx);
+                    }
+                }
+                _ => return false,
+            }
+            return true;
+        }
         if b.gitlens_view != GitLensView::None {
             match key {
                 "escape" => self.dismiss_lens(),
@@ -1080,5 +1740,82 @@ mod tests {
         assert_eq!(match_index_on_line(&starts, &hits, 2), Some(1));
         assert_eq!(match_index_on_line(&starts, &hits, 3), Some(2));
         assert_eq!(match_index_on_line(&starts, &hits, 4), None);
+    }
+
+    #[test]
+    fn references_group_files_deduplicate_and_ignore_late_previews() {
+        let loc = |file: &str, line| lsp::Definition {
+            path: file.into(),
+            line,
+            character: 2,
+            end_line: line,
+            end_character: 4,
+        };
+        let mut peek = ReferencePeek::results(vec![
+            loc("b.rs", 1),
+            loc("a.rs", 2),
+            loc("a.rs", 1),
+            loc("a.rs", 2),
+        ]);
+        assert_eq!(peek.locations.len(), 3);
+        assert_eq!(peek.target(), Some(&loc("a.rs", 1)));
+        peek.selected = 1;
+        peek.show(Arc::new(Document::new("b.rs".into(), false, "foo".into())));
+        assert!(peek.preview.is_none());
+        peek.show(Arc::new(Document::new(
+            "a.rs".into(),
+            false,
+            "one\ntwo".into(),
+        )));
+        assert_eq!(peek.preview.as_ref().unwrap().line(1), "two");
+        let old = peek.preview_request.next();
+        peek.preview_request.next();
+        assert!(!peek.preview_request.accepts(&old));
+    }
+
+    #[test]
+    fn definition_range_contains_single_and_multiline_positions() {
+        let definition = lsp::Definition {
+            path: PathBuf::from("src/lib.rs"),
+            line: 4,
+            character: 3,
+            end_line: 4,
+            end_character: 8,
+        };
+        assert!(definition_contains_position(
+            &definition,
+            Path::new("src/lib.rs"),
+            4,
+            3,
+        ));
+        assert!(!definition_contains_position(
+            &definition,
+            Path::new("src/lib.rs"),
+            4,
+            8,
+        ));
+
+        let multiline = lsp::Definition {
+            end_line: 6,
+            ..definition
+        };
+        assert!(definition_contains_position(
+            &multiline,
+            Path::new("src/lib.rs"),
+            5,
+            usize::MAX,
+        ));
+        assert!(definition_contains_position(
+            &multiline,
+            Path::new("src/lib.rs"),
+            6,
+            2,
+        ));
+        assert!(!definition_contains_position(
+            &multiline,
+            Path::new("src/lib.rs"),
+            7,
+            0,
+        ));
     }
 }

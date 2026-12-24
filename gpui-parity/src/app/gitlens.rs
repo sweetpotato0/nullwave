@@ -318,7 +318,11 @@ impl NullwaveApp {
             return;
         };
         let b = &mut p.browser;
-        let Some(doc) = b.document.as_ref().filter(|d| !d.diff && d.image.is_none()) else {
+        let Some(doc) = b
+            .document
+            .as_ref()
+            .filter(|d| !d.diff && !d.is_library() && d.image.is_none())
+        else {
             return;
         };
         if b.blame.is_some()
@@ -453,7 +457,11 @@ impl NullwaveApp {
             return;
         };
         let b = &mut p.browser;
-        let path = b.document.as_ref().map(|doc| doc.path.clone());
+        let path = b
+            .document
+            .as_ref()
+            .filter(|d| !d.is_library())
+            .map(|doc| doc.path.clone());
         if !graph && path.is_none() {
             self.notice = "先打开一个文件再查看提交历史".into();
             return;

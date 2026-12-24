@@ -528,6 +528,7 @@ fn parity_main(args: &[String]) -> Result<()> {
     let suite = match args {
         [arg] if arg == "--native-clicks" => return app::interaction::native_benchmark(),
         [arg] if arg == "--clicks" => return app::interaction::benchmark(),
+        [arg] if arg == "--file-clicks" => return app::interaction::file_clicks(),
         [arg] if arg == "--audit-live" => return audit::run(),
         #[cfg(feature = "live-capture")]
         [arg] if arg == "--live-app" => return live::run(live::Mode::App),

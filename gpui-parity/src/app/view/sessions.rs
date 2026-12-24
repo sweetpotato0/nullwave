@@ -707,8 +707,28 @@ impl NullwaveApp {
                 } else {
                     theme_muted()
                 };
-                for (k, (icon, title)) in op.labels().enumerate() {
+                for (k, (icon, title)) in op.labels().into_iter().enumerate() {
                     let target = op.preview(owner);
+                    let mut copy_labels = vec!["复制活动摘要".to_owned()];
+                    let mut copy_values = vec![title.clone()];
+                    if !op.input.is_empty() {
+                        copy_labels.push(if op.command {
+                            "复制命令".into()
+                        } else {
+                            "复制参数".into()
+                        });
+                        copy_values.push(op.input.clone());
+                    }
+                    if !op.detail.is_empty() {
+                        copy_labels.push("复制输出".into());
+                        copy_values.push(op.detail.clone());
+                    }
+                    let copy_text = [title.as_str(), op.input.as_str(), op.detail.as_str()]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    let copy_values = Arc::<[String]>::from(copy_values);
                     details = details.child(
                         action(
                             format!("preview-operation-{id}-{index}-{j}-{k}"),
@@ -719,6 +739,26 @@ impl NullwaveApp {
                                     app.activity_preview = Some(target.clone());
                                 }
                             },
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |app, _, window, cx| {
+                                let values = copy_values.clone();
+                                app.popup_options(
+                                    window,
+                                    cx,
+                                    usize::MAX,
+                                    copy_labels.clone(),
+                                    move |_, index, cx| {
+                                        if let Some(value) = values.get(index) {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                value.clone(),
+                                            ));
+                                        }
+                                    },
+                                );
+                                cx.stop_propagation();
+                            }),
                         )
                         .w_full()
                         .justify_start()
@@ -734,6 +774,21 @@ impl NullwaveApp {
                                 .font_family(self.typography.family())
                                 .min_w_0()
                                 .flex_1(),
+                        )
+                        .child(
+                            action(
+                                format!("copy-work-operation-{id}-{index}-{j}-{k}"),
+                                "复制执行内容",
+                                cx,
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                },
+                            )
+                            .flex_none()
+                            .size(px(20.))
+                            .child(label("⧉", 12., theme_muted())),
                         ),
                     );
                 }

@@ -3,7 +3,13 @@
 use super::*;
 use workbench_core::work_summary::{Kind, Work, agent_active};
 
-const LIMIT: usize = 64 * 1024;
+// Keep complete tool output rows available in the workbench. The transport
+// bounds a single record to 64 MiB, and this group budget keeps a sequence of
+// operations bounded as well. A work row has no operation-count cap. Swift's
+// transcript groups every consecutive tool item from one turn, so a long run
+// of reads/searches/lists must stay one row until a real message or turn
+// boundary appears.
+const LIMIT: usize = 64 * 1024 * 1024;
 fn clipped(text: &str, n: usize) -> String {
     if text.len() <= n {
         text.to_owned()
@@ -156,24 +162,22 @@ impl Operation {
         }
     }
 
-    pub fn labels(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
-        let fallback = self
+    pub fn labels(&self) -> Vec<(&'static str, String)> {
+        if self.commands.is_empty() {
+            return vec![(self.symbol(), self.label())];
+        }
+        let icon = if self.commands[0].0 == Kind::Read {
+            "book"
+        } else {
+            symbol(self.commands[0].0)
+        };
+        let phrase = self
             .commands
-            .is_empty()
-            .then(|| (self.symbol(), self.label()));
-        self.commands
             .iter()
-            .map(|(kind, phrase)| {
-                (
-                    if *kind == Kind::Read {
-                        "book"
-                    } else {
-                        symbol(*kind)
-                    },
-                    self.status_label(phrase),
-                )
-            })
-            .chain(fallback)
+            .map(|(_, phrase)| phrase.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        vec![(icon, self.status_label(&clipped(&phrase, 4096)))]
     }
     pub fn subtitle(&self) -> &'static str {
         if self.command {
@@ -223,7 +227,7 @@ impl Operation {
             "mcpToolCall" => item["result"]["content"].as_array(),
             _ => None,
         };
-        let mut available = 12 * 1024 * 1024;
+        let mut available = 64 * 1024 * 1024;
         for part in parts.into_iter().flatten().take(128) {
             if images.len() == 8 {
                 break;
@@ -236,6 +240,8 @@ impl Operation {
             }
             let src = part["path"]
                 .as_str()
+                .or(part["localPath"].as_str())
+                .or(part["uri"].as_str())
                 .or(part["url"].as_str())
                 .or(part["imageUrl"].as_str())
                 .or(part["image_url"].as_str());
@@ -490,6 +496,9 @@ impl Operation {
                 if let Some(path) = item["path"]
                     .as_str()
                     .or(item["savedPath"].as_str())
+                    .or(item["url"].as_str())
+                    .or(item["imageUrl"].as_str())
+                    .or(item["image_url"].as_str())
                     .filter(|s| !s.is_empty() && s.len() <= 8192)
                 {
                     images.push(Arc::from(path));
@@ -568,6 +577,14 @@ pub(in crate::app) struct WorkGroup {
     pub running: bool,
 }
 impl WorkGroup {
+    fn can_append(&self, op: &Operation) -> bool {
+        !op.declined
+            && self
+                .items
+                .last()
+                .is_some_and(|last| !last.declined && last.turn == op.turn)
+    }
+
     fn refresh(&mut self) -> String {
         let mut counts = Work::default();
         let mut seen = std::collections::HashSet::new();
@@ -689,14 +706,7 @@ impl Chat {
                 let i = self.messages.len().checked_sub(1)?;
                 self.work
                     .get(&i)
-                    .filter(|g| {
-                        !op.declined
-                            && g.items.len() < 64
-                            && g.bytes + op.detail.len() <= LIMIT
-                            && g.items
-                                .last()
-                                .is_some_and(|last| !last.declined && last.turn == op.turn)
-                    })
+                    .filter(|g| g.bytes + op.detail.len() <= LIMIT && g.can_append(&op))
                     .map(|_| i)
             })
             .unwrap_or_else(|| {
@@ -777,7 +787,7 @@ mod tests {
         }
         assert_eq!(chat.messages.len(), 2);
         assert_eq!(chat.messages[0].1, "执行了 2 条命令");
-        assert!(chat.work[&0].items[0].detail.len() <= 65536);
+        assert!(chat.work[&0].items[0].detail.len() <= LIMIT);
         assert!(chat.work[&1].items[0].running);
         chat.handle(Event::Cancelled);
         assert!(chat.work[&1].items[0].interrupted);
@@ -869,6 +879,100 @@ mod tests {
         assert_eq!(chat.messages[1].1, "新增了 1 个文件 · 重命名了 1 个文件");
         assert!(chat.work[&1].items[0].detail.contains("hello"));
     }
+
+    #[test]
+    fn consecutive_read_search_and_list_items_share_one_work_row() {
+        let mut chat = Chat::default();
+        for n in 0..80 {
+            let (kind, path, query) = match n % 3 {
+                0 => ("read", format!("src/file-{n}.rs"), "".to_owned()),
+                1 => ("search", "src".to_owned(), format!("needle-{n}")),
+                _ => ("listFiles", format!("src/dir-{n}"), "".to_owned()),
+            };
+            let item = json!({
+                "id": format!("operation-{n}"),
+                "type": "commandExecution",
+                "command": format!("tool-{n}"),
+                "commandActions": [{
+                    "type": kind,
+                    "path": path,
+                    "query": query
+                }],
+                "status": "completed"
+            });
+            chat.handle(Event::Work(
+                Operation::parse(&item, "same-turn", false).unwrap(),
+            ));
+        }
+
+        assert_eq!(chat.messages.len(), 1);
+        assert_eq!(chat.work.len(), 1);
+        assert_eq!(chat.work[&0].items.len(), 80);
+        assert_eq!(
+            chat.messages[0].1,
+            "已读取 27 个文件 · 已搜索文件 27 次 · 已列出文件 26 次"
+        );
+    }
+
+    #[test]
+    fn a_message_breaks_a_work_run_even_when_the_turn_is_the_same() {
+        let mut chat = Chat::default();
+        let operation = |id: &str| {
+            Operation::parse(
+                &json!({
+                    "id": id,
+                    "type": "commandExecution",
+                    "command": id,
+                    "commandActions": [{"type": "read", "path": format!("{id}.rs")}],
+                    "status": "completed"
+                }),
+                "same-turn",
+                false,
+            )
+            .unwrap()
+        };
+
+        chat.handle(Event::Work(operation("before")));
+        chat.handle(Event::Text("Codex".into(), "中间消息".into()));
+        chat.handle(Event::Work(operation("after")));
+
+        assert_eq!(chat.messages.len(), 3);
+        assert_eq!(chat.work.len(), 2);
+        assert_eq!(chat.messages[0].1, "已读取 1 个文件");
+        assert_eq!(chat.messages[2].1, "已读取 1 个文件");
+    }
+
+    #[test]
+    fn snapshot_replay_keeps_a_contiguous_work_run_together() {
+        let mut chat = Chat {
+            read_only: true,
+            ..Default::default()
+        };
+        let events = (0..3)
+            .map(|n| {
+                Event::Work(
+                    Operation::parse(
+                        &json!({
+                            "id": format!("snapshot-{n}"),
+                            "type": "commandExecution",
+                            "command": format!("cat {n}"),
+                            "commandActions": [{"type": "read", "path": format!("{n}.md")}],
+                            "status": "completed"
+                        }),
+                        "snapshot-turn",
+                        false,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+
+        chat.handle(Event::Snapshot(events));
+        assert_eq!(chat.messages.len(), 1);
+        assert_eq!(chat.work[&0].items.len(), 3);
+        assert_eq!(chat.messages[0].1, "已读取 3 个文件");
+    }
+
     #[test]
     fn preview_tracks_only_the_selected_operation_across_snapshots() {
         let mut chat = Chat {
@@ -889,8 +993,12 @@ mod tests {
         assert_eq!(current.exit_code, Some(1));
         assert_eq!(current.input, "cat a; ls src");
         assert_eq!(
-            current.labels().map(|s| s.1).collect::<Vec<_>>(),
-            ["失败 · 读取 a", "失败 · 浏览 src"]
+            current
+                .labels()
+                .into_iter()
+                .map(|s| s.1)
+                .collect::<Vec<_>>(),
+            ["失败 · 读取 a · 浏览 src"]
         );
         assert!(key.resolve((owner.0, Uuid::new_v4()), &chat).is_none());
         chat.handle(Event::Snapshot(vec![op("b")]));
@@ -910,5 +1018,46 @@ mod tests {
         assert_eq!(chat.expanded.iter().copied().collect::<Vec<_>>(), [1]);
         chat.handle(Event::Snapshot(vec![op("b")]));
         assert!(chat.expanded.is_empty());
+    }
+
+    #[test]
+    fn work_image_variants_keep_local_references_and_embedded_data() {
+        let local = Operation::parse(
+            &json!({"id":"image","type":"imageView","path":"assets/screen.png"}),
+            "turn",
+            false,
+        )
+        .unwrap();
+        assert_eq!(&*local.images[0], "assets/screen.png");
+
+        let embedded = Operation::parse(
+            &json!({
+                "id":"output",
+                "type":"functionCallOutput",
+                "output":[{"type":"output_image","mimeType":"image/png","data":"AQID"}]
+            }),
+            "turn",
+            false,
+        )
+        .unwrap();
+        assert_eq!(&*embedded.images[0], "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn workbench_keeps_tool_output_larger_than_sixteen_mib() {
+        let output = "x".repeat(17 * 1024 * 1024);
+        let operation = Operation::parse(
+            &json!({
+                "id": "large-output",
+                "type": "commandExecution",
+                "command": "cat large.log",
+                "aggregatedOutput": output,
+                "status": "completed"
+            }),
+            "turn",
+            false,
+        )
+        .unwrap();
+        assert!(operation.detail.len() > 16 * 1024 * 1024);
     }
 }

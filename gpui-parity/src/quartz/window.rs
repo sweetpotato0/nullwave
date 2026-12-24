@@ -11,16 +11,17 @@ use trace::{Raster, Viewport};
 #[derive(Default)]
 pub(super) struct Backdrop {
     layer: Option<Retained<CALayer>>,
-    geometry: Option<(f32, f32, f32)>,
+    geometry: Option<(f32, f32, f32, Option<bool>)>,
     mask: OverlayMask,
 }
 impl Backdrop {
-    pub fn update(&mut self, window: &Window, enabled: bool) -> bool {
+    pub fn update(&mut self, window: &Window, enabled: bool, tidal: Option<bool>) -> bool {
         let viewport = window.viewport_size();
         let metrics = (
             f32::from(viewport.width),
             f32::from(viewport.height),
             window.scale_factor(),
+            tidal,
         );
         if enabled && self.geometry == Some(metrics) {
             return true;
@@ -50,12 +51,16 @@ impl Backdrop {
         layer.setContentsScale(metrics.2.into());
         // The sidebar can insert text fields after this layer is mounted.
         layer.setZPosition(1.);
-        add_aurora(
-            &layer,
-            CGSize::new(metrics.0.into(), metrics.1.into()),
-            frame,
-            metrics.2.into(),
-        );
+        if let Some(moving) = tidal {
+            tidal::install(&layer, moving);
+        } else {
+            add_aurora(
+                &layer,
+                CGSize::new(metrics.0.into(), metrics.1.into()),
+                frame,
+                metrics.2.into(),
+            );
+        }
         parent.addSublayer(&layer);
         CATransaction::commit();
         self.layer = Some(layer);

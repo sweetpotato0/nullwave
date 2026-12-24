@@ -470,7 +470,6 @@ impl NullwaveApp {
                     ("轨道环", "◎", 0x82d9f1),
                     ("霓虹地平线", "☼", 0xe77bdb),
                     ("流星跃迁", "✺", 0x75baff),
-                    ("全息花瓣", "❋", 0xbb8aff),
                 ];
                 let mut ambience = card()
                     .child(
@@ -521,6 +520,11 @@ impl NullwaveApp {
                             .bg(rgb(current.base))
                             .border_1()
                             .border_color(rgba((current.edge << 8) | 0xaa))
+                            .child(if self.backdrop_name == "潮汐流线" {
+                                crate::quartz::tidal::preview(self.backdrop_motion(window))
+                            } else {
+                                backdrop_scene(&self.backdrop_name, 500., 104., self.backdrop_phase)
+                            })
                             .child(
                                 col()
                                     .justify_center()
@@ -544,8 +548,7 @@ impl NullwaveApp {
                                     .child(label("当前桌面背景预览", 10., theme_muted())),
                             ),
                     );
-                let visible_scenes = if self.backdrop_more { scenes.len() } else { 3 };
-                for (row_index, chunk) in scenes[..visible_scenes].chunks(3).enumerate() {
+                for (row_index, chunk) in scenes.chunks(3).enumerate() {
                     let mut scene_row = row().w_full().gap(px(8.));
                     for (column, (scene, symbol, accent)) in chunk.iter().copied().enumerate() {
                         let index = row_index * 3 + column;
@@ -566,7 +569,7 @@ impl NullwaveApp {
                             .flex_1()
                             .justify_start()
                             .gap(px(8.))
-                            .h(px(38.))
+                            .h(px(42.))
                             .px(px(11.))
                             .rounded(px(12.))
                             .bg(if selected {
@@ -580,10 +583,10 @@ impl NullwaveApp {
                             } else {
                                 rgba((theme_edge() << 8) | 0xb3)
                             })
-                            .child(label(symbol, 14., accent))
+                            .child(label(symbol, 16., accent))
                             .child(label(
                                 scene,
-                                10.,
+                                12.,
                                 if selected {
                                     theme_text()
                                 } else {
@@ -597,29 +600,6 @@ impl NullwaveApp {
                     }
                     ambience = ambience.child(scene_row);
                 }
-                ambience = ambience.child(
-                    action(
-                        "settings-backdrop-more",
-                        "展开其他动态场景",
-                        cx,
-                        |app, _, cx| {
-                            app.backdrop_more = !app.backdrop_more;
-                            cx.notify();
-                        },
-                    )
-                    .justify_start()
-                    .h(px(30.))
-                    .px(px(3.))
-                    .child(label(
-                        if self.backdrop_more {
-                            "其他动态场景  ⌃"
-                        } else {
-                            "其他动态场景  ⌄"
-                        },
-                        11.,
-                        theme_muted(),
-                    )),
-                );
                 let static_selected = self.backdrop_name == "纯净深色";
                 ambience = ambience.child(
                     action(
@@ -1296,7 +1276,7 @@ impl NullwaveApp {
                     .child(label("人工收件箱类别", 13., theme_text()).font_weight(Weight::SEMIBOLD))
                     .child(label(
                         "每一类操作都可以单独进入人工收件箱，项目和任务可以覆盖这些默认值。",
-                        10.,
+                        12.,
                         theme_muted(),
                     ));
                 for (index, (key, name, detail)) in approvals.into_iter().enumerate() {
@@ -1350,7 +1330,7 @@ impl NullwaveApp {
                     .child(label("运行预算", 13., theme_text()).font_weight(Weight::SEMIBOLD))
                     .child(label(
                         "留空表示不限制。运行期间持续检查时长和可用的模型费用估算，结束时校正累计用量。工具次数统计协作工具和 Codex 报告的原生工具调用。",
-                        10.,
+                        11.,
                         theme_muted(),
                     ));
                 for (index, name, placeholder, suffix) in budget_fields {
@@ -1566,9 +1546,7 @@ impl NullwaveApp {
                         .child(div().h(px(1.)).w_full().bg(rgb(theme_edge())))
                         .child(options);
                 }
-                let language_server_enabled = self.language_server.enabled();
                 let language_server_open = self.plugin_open[2];
-                let language_server_status = self.language_server.status().label();
                 let mut language_server_plugin = card()
                     .rounded(px(14.))
                     .gap(px(14.))
@@ -1603,27 +1581,10 @@ impl NullwaveApp {
                                             .font_weight(Weight::SEMIBOLD),
                                     )
                                     .child(label(
-                                        "为 Rust、Go 和 Python 提供代码定义跳转",
+                                        "分别管理 Rust、Go 和 Python 的代码跳转服务",
                                         11.,
                                         theme_muted(),
                                     )),
-                            )
-                            .child(
-                                action(
-                                    "settings-language-server-toggle",
-                                    "启用或禁用语言服务器",
-                                    cx,
-                                    |app, _, cx| {
-                                        app.set_language_server_enabled(
-                                            !app.language_server.enabled(),
-                                            cx,
-                                        );
-                                    },
-                                )
-                                .w(px(42.))
-                                .h(px(30.))
-                                .flex_none()
-                                .child(switch(language_server_enabled)),
                             )
                             .child(
                                 action(
@@ -1656,16 +1617,84 @@ impl NullwaveApp {
                             ),
                     );
                 if language_server_open {
+                    let mut options = col().gap(px(2.));
+                    for language in lsp::Language::ALL {
+                        let enabled = self.language_server.enabled(language);
+                        let status = self.language_server.status(language).label();
+                        let toggle_language = language;
+                        let detail_language = language.display_name();
+                        let toggle_id = format!(
+                            "settings-language-server-{}-toggle",
+                            language.display_name().to_ascii_lowercase()
+                        );
+                        options = options.child(
+                            row()
+                                .h(px(48.))
+                                .gap(px(9.))
+                                .items_center()
+                                .child(
+                                    col()
+                                        .flex_1()
+                                        .gap(px(3.))
+                                        .child(
+                                            label(detail_language, 11., theme_text())
+                                                .font_weight(Weight::MEDIUM),
+                                        )
+                                        .child(label(status, 9.5, theme_muted())),
+                                )
+                                .child(
+                                    action(
+                                        toggle_id,
+                                        format!("启用或禁用 {detail_language} 语言服务器"),
+                                        cx,
+                                        move |app, _, cx| {
+                                            app.set_language_server_enabled_for(
+                                                toggle_language,
+                                                !app.language_server.enabled(toggle_language),
+                                                cx,
+                                            );
+                                        },
+                                    )
+                                    .w(px(42.))
+                                    .h(px(30.))
+                                    .flex_none()
+                                    .child(switch(enabled)),
+                                ),
+                        );
+                    }
+                    if let Some(project) = self.project()
+                        && let Some(document) = project.browser.document.as_ref()
+                        && let Some(language) = lsp::Language::for_path(&document.path)
+                        && matches!(
+                            self.language_server.status(language),
+                            lsp::Status::Failed(_)
+                        )
+                    {
+                        let root = project.root.clone();
+                        let retry_language = language;
+                        options = options.child(
+                            action(
+                                "settings-language-server-retry",
+                                "重新启动当前语言服务器",
+                                cx,
+                                move |app, _, cx| {
+                                    app.retry_language_server(&root, retry_language, cx);
+                                },
+                            )
+                            .h(px(30.))
+                            .px(px(8.))
+                            .child(label(
+                                "重新启动当前语言服务器",
+                                10.,
+                                theme_accent(),
+                            )),
+                        );
+                    }
                     language_server_plugin = language_server_plugin
                         .child(div().h(px(1.)).w_full().bg(rgb(theme_edge())))
-                        .child(
-                            col()
-                                .gap(px(4.))
-                                .child(label("运行状态", 10., theme_text()))
-                                .child(label(language_server_status, 10., theme_muted())),
-                        )
+                        .child(options)
                         .child(label(
-                            "打开 .rs、.go、.py 或 .pyi 文件后按 F12。需安装 rust-analyzer、gopls 或 Python LSP。",
+                            "打开 .rs、.go、.py 或 .pyi 文件后按 F12。首次使用前需安装对应语言服务器。",
                             10.,
                             theme_muted(),
                         ));
@@ -3891,10 +3920,10 @@ impl NullwaveApp {
                 ("retrospective", "复盘"),
                 ("generic", "其他交付"),
             ];
-            let form_height = (h - 64.).min(if self.room_formal { 630. } else { 440. });
+            let form_height = (h - 40.).min(if self.room_formal { 670. } else { 500. });
             let mut form = col()
                 .id("room-task-composer")
-                .w(px(520.))
+                .w(px(560.))
                 .h(px(form_height))
                 .overflow_y_scroll()
                 .gap(px(13.))
@@ -3912,15 +3941,20 @@ impl NullwaveApp {
                                 .font_weight(Weight::SEMIBOLD),
                         )
                         .child(div().flex_1())
-                        .child(chip("取消", cx, |app, _, cx| {
-                            app.room_form = false;
-                            app.focus(Field::None);
-                            cx.notify();
-                        })),
+                        .child(
+                            action("room-form-close", "取消", cx, |app, _, cx| {
+                                app.room_form = false;
+                                app.focus(Field::None);
+                                cx.notify();
+                            })
+                            .px(px(9.))
+                            .h(px(28.))
+                            .child(label("取消", 12., theme_text())),
+                        ),
                 )
                 .child(label(
                     "正式任务会在完成前检查成功条件、必需产物和评审状态。探索任务可以只保留会话结果。",
-                    11.,
+                    12.,
                     theme_muted(),
                 ))
                 .child(input_box(
@@ -3989,7 +4023,7 @@ impl NullwaveApp {
                     })
                     .child(label(
                         title,
-                        9.,
+                        11.,
                         if selected {
                             theme_text()
                         } else {
@@ -4029,7 +4063,7 @@ impl NullwaveApp {
                     })
                     .child(label(
                         title,
-                        9.,
+                        11.,
                         if selected {
                             theme_accent()
                         } else {
@@ -4075,7 +4109,7 @@ impl NullwaveApp {
                     ))
                     .child(label(
                         "为代码 Agent 开启独立 Worktree",
-                        10.,
+                        11.,
                         theme_text(),
                     )),
                 )
@@ -4085,7 +4119,7 @@ impl NullwaveApp {
                     } else {
                         "默认使用项目目录策略，不自动创建 Worktree。"
                     },
-                    9.,
+                    11.,
                     theme_muted(),
                 ));
             if self.room_formal {
@@ -4128,7 +4162,7 @@ impl NullwaveApp {
                                 } else {
                                     title.into()
                                 },
-                                9.,
+                                11.,
                                 if selected {
                                     theme_accent()
                                 } else {
@@ -4168,30 +4202,54 @@ impl NullwaveApp {
                     ))
                     .child(label(
                         "允许符合策略的低风险自动完成",
-                        10.,
+                        11.,
                         theme_text(),
                     )),
                 );
             }
+            let can_create = !self.room_title.trim().is_empty()
+                && !self.room_objective.trim().is_empty()
+                && (!self.room_formal
+                    || (!self.room_success.trim().is_empty() && self.room_required_artifacts != 0));
+            let create_button = if can_create {
+                action("room-form-create", "创建任务", cx, |app, _, cx| {
+                    app.act(Action::RoomCreate, cx)
+                })
+                .px(px(12.))
+                .h(px(34.))
+                .rounded(px(8.))
+                .bg(rgb(theme_accent()))
+                .child(label("创建任务", 12., theme_base()))
+                .into_any_element()
+            } else {
+                row()
+                    .id("room-form-create-disabled")
+                    .role(Role::Button)
+                    .aria_label("创建任务")
+                    .justify_center()
+                    .px(px(12.))
+                    .h(px(34.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme_accent()))
+                    .opacity(0.4)
+                    .child(label("创建任务", 12., theme_base()))
+                    .into_any_element()
+            };
             form = form.child(
                 row()
                     .justify_end()
                     .gap(px(8.))
-                    .child(chip("取消", cx, |app, _, cx| {
-                        app.room_form = false;
-                        app.focus(Field::None);
-                        cx.notify();
-                    }))
                     .child(
-                        action("room-form-create", "创建任务", cx, |app, _, cx| {
-                            app.act(Action::RoomCreate, cx)
+                        action("room-form-cancel", "取消", cx, |app, _, cx| {
+                            app.room_form = false;
+                            app.focus(Field::None);
+                            cx.notify();
                         })
-                        .px(px(12.))
-                        .h(px(30.))
-                        .rounded(px(8.))
-                        .bg(rgb(theme_accent()))
-                        .child(label("创建任务", 10., theme_base())),
-                    ),
+                        .px(px(9.))
+                        .h(px(32.))
+                        .child(label("取消", 12., theme_text())),
+                    )
+                    .child(create_button),
             );
             let close = cx.listener(|app, _, _, cx| {
                 app.room_form = false;

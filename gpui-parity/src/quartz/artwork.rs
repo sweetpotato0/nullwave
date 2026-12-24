@@ -116,6 +116,9 @@ fn alerts_and_large_session_counts_reserve_their_actual_space() {
     }
 }
 
+/// Shared by the rasterized file row and the GPUI session rows and hit targets.
+pub const PROJECT_CHILD_INSET: f32 = 18.;
+
 #[derive(Clone, PartialEq)]
 pub struct ProjectRow {
     pub pinned: bool,
@@ -195,11 +198,17 @@ impl Artwork {
     pub fn update_beam(&mut self, window: &Window, width: f32, animate: bool) {
         self.beam.update(window, width, animate);
     }
-    pub fn update_backdrop(&mut self, window: &Window, enabled: bool, launcher: bool) -> bool {
+    pub fn update_backdrop(
+        &mut self,
+        window: &Window,
+        enabled: bool,
+        launcher: bool,
+        tidal: Option<bool>,
+    ) -> bool {
         if !launcher {
             self.header.clear();
         }
-        self.native = self.backdrop.update(window, enabled);
+        self.native = self.backdrop.update(window, enabled, tidal);
         self.native
     }
     pub fn exclude_overlay(&mut self, bounds: &[gpui::Bounds<gpui::Pixels>]) {

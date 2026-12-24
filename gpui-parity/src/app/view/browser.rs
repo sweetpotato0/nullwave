@@ -674,6 +674,7 @@ impl NullwaveApp {
                         }
                         .to_string_lossy()
                         .into_owned();
+                        let context_path = entry.path.clone();
                         let depth = if nested {
                             0
                         } else {
@@ -681,6 +682,7 @@ impl NullwaveApp {
                         };
                         let click = entity.clone();
                         let insert = entity.clone();
+                        let context_menu_owner = entity.clone();
                         let icon = if entry.folder {
                             Art::Symbol("folder", 12, theme_palette().swatches[1])
                         } else {
@@ -723,6 +725,14 @@ impl NullwaveApp {
                                     app.open_entry(i, false, window, cx);
                                     cx.notify()
                                 });
+                            })
+                            .when(!entry.folder, |d| {
+                                d.on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                                    let _ = context_menu_owner.update(cx, |app, cx| {
+                                        app.file_row_context_menu(context_path.clone(), window, cx);
+                                    });
+                                    cx.stop_propagation();
+                                })
                             })
                             .when(!nested, |d| {
                                 d.child(
@@ -879,7 +889,8 @@ impl NullwaveApp {
         let lens = store::flag("nullwave.plugin.gitLens.enabled", false);
         let image = doc.is_some_and(|d| d.image.is_some()) && b.editor.is_none();
         let changing = b.source == Source::Changes;
-        let editable = doc.is_some_and(|d| !d.diff && (!image || !d.text.is_empty()));
+        let editable =
+            doc.is_some_and(|d| !d.diff && !d.is_library() && (!image || !d.text.is_empty()));
         if !image || editable {
             if b.editor.is_some() {
                 controls = controls
@@ -1039,7 +1050,7 @@ impl NullwaveApp {
                     "clock.arrow.circlepath",
                     "提交历史",
                     Action::GitLensHistory,
-                    doc.is_some() && !changing && b.editor.is_none(),
+                    doc.is_some_and(|d| !d.is_library()) && !changing && b.editor.is_none(),
                 ),
                 (
                     "graph",
@@ -1070,7 +1081,7 @@ impl NullwaveApp {
             "at",
             "引用当前文件",
             Some(theme_accent()),
-            doc.is_some(),
+            doc.is_some_and(|d| !d.is_library()),
             |a, w, cx| {
                 if let Some(d) = a.project().and_then(|p| p.browser.document.clone()) {
                     if !a.request_file_action(Pending::Reference(d.path.clone()), w, cx) {
@@ -1105,8 +1116,13 @@ impl NullwaveApp {
             .px(px(10.))
             .gap(px(7.))
             .child(art.element(icon, 15., 15., window))
+            .when(d.is_some_and(|d| d.is_library()), |bar| {
+                bar.child(label("库源码 · 只读", 11., theme_accent()).flex_none())
+            })
             .child(
                 label(title, 12., theme_text())
+                    .min_w_0()
+                    .line_clamp(1)
                     .font_family(MONO)
                     .font_weight(Weight::SEMIBOLD)
                     .flex_1(),
@@ -1248,7 +1264,53 @@ impl NullwaveApp {
         header
     }
 
-    pub(super) fn browser(&mut self, l: Layout, window: &mut Window, cx: &Context<Self>) -> Div {
+    fn update_source_caret(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let active = window.is_visible()
+            && window.is_window_active()
+            && self.panel.is_none()
+            && self.field == Field::None;
+        let Some(p) = self.project_mut() else { return };
+        let b = &mut p.browser;
+        if !active
+            || b.line.is_none()
+            || b.editor.is_some()
+            || b.reference_peek.is_some()
+            || b.quick_open
+            || b.gitlens_view != GitLensView::None
+            || b.document
+                .as_ref()
+                .is_none_or(|d| d.image.is_some() || (d.reading.is_some() && !b.markdown_source))
+        {
+            b.reset_caret();
+            return;
+        }
+        if b.caret_timer.is_none() {
+            let instance = p.instance;
+            b.caret_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    let Some(p) = app.projects.iter_mut().find(|p| p.instance == instance) else {
+                        return;
+                    };
+                    p.browser.caret_timer = None;
+                    if p.files && p.browser.editor.is_none() {
+                        p.browser.caret_hidden = !p.browser.caret_hidden;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+    }
+
+    pub(super) fn browser(
+        &mut self,
+        l: Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.update_source_caret(window, cx);
         let browser = row()
             .size_full()
             .relative()
@@ -1267,6 +1329,7 @@ impl NullwaveApp {
         if let Some(editor) = &b.editor
             && self.panel.is_none()
             && !b.quick_open
+            && b.reference_peek.is_none()
             && b.gitlens_view == GitLensView::None
         {
             body = body.child(
@@ -1317,6 +1380,8 @@ impl NullwaveApp {
             } else {
                 let selected = b.line;
                 let selected_column = b.column;
+                let reveal_column = b.reveal_column.clone();
+                let caret_visible = !b.caret_hidden;
                 let size = self.font_size * b.zoom as f32 / 100.;
                 let line_height = self.typography.line(size);
                 let family = self.typography.family();
@@ -1347,35 +1412,77 @@ impl NullwaveApp {
                     } else {
                         theme_text()
                     };
-                    let line = reading::source_line_with_cursor(
+                    let column = (selected == Some(i + 1)).then_some(selected_column.unwrap_or(1));
+                    let (line, caret) = reading::source_line_with_cursor(
                         text,
                         doc.starts[i],
                         &indent,
                         &doc.syntax,
                         hit.as_ref(),
-                        (selected == Some(i + 1))
-                            .then_some(selected_column)
-                            .flatten(),
+                        column,
                     );
+                    let layout = line.layout().clone();
+                    let caret_layout = layout.clone();
+                    let scroll = reveal_column
+                        .clone()
+                        .filter(|_| !word_wrap && column.is_some());
                     let select = entity.clone();
+                    let source = doc.clone();
+                    let navigation_indent = indent.clone();
+                    let navigation_hit = hit.clone();
                     row()
                         .id(("document-line", i))
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| {
-                            let _ = select.update(cx, |app, cx| {
-                                if let Some(project) = app.project_mut() {
-                                    project.browser.line = Some(i + 1);
-                                    project.browser.column = None;
-                                    project.browser.blame_popup = None;
+                        .cursor_text()
+                        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                            let command = event.modifiers.platform;
+                            let index = if command {
+                                layout.index_for_position(event.position)
+                            } else if let Some(line) = layout.line_layout_for_index(0) {
+                                line.closest_index_for_position(
+                                    event.position - layout.bounds().origin,
+                                    layout.line_height(),
+                                )
+                            } else {
+                                Err(0)
+                            };
+                            let text = source.line(i);
+                            let byte = reading::source_byte_at_display_index(
+                                text,
+                                source.starts[i],
+                                &navigation_indent,
+                                navigation_hit.as_ref(),
+                                column,
+                                index.unwrap_or_else(|i| i),
+                            );
+                            let col = text[..byte].encode_utf16().count() + 1;
+                            select.update(cx, |app, cx| {
+                                let Some(p) = app.project_mut().filter(|p| {
+                                    p.files
+                                        && p.browser
+                                            .document
+                                            .as_ref()
+                                            .is_some_and(|d| Arc::ptr_eq(d, &source))
+                                }) else {
+                                    return;
+                                };
+                                let b = &mut p.browser;
+                                if b.line != Some(i + 1) {
+                                    b.reveal_column = None;
+                                }
+                                b.line = Some(i + 1);
+                                b.column = Some(col);
+                                b.reset_caret();
+                                b.blame_popup = None;
+                                app.focus(Field::None);
+                                window.focus(&app.focus, cx);
+                                if command && index.is_ok() && byte < text.len() {
+                                    app.go_to_definition_from_click(window, cx);
                                 }
                                 cx.notify();
                             });
                         })
                         .min_h(px(line_height))
                         .items_start()
-                        .when(selected == Some(i + 1), |d| {
-                            d.bg(theme_tint(theme_accent(), 33))
-                        })
                         .gap(px(6.))
                         .font_family(family.clone())
                         .font_weight(weight)
@@ -1405,7 +1512,46 @@ impl NullwaveApp {
                                 .when(word_wrap, |d| d.whitespace_normal())
                                 .id(("source-text", i))
                                 .when(!word_wrap, |d| d.whitespace_nowrap().overflow_x_scroll())
-                                .child(line),
+                                .when_some(scroll.as_ref(), |d, (handle, _)| d.track_scroll(handle))
+                                .relative()
+                                .child(line)
+                                .when_some(caret.filter(|_| caret_visible), |d, caret| {
+                                    d.child(
+                                        gpui::canvas(
+                                            |_, _, _| (),
+                                            move |_, _, w, _| {
+                                                let pos = caret_layout
+                                                    .position_for_index(caret)
+                                                    .unwrap_or(caret_layout.bounds().origin);
+                                                if let Some((handle, pending)) = &scroll
+                                                    && pending.replace(false)
+                                                {
+                                                    let bounds = handle.bounds();
+                                                    if pos.x < bounds.left()
+                                                        || pos.x + px(2.) > bounds.right()
+                                                    {
+                                                        let x = (pos.x
+                                                            - caret_layout.bounds().left()
+                                                            - bounds.size.width * 0.5)
+                                                            .max(px(0.))
+                                                            .min(handle.max_offset().x);
+                                                        handle.set_offset(point(-x, px(0.)));
+                                                        w.request_animation_frame();
+                                                    }
+                                                }
+                                                w.paint_quad(gpui::fill(
+                                                    Bounds::new(
+                                                        pos,
+                                                        gpui::size(px(1.25), px(line_height)),
+                                                    ),
+                                                    rgb(theme_accent()),
+                                                ));
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                }),
                         )
                         .when_some(
                             blame
@@ -1481,6 +1627,9 @@ impl NullwaveApp {
             )));
         }
         let mut browser = browser.child(body);
+        if let Some(peek) = &b.reference_peek {
+            browser = browser.child(references::panel(peek, self, l, cx));
+        }
         if b.quick_open {
             browser = browser.child(
                 row()

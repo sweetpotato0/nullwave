@@ -59,6 +59,24 @@ pub(super) fn project_file(root: &Path, path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Only used for absolute source paths returned by a local language server.
+/// Walk from / with O_NOFOLLOW on every component, including on later reopens.
+pub(super) fn library_file(path: &Path) -> Result<File> {
+    ensure!(
+        super::lsp::Language::for_path(path).is_some(),
+        "仅支持查看 Rust、Go 和 Python 库源码"
+    );
+    let relative = path.strip_prefix("/").context("库定义路径无效")?;
+    project_file(Path::new("/"), relative)
+}
+
+pub(super) fn library_preview(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Document> {
+    ensure!(!cancelled(), "已取消");
+    let text = read(&library_file(path)?)?;
+    ensure!(!cancelled(), "已取消");
+    Ok(Document::parse(path.to_owned(), false, text, cancelled))
+}
+
 fn read(file: &File) -> Result<String> {
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "请选择普通文件");
@@ -329,6 +347,10 @@ pub struct Document {
     pub syntax: Vec<syntax::Span>,
 }
 impl Document {
+    pub fn is_library(&self) -> bool {
+        self.path.is_absolute()
+    }
+
     pub fn from_saved(path: PathBuf, text: String) -> Self {
         let mut document = Self::new(path, false, text);
         if extension(&document.path) == "svg" {
@@ -855,6 +877,30 @@ mod tests {
         assert!(list(dir.path(), &Source::Content("x".repeat(1025)), &|| false).is_err());
         Ok(())
     }
+    #[test]
+    fn library_reader_is_bounded_cancellable_and_separate_from_project_io() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        for name in ["lib.rs", "foo.go", "api.py", "types.pyi"] {
+            let path = root.join(name);
+            fs::write(&path, "test\n")?;
+            let doc = library_preview(&path, &|| false)?;
+            assert!(doc.is_library());
+            assert_eq!(doc.line(0), "test");
+            assert!(library_preview(&path, &|| true).is_err());
+            assert!(preview(&root, &path, false).is_err());
+            assert!(save(&root, &path, "test\n", "change").is_err());
+            assert_eq!(fs::read_to_string(&path)?, "test\n");
+        }
+        symlink("lib.rs", root.join("link.rs"))?;
+        assert!(library_preview(&root.join("link.rs"), &|| false).is_err());
+        fs::write(root.join("large.rs"), vec![b'a'; LIMIT + 1])?;
+        assert!(library_preview(&root.join("large.rs"), &|| false).is_err());
+        fs::write(root.join("binary.rs"), [0u8])?;
+        assert!(library_preview(&root.join("binary.rs"), &|| false).is_err());
+        Ok(())
+    }
+
     #[test]
     fn save_preserves_mode_and_rejects_conflicts() -> Result<()> {
         let tmp = tempfile::tempdir()?;

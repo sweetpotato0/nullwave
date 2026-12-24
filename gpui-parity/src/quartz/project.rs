@@ -153,6 +153,10 @@ pub(super) fn index(
         Mask::Shape,
     );
     if expanded {
+        let inset = f64::from(super::artwork::PROJECT_CHILD_INSET);
+        ctx.save();
+        ctx.translate(inset, 0.);
+        let w = w - inset;
         let ink = if files { ACCENT } else { TEXT };
         let y = 34. * s + 2.;
         if files {
@@ -194,5 +198,6 @@ pub(super) fn index(
             ink,
             rect(w - 9. - 12.5 * s, top, 12.5 * s, 13. * s),
         );
+        ctx.restore();
     }
 }

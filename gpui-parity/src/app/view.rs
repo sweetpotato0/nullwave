@@ -1,6 +1,7 @@
 mod appearance;
 mod image_gallery;
 mod reading;
+mod references;
 mod resources;
 mod scheduled;
 mod session_menu;
@@ -8,7 +9,7 @@ mod session_tools;
 mod sidebar_row;
 mod wechat_card;
 use super::*;
-use crate::quartz::artwork::PopupKind;
+use crate::quartz::artwork::{PROJECT_CHILD_INSET, PopupKind};
 use gpui::{CursorStyle, Div, FontWeight as Weight, Role, Stateful, uniform_list};
 
 fn blend(base: u32, tint: u32, amount: f32) -> u32 {
@@ -40,6 +41,154 @@ fn row() -> Div {
 fn col() -> Div {
     div().flex().flex_col().min_h_0().min_w_0()
 }
+
+fn backdrop_glow(x: f32, y: f32, width: f32, height: f32, color: u32, opacity: u8) -> Div {
+    at(x, y)
+        .w(px(width))
+        .h(px(height))
+        .rounded_full()
+        .opacity(0.78)
+        .bg(gpui::linear_gradient(
+            90.,
+            gpui::linear_color_stop(rgba((color << 8) | u32::from(opacity)), 0.),
+            gpui::linear_color_stop(rgba((color << 8) | 0), 1.),
+        ))
+}
+
+pub(super) fn backdrop_scene(scene: &str, width: f32, height: f32, phase: f32) -> Div {
+    if scene == "纯净深色" || width <= 0. || height <= 0. {
+        return div();
+    }
+    let phase = phase.rem_euclid(1.);
+    let (a, b, c) = match scene {
+        "星轨回廊" => (0x819bff, 0x54d5ff, 0xb880ff),
+        "轨道环" => (0x68d9f4, 0x9b7bff, 0x54e3c5),
+        "霓虹地平线" => (0xfc68d0, 0x5f88ff, 0x3fe6d0),
+        "流星跃迁" => (0x7dc6ff, 0xb38aff, 0x58e5df),
+        _ => (0x5ae5ee, 0x628cff, 0xa76dff),
+    };
+    let mut layer = div().absolute().inset_0().overflow_hidden();
+    let wide = width.max(1.);
+    let tall = height.max(1.);
+    match scene {
+        "星轨回廊" => {
+            let cx = wide * 0.78;
+            let cy = tall * 0.34;
+            for (i, (rx, ry, color)) in [(0.18, 0.28, a), (0.27, 0.42, b), (0.37, 0.57, c)]
+                .into_iter()
+                .enumerate()
+            {
+                layer = layer.child(
+                    at(cx - wide * rx, cy - tall * ry)
+                        .w(px(wide * rx * 2.))
+                        .h(px(tall * ry * 2.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba((color << 8) | if i == 0 { 35 } else { 20 })),
+                );
+            }
+            let angle = phase * std::f32::consts::TAU;
+            let x = cx + angle.cos() * wide * 0.18 - 2.;
+            let y = cy + angle.sin() * tall * 0.28 - 2.;
+            layer = layer.child(
+                at(x, y)
+                    .size(px(4.))
+                    .rounded_full()
+                    .bg(rgba((a << 8) | 150)),
+            );
+        }
+        "轨道环" => {
+            let cx = wide * 0.79;
+            let cy = tall * 0.58;
+            for (rx, ry, color) in [(0.15, 0.23, a), (0.25, 0.38, b), (0.34, 0.52, c)] {
+                layer = layer.child(
+                    at(cx - wide * rx, cy - tall * ry)
+                        .w(px(wide * rx * 2.))
+                        .h(px(tall * ry * 2.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba((color << 8) | 24)),
+                );
+            }
+            let angle = phase * std::f32::consts::TAU;
+            layer = layer.child(
+                at(
+                    cx + angle.cos() * wide * 0.25 - 3.,
+                    cy + angle.sin() * tall * 0.38 - 3.,
+                )
+                .size(px(6.))
+                .rounded_full()
+                .bg(rgba((a << 8) | 180)),
+            );
+        }
+        "霓虹地平线" => {
+            layer = layer
+                .child(backdrop_glow(
+                    wide * (0.42 + phase * 0.16),
+                    tall * 0.60,
+                    wide * 0.58,
+                    tall * 0.38,
+                    a,
+                    17,
+                ))
+                .child(
+                    at(0., tall * 0.78)
+                        .w(px(wide))
+                        .h(px(1.5))
+                        .bg(gpui::linear_gradient(
+                            90.,
+                            gpui::linear_color_stop(rgba((b << 8) | 0), 0.),
+                            gpui::linear_color_stop(rgba((a << 8) | 100), 1.),
+                        )),
+                );
+        }
+        "流星跃迁" => {
+            for i in 0..6 {
+                let progress = (phase + i as f32 * 0.173).rem_euclid(1.);
+                let x = wide * (0.40 + progress * 0.55);
+                let y = tall * (0.10 + i as f32 * 0.13);
+                let length = wide * (0.08 + (i % 3) as f32 * 0.035);
+                layer = layer
+                    .child(backdrop_glow(x - length, y, length, 1.4, b, 46))
+                    .child(
+                        at(x - 2., y - 1.5)
+                            .size(px(3.))
+                            .rounded_full()
+                            .bg(rgba((a << 8) | 170)),
+                    );
+            }
+        }
+        _ => {
+            layer = layer
+                .child(backdrop_glow(
+                    wide * 0.42,
+                    -tall * 0.10,
+                    wide * 0.58,
+                    tall * 0.54,
+                    a,
+                    25,
+                ))
+                .child(backdrop_glow(
+                    wide * 0.70,
+                    tall * 0.24,
+                    wide * 0.35,
+                    tall * 0.54,
+                    b,
+                    19,
+                ))
+                .child(backdrop_glow(
+                    wide * 0.16,
+                    tall * 0.62,
+                    wide * 0.40,
+                    tall * 0.30,
+                    c,
+                    14,
+                ));
+        }
+    }
+    layer
+}
+
 fn at(x: f32, y: f32) -> Div {
     div().absolute().left(px(x)).top(px(y))
 }
@@ -389,7 +538,27 @@ impl NullwaveApp {
             {
                 continue;
             }
-            let mut section = col().flex_none().px(px(2.)).py(px(3.));
+            // Keep the border inside the existing insets so row virtualization
+            // and drag targets continue to use the same vertical coordinates.
+            let mut section = col()
+                .flex_none()
+                .px(px(1.))
+                .py(px(2.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(if selected {
+                    theme_tint(theme_accent(), 64)
+                } else {
+                    theme_highlight(24)
+                })
+                .bg(gpui::linear_gradient(
+                    138.,
+                    gpui::linear_color_stop(
+                        theme_tint(theme_accent(), if selected { 31 } else { 14 }),
+                        0.,
+                    ),
+                    gpui::linear_color_stop(theme_highlight(if selected { 13 } else { 7 }), 1.),
+                ));
             let expanded = !p.folded || !filter.is_empty();
             let mut alerts = row().absolute().right(px(37.)).h(px(34. * s)).gap(px(5.));
             let mut alert_width = 0.;
@@ -486,6 +655,7 @@ impl NullwaveApp {
                             }
                         })
                         .mt(px(2.))
+                        .ml(px(PROJECT_CHILD_INSET))
                         .h(px(27. * s)),
                     )
                 });
@@ -502,7 +672,7 @@ impl NullwaveApp {
                             .flex_none()
                             .h(px(26.))
                             .mt(px(2.))
-                            .pl(px(27.))
+                            .pl(px(PROJECT_CHILD_INSET + 27.))
                             .when(loading, |v| {
                                 v.child(label("正在读取会话列表…", 11., theme_muted()))
                             })
@@ -816,6 +986,12 @@ impl NullwaveApp {
             Some(Panel::Overview | Panel::Usage | Panel::Room | Panel::Scheduled)
         )
     }
+    fn backdrop_motion(&self, window: &Window) -> bool {
+        self.aurora
+            && !self.still
+            && window.is_visible()
+            && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    }
     fn native_chrome(&self) -> bool {
         theme_index() == 0 && !self.files_only
     }
@@ -942,9 +1118,33 @@ impl Render for NullwaveApp {
         if !self.sidebar || !native {
             self.art.labels.clear();
         }
-        let native_glow = self
-            .art
-            .update_backdrop(window, self.aurora && native, keep_header);
+        let tidal = self.aurora && self.backdrop_name == "潮汐流线";
+        let motion = self.backdrop_motion(window);
+        let native_glow = self.art.update_backdrop(
+            window,
+            self.aurora && (native || tidal),
+            keep_header,
+            tidal.then_some(motion),
+        );
+        let backdrop_motion = motion && !tidal && self.backdrop_name != "光学极光";
+        if backdrop_motion && !self.backdrop_frame_pending {
+            self.backdrop_frame_pending = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(75))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.backdrop_frame_pending = false;
+                    if app.aurora && !app.still {
+                        app.backdrop_phase = (app.backdrop_phase + 0.012).rem_euclid(1.);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else if self.still {
+            self.backdrop_phase = 0.;
+        }
         if !self.lens_open() && (self.panel.is_none() || self.art.popup.active()) {
             self.art.exclude_overlay(&[]);
         }
@@ -990,6 +1190,9 @@ impl Render for NullwaveApp {
                 }
             }))
             .on_action(cx.listener(|a, _: &GoToDefinition, w, cx| a.go_to_definition(w, cx)))
+            .on_action(
+                cx.listener(|a, _: &FindReferences, w, cx| a.find_references_at_cursor(w, cx)),
+            )
             .on_action(cx.listener(|a, _: &CloseTab, w, cx| {
                 if a.lens_open() {
                     a.dismiss_lens();
@@ -1047,6 +1250,14 @@ impl Render for NullwaveApp {
                 }
                 cx.notify();
             }));
+        if self.aurora && !tidal && self.backdrop_name != "光学极光" {
+            root = root.child(backdrop_scene(
+                &self.backdrop_name,
+                w,
+                h,
+                self.backdrop_phase,
+            ));
+        }
         if self.files_only {
             root = root.child(self.browser(l, window, cx));
             if !self.notice.is_empty() {
@@ -1197,7 +1408,7 @@ impl Render for NullwaveApp {
                 window,
             )))
         }
-        if self.aurora && !native_glow && !launch {
+        if self.aurora && !tidal && !native_glow && !launch {
             root = root.child(
                 at(w - l.width - 6., 44.)
                     .w(px(l.width))

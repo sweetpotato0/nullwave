@@ -9,7 +9,7 @@ use syntect::{
 static LANGUAGES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 const MAX_LINE: usize = 8192;
 const MAX_SPANS: usize = 65536;
-const MAX_INPUT: usize = 256 * 1024;
+pub(super) const MAX_INPUT: usize = 256 * 1024;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Role {

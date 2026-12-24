@@ -18,17 +18,7 @@ fn highlight(range: Range<usize>) -> (Range<usize>, HighlightStyle) {
         },
     )
 }
-fn cursor_highlight(range: Range<usize>) -> (Range<usize>, HighlightStyle) {
-    (
-        range,
-        HighlightStyle {
-            background_color: Some(theme_tint(theme_accent(), 160).into()),
-            ..Default::default()
-        },
-    )
-}
-
-fn utf16_column_range(text: &str, column: usize) -> Option<Range<usize>> {
+pub(super) fn utf16_column_range(text: &str, column: usize) -> Option<Range<usize>> {
     let target = column.checked_sub(1)?;
     let mut units = 0;
     for (byte, scalar) in text.char_indices() {
@@ -68,7 +58,7 @@ pub(super) fn source_line(
     spans: &[syntax::Span],
     hit: Option<&Range<usize>>,
 ) -> StyledText {
-    source_line_with_cursor(text, start, indent, spans, hit, None)
+    source_line_with_cursor(text, start, indent, spans, hit, None).0
 }
 
 pub(super) fn source_line_with_cursor(
@@ -78,27 +68,16 @@ pub(super) fn source_line_with_cursor(
     spans: &[syntax::Span],
     hit: Option<&Range<usize>>,
     column: Option<usize>,
-) -> StyledText {
+) -> (StyledText, Option<usize>) {
     let local = intersection(hit, &(start..start + text.len()));
-    let cursor = column.and_then(|column| utf16_column_range(text, column));
-    let target = local
-        .as_ref()
-        .map(|range| range.start)
-        .or_else(|| cursor.as_ref().map(|range| range.start));
-    let offset = target.map_or(0, |target| {
-        if target <= 8192 {
-            0
-        } else {
-            text.floor_char_boundary(target.saturating_sub(160))
-        }
-    });
-    let end = text.floor_char_boundary((offset + 8192).min(text.len()));
+    let cursor =
+        column.map(|column| utf16_column_range(text, column).unwrap_or(text.len()..text.len()));
+    let (offset, end, prefix) = source_window(text, local.as_ref(), cursor.as_ref());
     let mut shown = if offset > 0 {
         "…".to_string()
     } else {
         String::new()
     };
-    let prefix = shown.len();
     shown.push_str(&text[offset..end].replace('\t', indent));
     if end < text.len() {
         shown.push('…');
@@ -118,13 +97,63 @@ pub(super) fn source_line_with_cursor(
         )
     });
     let hit = local.map(|r| highlight(index(r.start)..index(r.end)));
-    let cursor = cursor
-        .filter(|range| range.start >= offset && range.end <= end)
-        .map(|range| cursor_highlight(index(range.start)..index(range.end)));
-    StyledText::new(shown).with_highlights(gpui::combine_highlights(
-        gpui::combine_highlights(syntax, hit),
-        cursor,
-    ))
+    let caret = cursor.map(|range| index(range.start));
+    (
+        StyledText::new(shown).with_highlights(gpui::combine_highlights(syntax, hit)),
+        caret,
+    )
+}
+
+fn source_window(
+    text: &str,
+    hit: Option<&Range<usize>>,
+    cursor: Option<&Range<usize>>,
+) -> (usize, usize, usize) {
+    let target = cursor
+        .map(|range| range.start)
+        .or_else(|| hit.map(|range| range.start));
+    let offset = target.map_or(0, |target| {
+        if target < 8192 {
+            0
+        } else {
+            text.floor_char_boundary(target.saturating_sub(160))
+        }
+    });
+    let end = text.floor_char_boundary((offset + 8192).min(text.len()));
+    (offset, end, if offset > 0 { "…".len() } else { 0 })
+}
+
+/// Convert an index in the displayed source line back to its UTF-8 byte
+/// offset, accounting for the tab expansion and truncation used above.
+pub(super) fn source_byte_at_display_index(
+    text: &str,
+    start: usize,
+    indent: &str,
+    hit: Option<&Range<usize>>,
+    column: Option<usize>,
+    displayed_index: usize,
+) -> usize {
+    let local_hit = intersection(hit, &(start..start + text.len()));
+    let cursor =
+        column.map(|column| utf16_column_range(text, column).unwrap_or(text.len()..text.len()));
+    let (offset, end, prefix) = source_window(text, local_hit.as_ref(), cursor.as_ref());
+    if displayed_index <= prefix {
+        return offset;
+    }
+    let target = displayed_index.saturating_sub(prefix);
+    let mut shown_index = 0usize;
+    for (byte, scalar) in text[offset..end].char_indices() {
+        let display_len = if scalar == '\t' {
+            indent.len()
+        } else {
+            scalar.len_utf8()
+        };
+        if target < shown_index.saturating_add(display_len) {
+            return offset + byte;
+        }
+        shown_index += display_len;
+    }
+    end
 }
 
 pub(super) struct Reader {
@@ -434,5 +463,54 @@ mod tests {
         assert_eq!(utf16_column_range(text, 3), Some(1..5));
         assert_eq!(utf16_column_range(text, 4), Some(5..6));
         assert_eq!(utf16_column_range(text, 5), None);
+    }
+
+    #[test]
+    fn source_caret_round_trips_utf16_tabs_emoji_empty_and_truncated_lines() {
+        for text in ["", "\t你🙂z", &format!("{}\t🙂z", "a".repeat(9000))] {
+            for byte in text
+                .char_indices()
+                .map(|(b, _)| b)
+                .chain([text.len()])
+                .rev()
+                .take(6)
+            {
+                let column = Some(text[..byte].encode_utf16().count() + 1);
+                let (_, caret) = source_line_with_cursor(text, 0, "    ", &[], None, column);
+                assert_eq!(
+                    source_byte_at_display_index(text, 0, "    ", None, column, caret.unwrap()),
+                    byte
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn source_navigation_maps_display_indices_through_tabs_and_long_line_truncation() {
+        let text = "a\t你x";
+        let indent = "    ";
+        assert_eq!(
+            source_byte_at_display_index(text, 0, indent, None, None, 0),
+            0
+        );
+        assert_eq!(
+            source_byte_at_display_index(text, 0, indent, None, None, 4),
+            1
+        );
+        assert_eq!(
+            source_byte_at_display_index(text, 0, indent, None, None, 5),
+            2
+        );
+        assert_eq!(
+            source_byte_at_display_index(text, 0, indent, None, None, 8),
+            5
+        );
+
+        let long = format!("{} target", "a".repeat(9000));
+        let shown_index = "…".len() + 160;
+        assert_eq!(
+            source_byte_at_display_index(&long, 0, indent, None, Some(9001), shown_index),
+            9000
+        );
     }
 }

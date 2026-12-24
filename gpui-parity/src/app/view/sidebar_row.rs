@@ -208,6 +208,7 @@ impl SessionRow<'_> {
                     )),
             );
         let model = single_line(model);
+        let width = width - PROJECT_CHILD_INSET;
         let date_space = date_width(width, s, active);
         let date = summary
             .filter(|_| date_space >= 20. * s)
@@ -257,6 +258,7 @@ impl SessionRow<'_> {
         .relative()
         .flex_none()
         .h(px(43. * s))
+        .ml(px(PROJECT_CHILD_INSET))
         .w(px((width - 22.).max(0.)))
         .overflow_hidden()
         .mr(px(2.))
@@ -343,7 +345,7 @@ mod tests {
         for scale in [0.85_f32, 1., 1.15, 1.30] {
             assert!((15. * scale).ceil() + (11. * scale).ceil() + 4. < 43. * scale - 2.);
             assert!(date_width(176., scale, true) <= date_width(244., scale, true));
-            assert!(date_width(244., scale, true) >= 40. * scale);
+            assert!(date_width(244. - PROJECT_CHILD_INSET, scale, true) >= 40. * scale);
         }
     }
 }

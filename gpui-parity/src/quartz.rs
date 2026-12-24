@@ -6,6 +6,7 @@ pub(super) mod layers;
 mod palette;
 mod project;
 mod symbols;
+pub(crate) mod tidal;
 mod trace;
 mod window;
 use super::{ACCENT, BASE, Control, MARK, MUTED, Sample, Scene, TEXT};
