@@ -426,7 +426,7 @@ impl NullwaveApp {
                             .right(px(2.))
                             .size(px(20.))
                             .rounded_full()
-                            .bg(rgba(0x090b0edb))
+                            .bg(theme_tint(theme_base(), 219))
                             .child(label("×", 14., theme_text())),
                         ),
                 );
@@ -1013,7 +1013,7 @@ impl NullwaveApp {
                 .rounded(px(7.))
                 .border_1()
                 .border_color(rgb(theme_edge()))
-                .bg(rgba(0xffffff30))
+                .bg(theme_highlight(48))
                 .when(!enabled, |d| d.opacity(0.45).cursor_default())
                 .child(label("在 CLI 中打开", 12., theme_text())),
             );
@@ -1165,7 +1165,7 @@ impl NullwaveApp {
                             .px(px(7.))
                             .cursor_pointer()
                             .rounded(px(4.))
-                            .when(index == selected, |d| d.bg(rgba(0x5ce1e628)))
+                            .when(index == selected, |d| d.bg(theme_tint(theme_accent(), 40)))
                             .on_click(move |_, window, cx| {
                                 let _ = app.update(cx, |app, cx| {
                                     window.focus(&app.focus, cx);
@@ -1321,7 +1321,7 @@ impl NullwaveApp {
                 .rounded(px(9.))
                 .bg(rgb(theme_raised()))
                 .border_1()
-                .border_color(rgba(0x5ce1e649))
+                .border_color(theme_tint(theme_accent(), 73))
                 .child(
                     label("Codex 正在等待回答", 12., theme_accent()).font_weight(Weight::SEMIBOLD),
                 );

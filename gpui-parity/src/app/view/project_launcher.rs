@@ -56,12 +56,12 @@ impl NullwaveApp {
                 .bg(if active {
                     rgba((ink << 8) | 36)
                 } else {
-                    preferences::surface_ink(0xffffff, 0.03)
+                    theme_highlight(8)
                 })
                 .border_color(if active {
                     rgba((ink << 8) | 171)
                 } else {
-                    rgba(0xffffff21)
+                    theme_highlight(33)
                 })
                 .when(!installed, |d| d.opacity(0.44).cursor_default())
                 .child(self.art.element(
@@ -96,7 +96,7 @@ impl NullwaveApp {
             .gap(px(12.))
             .rounded(px(9.))
             .border_1()
-            .bg(preferences::surface_ink(0xffffff, 0.035))
+            .bg(theme_highlight(9))
             .border_color(rgba(
                 (ink << 8)
                     | if self.field == Field::ProjectName {
@@ -123,7 +123,7 @@ impl NullwaveApp {
                 .px(px(6.))
                 .max_w(px(205.))
                 .h_full()
-                .bg(rgba(0xffffff0d))
+                .bg(theme_highlight(13))
                 .rounded(px(4.))
                 .child(label(location, 10., theme_muted()).font_family(MONO))
                 .child(self.symbol("chevron.down", 7, theme_muted(), 9., window)),
@@ -152,7 +152,7 @@ impl NullwaveApp {
         .rounded(px(8.))
         .bg(rgb(ink))
         .when(!ready, |d| d.opacity(0.5).cursor_default())
-        .child(label(submit, 13., theme_panel()).font_weight(Weight::SEMIBOLD))
+        .child(label(submit, 13., theme_base()).font_weight(Weight::SEMIBOLD))
         .child(
             row()
                 .w(px(16.))
@@ -160,7 +160,7 @@ impl NullwaveApp {
                 .justify_center()
                 .rounded(px(4.))
                 .bg(rgba(0x00000024))
-                .child(label("↵", 10., theme_panel()).font_weight(Weight::SEMIBOLD)),
+                .child(label("↵", 10., theme_base()).font_weight(Weight::SEMIBOLD)),
         );
         let panel = col()
             .occlude()
@@ -169,7 +169,7 @@ impl NullwaveApp {
             .rounded(px(13.))
             .bg(rgb(theme_panel()))
             .border_1()
-            .border_color(rgba(0xffffff26))
+            .border_color(theme_highlight(38))
             .shadow(vec![
                 gpui::BoxShadow::new(px(0.), px(-5.), rgba(0x0000003d).into()).blur_radius(px(12.)),
             ])

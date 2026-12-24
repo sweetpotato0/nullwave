@@ -57,7 +57,7 @@ fn action(
     cx: &Context<NullwaveApp>,
     f: impl Fn(&mut NullwaveApp, &mut Window, &mut Context<NullwaveApp>) + 'static,
 ) -> Stateful<Div> {
-    action_base(id, name, cx, f).hover(|s| s.bg(rgba(0x5ce1e616)))
+    action_base(id, name, cx, f).hover(|s| s.bg(theme_tint(theme_accent(), 22)))
 }
 fn action_base(
     id: impl Into<gpui::ElementId>,
@@ -72,7 +72,7 @@ fn action_base(
         .cursor_pointer()
         .justify_center()
         .rounded(px(5.))
-        .active(|s| s.bg(rgba(0x5ce1e631)))
+        .active(|s| s.bg(theme_tint(theme_accent(), 49)))
         .on_click(cx.listener(move |app, _, window, cx| {
             window.focus(&app.focus, cx);
             app.commit_collaboration_budget(cx);
@@ -121,7 +121,7 @@ fn divider_axis(which: Drag, vertical: bool, cx: &Context<NullwaveApp>) -> Div {
             |d| {
                 d.child(
                     div()
-                        .bg(rgba(0x252c38b3))
+                        .bg(theme_tint(theme_edge(), 179))
                         .when(vertical, |d| d.h_full().w(px(1.)))
                         .when(!vertical, |d| d.w_full().h(px(1.))),
                 )
@@ -129,7 +129,7 @@ fn divider_axis(which: Drag, vertical: bool, cx: &Context<NullwaveApp>) -> Div {
                     div()
                         .absolute()
                         .rounded_full()
-                        .bg(rgba(0x7f8c9f8c))
+                        .bg(theme_tint(theme_muted(), 140))
                         .when(vertical, |d| d.w(px(3.)).h(px(25.)))
                         .when(!vertical, |d| d.h(px(3.)).w(px(25.))),
                 )

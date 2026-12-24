@@ -97,7 +97,7 @@ impl NullwaveApp {
                 .w(px(50.))
                 .h(px(24.))
                 .rounded(px(6.))
-                .bg(rgba(0xffffff29))
+                .bg(theme_highlight(41))
                 .child(label("还原", 13., theme_text())),
             )
             .child(
@@ -382,7 +382,7 @@ impl NullwaveApp {
             .gap(px(12.))
             .rounded(px(8.))
             .border_1()
-            .border_color(rgba(0xffffff21))
+            .border_color(theme_highlight(33))
             .bg(preferences::surface_ink(theme_panel(), 0.98))
             .child(
                 row()
@@ -444,7 +444,7 @@ impl NullwaveApp {
                 .w_full()
                 .gap(px(6.))
                 .p(px(10.))
-                .bg(rgba(0xffffff0e))
+                .bg(theme_highlight(14))
                 .child(label(format!("#{}", i + 1), 10., theme_muted()).font_family(MONO))
                 .child(div().w_full().line_clamp(6).child(text)),
             );

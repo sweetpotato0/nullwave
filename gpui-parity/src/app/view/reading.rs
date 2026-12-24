@@ -22,7 +22,7 @@ fn cursor_highlight(range: Range<usize>) -> (Range<usize>, HighlightStyle) {
     (
         range,
         HighlightStyle {
-            background_color: Some(rgba(0x5ce1e6a0).into()),
+            background_color: Some(theme_tint(theme_accent(), 160).into()),
             ..Default::default()
         },
     )

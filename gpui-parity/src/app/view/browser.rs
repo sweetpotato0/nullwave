@@ -271,7 +271,15 @@ impl NullwaveApp {
             .px(px(6.))
             .gap(px(if width < 209. { 2. } else { 6. }))
             .rounded(px(10.))
-            .bg(rgb(blend(theme_panel(), 0xffffff, 0.019)))
+            .bg(rgb(blend(
+                theme_panel(),
+                if theme_palette().light {
+                    theme_text()
+                } else {
+                    0xffffff
+                },
+                0.019,
+            )))
             .border_1()
             .border_color(rgba((theme_muted() << 8) | 59));
         for (is_git, symbol, name) in [
@@ -520,7 +528,7 @@ impl NullwaveApp {
                 .h(px(20.))
                 .rounded(px(5.))
                 .flex_none()
-                .bg(rgba(0xffffff15))
+                .bg(theme_highlight(21))
                 .p(px(1.));
             for (contents, text) in [(false, "文件"), (true, "内容")] {
                 picker = picker.child(
@@ -540,7 +548,7 @@ impl NullwaveApp {
                     .w(px(if width < 196. { 28. } else { 41. }))
                     .h(px(18.))
                     .rounded(px(4.))
-                    .when(contents == b.contents, |d| d.bg(rgba(0xffffff26)))
+                    .when(contents == b.contents, |d| d.bg(theme_highlight(38)))
                     .child(label(text, 10., theme_text())),
                 );
             }
@@ -1346,7 +1354,7 @@ impl NullwaveApp {
                         })
                         .min_h(px(line_height))
                         .items_start()
-                        .when(selected == Some(i + 1), |d| d.bg(rgba(0x5ce1e621)))
+                        .when(selected == Some(i + 1), |d| d.bg(theme_tint(theme_accent(), 33)))
                         .gap(px(6.))
                         .font_family(family.clone())
                         .font_weight(weight)

@@ -191,12 +191,12 @@ impl NullwaveApp {
         .rounded(px(9.))
         .bg(rgb(theme_panel()))
         .border_1()
-        .border_color(rgba(0xffffff21))
+        .border_color(theme_highlight(33))
         .child(
             row()
                 .gap(px(7.))
-                .child(self.symbol("pencil", 13, 0xedf1f7, 17., window))
-                .child(label("重命名会话", 14., 0xedf1f7).font_weight(Weight::BOLD)),
+                .child(self.symbol("pencil", 13, theme_text(), 17., window))
+                .child(label("重命名会话", 14., theme_text()).font_weight(Weight::BOLD)),
         )
         .child(
             row()
@@ -219,8 +219,8 @@ impl NullwaveApp {
                     button("取消重命名", Action::Panel(Panel::Rename), cx)
                         .h(px(24.))
                         .w(px(52.))
-                        .bg(rgba(0xffffff24))
-                        .child(label("取消", 13., 0xedf1f7)),
+                        .bg(theme_highlight(36))
+                        .child(label("取消", 13., theme_text())),
                 )
                 .child(
                     action("save-name", "保存名称", cx, move |a, _, cx| {
@@ -230,7 +230,7 @@ impl NullwaveApp {
                     })
                     .h(px(24.))
                     .px(px(13.))
-                    .bg(rgba(0xffffff30))
+                    .bg(theme_highlight(48))
                     .when(!enabled, |d| d.opacity(0.48))
                     .child(label(
                         if self.session_menu.saving {
@@ -239,7 +239,11 @@ impl NullwaveApp {
                             "保存"
                         },
                         13.,
-                        0xffffff,
+                        if theme_palette().light {
+                            theme_text()
+                        } else {
+                            0xffffff
+                        },
                     )),
                 ),
         )

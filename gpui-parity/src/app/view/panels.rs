@@ -120,7 +120,7 @@ fn system_permission_row(
             .h(px(20.))
             .px(px(10.))
             .rounded(px(5.))
-            .bg(rgba(0xffffff30))
+            .bg(theme_highlight(48))
             .child(label(action_title, 11., theme_text())),
         )
 }
@@ -752,7 +752,7 @@ impl NullwaveApp {
                             .gap(px(6.))
                             .px(px(12.))
                             .rounded(px(7.))
-                            .bg(rgba(0xffffff27))
+                            .bg(theme_highlight(39))
                             .when(self.agent_scan_busy, |d| d.opacity(0.45))
                             .child(self.symbol("arrow.clockwise", 12, theme_text(), 15., window))
                             .child(label(
@@ -979,7 +979,7 @@ impl NullwaveApp {
                                     .rounded(px(5.))
                                     .px(px(10.))
                                     .h(px(20.))
-                                    .bg(rgba(0xffffff30))
+                                    .bg(theme_highlight(48))
                                     .child(label(
                                         "取消",
                                         11.,
@@ -1007,7 +1007,7 @@ impl NullwaveApp {
                                 .bg(if update_available {
                                     rgba((theme_accent() << 8) | 0x2e)
                                 } else {
-                                    rgba(0xffffff30)
+                                    theme_highlight(48)
                                 })
                                 .child(label(
                                     if installations.is_empty() {
@@ -2092,7 +2092,7 @@ impl NullwaveApp {
                     .h(px(24.))
                     .px(px(9.))
                     .rounded(px(6.))
-                    .bg(rgba(0xffffff2d))
+                    .bg(theme_highlight(45))
                     .child(label("▶  启动 Agent", 11., theme_text())),
                 )
             })
@@ -2107,7 +2107,7 @@ impl NullwaveApp {
                 .w(px(46.))
                 .h(px(30.))
                 .rounded(px(6.))
-                .bg(rgba(0xffffff31))
+                .bg(theme_highlight(49))
                 .child(self.symbol("plus", 11, theme_text(), 16., window)),
             )
             .child(
@@ -2119,7 +2119,7 @@ impl NullwaveApp {
                 .px(px(10.))
                 .gap(px(7.))
                 .rounded(px(5.))
-                .bg(rgba(0xffffff31))
+                .bg(theme_highlight(49))
                 .child(self.symbol("plus", 11, theme_text(), 13., window))
                 .child(label("新建任务", 11., theme_text()).font_weight(Weight::MEDIUM)),
             );
@@ -3674,11 +3674,15 @@ impl NullwaveApp {
             ) {
                 rgba(0)
             } else {
-                gpui::Rgba {
-                    r: 5. / 140.,
-                    g: 6. / 140.,
-                    b: 8. / 140.,
-                    a: 140. / 255.,
+                if theme_palette().light {
+                    rgba(0x0000002e)
+                } else {
+                    gpui::Rgba {
+                        r: 5. / 140.,
+                        g: 6. / 140.,
+                        b: 8. / 140.,
+                        a: 140. / 255.,
+                    }
                 }
             })
             .child(div().absolute().inset_0().on_mouse_down(

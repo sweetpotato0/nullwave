@@ -1,19 +1,27 @@
 use super::*;
 
 pub(super) fn switch(on: bool) -> Div {
+    let track = if on { theme_success() } else { theme_edge() };
+    let thumb = if theme_palette().light {
+        theme_raised()
+    } else {
+        0xffffff
+    };
     row()
         .flex_none()
         .w(px(42.))
         .h(px(20.))
         .rounded_full()
         .px(px(2.))
-        .bg(if on {
-            rgba(0xffffff29)
+        .bg(rgb(track))
+        .border_1()
+        .border_color(if on {
+            theme_tint(track, 235)
         } else {
-            rgba(0xffffff19)
+            theme_tint(theme_muted(), 110)
         })
         .when(on, |d| d.justify_end())
-        .child(div().w(px(25.)).h(px(16.)).rounded_full().bg(rgb(0xffffff)))
+        .child(div().w(px(25.)).h(px(16.)).rounded_full().bg(rgb(thumb)))
 }
 pub(super) fn heading(name: &'static str, detail: &'static str) -> Div {
     col()
@@ -80,7 +88,7 @@ pub(super) fn picker_label(text: impl Into<gpui::SharedString>, width: f32) -> D
         .w(px(width))
         .h(px(24.))
         .rounded(px(6.))
-        .bg(rgba(0xffffff2e))
+        .bg(theme_highlight(46))
         .px(px(10.))
         .justify_between()
         .child(label(text, 12., theme_text()))
@@ -99,7 +107,7 @@ fn stepper(
     let mut buttons = col()
         .w(px(20.))
         .h(px(24.))
-        .bg(rgba(0xffffff1a))
+        .bg(theme_highlight(26))
         .rounded(px(6.));
     for (delta, glyph) in [(1., "⌃"), (-1., "⌄")] {
         buttons = buttons.child(
@@ -182,7 +190,11 @@ fn slider(name: &'static str, current: f32, tracking: bool, cx: &Context<Nullwav
                 .ml(px(-7.))
                 .size(px(14.))
                 .rounded_full()
-                .bg(rgb(0xffffff)),
+                .bg(rgb(if theme_palette().light {
+                    theme_raised()
+                } else {
+                    0xffffff
+                })),
         )
         .on_mouse_down(
             MouseButton::Left,
@@ -422,7 +434,7 @@ impl NullwaveApp {
                 .px(px(10.))
                 .gap(px(7.))
                 .rounded(px(5.))
-                .bg(rgba(0xffffff2e))
+                .bg(theme_highlight(46))
                 .child(label(family, 11., theme_text()))
                 .child(label("⌄", 10., theme_text())),
             );
@@ -505,7 +517,7 @@ impl NullwaveApp {
             .unwrap_or_else(|| "未配置".into());
         let data=surface().child(heading("应用数据目录","工作区会话、归档与定时任务会保存在这里"))
             .child(row().gap(px(12.)).h(px(20.)).child(label(path,10.,theme_muted()).font_family(MONO).flex_1())
-                .child(action("change-directory","更改应用数据目录",cx,|app,_,cx|app.choose_data_directory(cx)).bg(rgba(0xffffff2e)).h(px(20.)).px(px(10.)).child(label(if self.data_dir_migrating{"正在迁移…"}else{"更改目录"},11.,theme_text()))))
+                .child(action("change-directory","更改应用数据目录",cx,|app,_,cx|app.choose_data_directory(cx)).bg(theme_highlight(46)).h(px(20.)).px(px(10.)).child(label(if self.data_dir_migrating{"正在迁移…"}else{"更改目录"},11.,theme_text()))))
             .child(label("更改时会迁移工作区、归档、定时任务和任务协作室数据库。偏好设置与 Codex 自身数据保持在原位置。",10.,theme_muted()));
         let recovery = surface()
             .child(heading(

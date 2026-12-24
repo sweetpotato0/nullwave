@@ -482,15 +482,15 @@ impl NullwaveApp {
             .p(px(18.))
             .gap(px(13.))
             .rounded(px(12.))
-            .bg(rgb(0x181825))
-            .text_color(rgb(0xedf1f7))
+            .bg(rgb(theme_raised()))
+            .text_color(rgb(theme_text()))
             .border_1()
-            .border_color(rgba(0xffffff24))
+            .border_color(theme_highlight(36))
             .child(
                 row()
                     .gap(px(7.))
-                    .child(self.symbol("arrow.turn.down.right", 13, 0xedf1f7, 17., window))
-                    .child(label("交接至新会话", 14., 0xedf1f7).font_weight(Weight::BOLD))
+                    .child(self.symbol("arrow.turn.down.right", 13, theme_text(), 17., window))
+                    .child(label("交接至新会话", 14., theme_text()).font_weight(Weight::BOLD))
                     .child(div().flex_1())
                     .child(
                         button("关闭交接", Action::Panel(Panel::Handoff), cx)
@@ -498,7 +498,7 @@ impl NullwaveApp {
                             .child("×"),
                     ),
             )
-            .child(label(name, 13., 0x9999a8).line_height(px(15.)))
+            .child(label(name, 13., theme_muted()).line_height(px(15.)))
             .child(
                 row().gap(px(14.)).child("接手工具").child(
                     action("recipient", "选择接手工具", cx, move |app, w, cx| {
@@ -532,20 +532,20 @@ impl NullwaveApp {
                             }
                         })
                     })
-                    .bg(rgba(0xffffff24))
+                    .bg(theme_highlight(36))
                     .w(px(162.))
                     .h(px(24.))
                     .child(picker),
                 ),
             )
-            .child(label("交接内容", 13., 0xedf1f7).font_weight(Weight::MEDIUM))
+            .child(label("交接内容", 13., theme_text()).font_weight(Weight::MEDIUM))
             .child(
                 row()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
                     .p(px(8.))
-                    .bg(rgba(0x0000002b))
+                    .bg(rgb(theme_base()))
                     .text_size(px(12.))
                     .line_height(px(15.))
                     .font_family(MONO)
@@ -560,7 +560,7 @@ impl NullwaveApp {
                         button("取消", Action::Panel(Panel::Handoff), cx)
                             .px(px(12.))
                             .h(px(24.))
-                            .bg(rgba(0xffffff24))
+                            .bg(theme_highlight(36))
                             .child("取消"),
                     )
                     .child(
@@ -571,8 +571,8 @@ impl NullwaveApp {
                         })
                         .w(px(89.))
                         .h(px(24.))
-                        .child("创建并交接")
-                        .bg(rgb(0x176ac8))
+                        .child(label("创建并交接", 11., theme_base()))
+                        .bg(rgb(theme_accent()))
                         .when(!enabled, |d| d.opacity(0.45)),
                     ),
             )

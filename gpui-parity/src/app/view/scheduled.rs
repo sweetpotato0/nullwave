@@ -48,14 +48,26 @@ fn duration(r: &Run) -> String {
         })
 }
 fn switch(on: bool) -> Div {
+    let track = if on { theme_success() } else { theme_edge() };
+    let thumb = if theme_palette().light {
+        theme_raised()
+    } else {
+        0xffffff
+    };
     row()
         .w(px(30.))
         .h(px(17.))
         .rounded_full()
-        .bg(tint(if on { theme_accent() } else { theme_edge() }, 215))
+        .bg(rgb(track))
+        .border_1()
+        .border_color(if on {
+            theme_tint(track, 235)
+        } else {
+            theme_tint(theme_muted(), 110)
+        })
         .px(px(2.))
         .when(on, |d| d.justify_end())
-        .child(div().size(px(13.)).rounded_full().bg(rgb(theme_base())))
+        .child(div().size(px(13.)).rounded_full().bg(rgb(thumb)))
 }
 fn cell(width: f32) -> Div {
     row().w(px(width)).flex_none().overflow_hidden().pr(px(6.))

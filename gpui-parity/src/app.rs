@@ -424,6 +424,9 @@ mod appearance_tests {
 fn theme_accent() -> u32 {
     theme_palette().accent
 }
+fn theme_success() -> u32 {
+    theme_palette().swatches[2]
+}
 fn theme_base() -> u32 {
     theme_palette().base
 }
@@ -441,6 +444,20 @@ fn theme_edge() -> u32 {
 }
 fn theme_raised() -> u32 {
     theme_palette().raised
+}
+/// A small surface highlight that keeps the same contrast in light and dark themes.
+/// Existing views use this for controls and borders that were originally authored
+/// as translucent white on the dark Obsidian palette.
+fn theme_highlight(alpha: u8) -> gpui::Rgba {
+    let ink = if theme_palette().light {
+        theme_text()
+    } else {
+        0xffffff
+    };
+    rgba((ink << 8) | u32::from(alpha))
+}
+fn theme_tint(ink: u32, alpha: u8) -> gpui::Rgba {
+    rgba((ink << 8) | u32::from(alpha))
 }
 
 actions!(
