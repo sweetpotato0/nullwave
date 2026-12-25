@@ -22,10 +22,22 @@ pub(super) struct Menu {
     pub name: String,
     pub problem: String,
     pub saving: bool,
+    pub naming: Naming,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Naming {
+    #[default]
+    Session,
+    NewGroup,
+    RenameGroup(Uuid),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Choice {
+    NewGroup,
+    RenameGroup,
+    Ungroup,
     Rename,
     Prompts,
     CopyId,
@@ -367,6 +379,21 @@ impl NullwaveApp {
             return;
         };
         let name = self.session_menu.name.trim().to_owned();
+        if self.session_menu.naming != Naming::Session {
+            let group = match self.session_menu.naming {
+                Naming::RenameGroup(id) => Some(id),
+                _ => None,
+            };
+            match self.projects[i].name_group(&target.entry, group, &name) {
+                Ok(()) => {
+                    self.panel = None;
+                    self.focus(Field::None);
+                }
+                Err(error) => self.session_menu.problem = error.to_string(),
+            }
+            cx.notify();
+            return;
+        }
         if name.is_empty() || name.len() > 1024 || name.chars().any(char::is_control) {
             self.session_menu.problem = "请输入单行会话名称，最长 1024 字节".into();
             return;
@@ -463,6 +490,29 @@ impl NullwaveApp {
             _ => None,
         };
         match choice {
+            Choice::NewGroup | Choice::RenameGroup => {
+                let (naming, name) = if choice == Choice::RenameGroup {
+                    let Some(group) = p
+                        .group_for(&target.entry)
+                        .and_then(|id| p.retained.gpui_session_groups.iter().find(|g| g.id == id))
+                    else {
+                        return;
+                    };
+                    (Naming::RenameGroup(group.id), group.name.clone())
+                } else {
+                    (Naming::NewGroup, String::new())
+                };
+                self.session_menu = Menu {
+                    target: Some(target),
+                    naming,
+                    name,
+                    ..Default::default()
+                };
+                self.panel = Some(Panel::Rename);
+                self.focus(Field::SessionTitle);
+                self.selection = 0..self.session_menu.name.len();
+            }
+            Choice::Ungroup => self.projects[i].ungroup(&target.entry),
             Choice::Rename => self.begin_rename(target),
             Choice::CopyId => {
                 let id = match target.entry {

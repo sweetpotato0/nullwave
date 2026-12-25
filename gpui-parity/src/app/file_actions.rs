@@ -191,6 +191,33 @@ fn match_index_on_line(starts: &[usize], hits: &[Range<usize>], line: usize) -> 
 }
 
 impl Browser {
+    pub(super) fn editing(&self) -> bool {
+        self.editor.as_ref().is_some_and(Editor::editable)
+    }
+
+    pub(super) fn preview_source(&self) -> bool {
+        self.document.as_ref().is_some_and(|d| {
+            !d.diff && d.image.is_none() && (d.reading.is_none() || self.markdown_source)
+        })
+    }
+
+    pub(super) fn finish_edit(&mut self) {
+        self.find = Default::default();
+        if !self.preview_source() {
+            self.editor = None;
+        } else if let (Some(editor), Some(doc)) = (&self.editor, &self.document) {
+            editor.set_editable(false);
+            editor.apply_layout(&doc.text, editor::line_starts(&doc.text), Some(&doc.syntax));
+        }
+    }
+
+    fn draft(&self) -> Option<String> {
+        self.editor
+            .as_ref()
+            .filter(|e| e.editable())
+            .map(Editor::value)
+    }
+
     pub(super) fn reveal_caret(&mut self) {
         self.reset_caret();
         self.reveal_column = Some((
@@ -222,9 +249,10 @@ impl Browser {
         let hit = f.hits[f.index].clone();
         let Some(text) = &f.snapshot else { return };
         if let Some(editor) = &self.editor {
-            if editor.value() == text.as_ref() {
+            if !editor.editable() || editor.value() == text.as_ref() {
                 let (start, length) = utf16_selection(text, hit);
                 editor.select(start, length);
+                (self.line, self.column) = (Some(editor.position().0), Some(editor.position().1));
             }
         } else if let Some(reader) = self.reader() {
             let index = reader.index(hit.start);
@@ -365,7 +393,7 @@ impl NullwaveApp {
         let language = lsp::Language::for_path(&document.path)
             .filter(|_| !document.diff)
             .ok_or_else(|| "代码跳转支持 Rust、Go 和 Python 源文件".to_owned())?;
-        let draft = project.browser.editor.as_ref().map(Editor::value);
+        let draft = project.browser.draft();
         let text = draft.clone().unwrap_or_else(|| document.text.to_string());
         let (line, character) = symbol_position(&project.browser, &document, &text);
         Ok(SymbolRequest {
@@ -447,7 +475,7 @@ impl NullwaveApp {
                     return;
                 };
                 let project = &app.projects[index];
-                let current_draft = project.browser.editor.as_ref().map(Editor::value);
+                let current_draft = project.browser.draft();
                 let current_text = current_draft.as_deref().unwrap_or(&project_document.text);
                 if app.current != Some(index)
                     || !project.files
@@ -590,7 +618,7 @@ impl NullwaveApp {
                     return;
                 };
                 let project = &mut app.projects[index];
-                let current_draft = project.browser.editor.as_ref().map(Editor::value);
+                let current_draft = project.browser.draft();
                 let current_text = current_draft.as_deref().unwrap_or(&document.text);
                 if !project.browser.navigation.accepts(&token)
                     || project.browser.reference_peek.is_none()
@@ -660,7 +688,7 @@ impl NullwaveApp {
         }
         let mut draft = None;
         if let Some(doc) = p.browser.document.as_ref().filter(|d| d.path == path) {
-            if let Some(editor) = &p.browser.editor {
+            if let Some(editor) = p.browser.editor.as_ref().filter(|e| e.editable()) {
                 draft = Some(editor.value());
             } else {
                 peek.show(doc.clone());
@@ -976,7 +1004,7 @@ impl NullwaveApp {
         }
         let instance = p.instance;
         let document = p.browser.document.clone();
-        let draft = p.browser.editor.as_ref().map(Editor::value);
+        let draft = p.browser.draft();
         self.project_mut().unwrap().browser.pending_action = Some(pending);
         let answers = [
             gpui::PromptButton::cancel("继续编辑"),
@@ -1003,7 +1031,7 @@ impl NullwaveApp {
                         .as_ref()
                         .zip(p.browser.document.as_ref())
                         .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
-                    || p.browser.editor.as_ref().map(Editor::value) != draft
+                    || p.browser.draft() != draft
                 {
                     p.browser.pending_action = None;
                     return;
@@ -1034,15 +1062,33 @@ impl NullwaveApp {
     }
 
     pub fn edit_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mount_editor(true, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn mount_editor(
+        &mut self,
+        editable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(p) = self.project() else { return };
         let b = &p.browser;
         let Some(d) = &b.document else { return };
         if b.saving
             || d.diff
-            || d.is_library()
+            || (editable && d.is_library())
             || (d.image.is_some() && d.text.is_empty())
-            || b.editor.is_some()
         {
+            return;
+        }
+        if let Some(editor) = &b.editor {
+            if editable && !editor.editable() {
+                editor.set_editable(true);
+                window.focus(&editor.view.focus_handle(cx), cx);
+                self.project_mut().unwrap().browser.find = Default::default();
+                self.focus(Field::None);
+            }
             return;
         }
         match Editor::new(
@@ -1064,69 +1110,88 @@ impl NullwaveApp {
                     );
                     editor.select(offset, 0);
                 }
-                let click_events = editor.command_clicks();
+                let click_events = editor.actions();
                 let instance = p.instance;
-                let document = d.clone();
-                let click_document = document.clone();
+                let path = d.path.clone();
                 let syntax_updates = editor.syntax_updates();
-                self.focus(Field::None);
+                editor.set_editable(editable);
+                if editable || (self.field == Field::None && self.panel.is_none() && !b.quick_open)
+                {
+                    window.focus(&editor.view.focus_handle(cx), cx);
+                }
+                if editable {
+                    self.focus(Field::None);
+                }
                 let b = &mut self.project_mut().unwrap().browser;
                 b.editor = Some(editor);
-                b.find = Default::default();
+                if editable {
+                    b.find = Default::default();
+                } else if b.find.visible {
+                    b.reveal_match(0);
+                }
                 cx.spawn_in(window, async move |this, cx| {
-                    while let Ok(offset) = click_events.recv().await {
-                        let _ =
-                            this.update_in(cx, |app, window, cx| {
-                                let Some(index) = app
-                                    .projects
-                                    .iter()
-                                    .position(|project| project.instance == instance)
-                                else {
-                                    return;
-                                };
-                                let project = &app.projects[index];
-                                if app.current != Some(index)
-                                    || !project.files
-                                    || !project.browser.document.as_ref().is_some_and(|current| {
-                                        Arc::ptr_eq(current, &click_document)
-                                    })
-                                {
-                                    return;
+                    while let Ok(interaction) = click_events.recv().await {
+                        let _ = this.update_in(cx, |app, window, cx| {
+                            let Some(p) = app
+                                .project_mut()
+                                .filter(|p| p.instance == instance && p.files)
+                            else {
+                                return;
+                            };
+                            let b = &mut p.browser;
+                            let Some(editor) = b
+                                .editor
+                                .as_ref()
+                                .filter(|e| e.actions().same_channel(&click_events))
+                            else {
+                                return;
+                            };
+                            let (line, column) = editor.position();
+                            b.line = Some(line);
+                            b.column = Some(column);
+                            match interaction {
+                                editor::Interaction::Definition(offset) => {
+                                    editor.select(offset, 0);
+                                    app.go_to_definition_from_click(window, cx);
                                 }
-                                let Some(editor) = &project.browser.editor else {
-                                    return;
-                                };
-                                editor.select(offset, 0);
-                                app.go_to_definition_from_click(window, cx);
-                            });
+                                editor::Interaction::Blame(line, point) => {
+                                    let height = f64::from(window.viewport_size().height);
+                                    b.blame_popup =
+                                        Some((line, point.x as f32, (height - point.y) as f32));
+                                    cx.notify();
+                                }
+                                editor::Interaction::Selection => {
+                                    editor.update_blame(b.blame.as_ref());
+                                    app.focus(Field::None);
+                                }
+                            }
+                        });
                     }
                 })
                 .detach();
                 {
-                    let syntax_path = document.path.clone();
+                    let syntax_path = path;
                     cx.spawn_in(window, async move |this, cx| {
                         while syntax_updates.recv().await.is_ok() {
                             cx.background_executor()
                                 .timer(std::time::Duration::from_millis(120))
                                 .await;
                             while syntax_updates.try_recv().is_ok() {}
-                            let snapshot =
-                                match this.update(cx, |app, _| {
-                                    app.projects
-                                        .iter()
-                                        .find(|project| project.instance == instance)
-                                        .filter(|project| project.files)
-                                        .filter(|project| {
-                                            project.browser.document.as_ref().is_some_and(
-                                                |current| Arc::ptr_eq(current, &document),
-                                            )
-                                        })
-                                        .and_then(|project| project.browser.editor.as_ref())
-                                        .map(Editor::value)
-                                }) {
-                                    Ok(Some(snapshot)) => snapshot,
-                                    _ => continue,
-                                };
+                            let snapshot = match this.update(cx, |app, _| {
+                                app.projects
+                                    .iter()
+                                    .find(|project| project.instance == instance)
+                                    .filter(|project| project.files)
+                                    .and_then(|project| project.browser.editor.as_ref())
+                                    .filter(|editor| {
+                                        editor.editable()
+                                            && editor.syntax_updates().same_channel(&syntax_updates)
+                                    })
+                                    .map(Editor::value)
+                            }) {
+                                Ok(Some(snapshot)) => snapshot,
+                                _ => continue,
+                            };
                             let path = syntax_path.clone();
                             let source = snapshot.clone();
                             let (starts, spans) = cx
@@ -1154,20 +1219,11 @@ impl NullwaveApp {
                                 if !project.files {
                                     return;
                                 }
-                                let Some(current_document) = project.browser.document.as_ref()
-                                else {
-                                    return;
-                                };
-                                if !Arc::ptr_eq(current_document, &document)
-                                    || project
-                                        .browser
-                                        .editor
-                                        .as_ref()
-                                        .is_none_or(|editor| editor.value() != snapshot)
+                                if let Some(editor) = &project.browser.editor
+                                    && editor.editable()
+                                    && editor.syntax_updates().same_channel(&syntax_updates)
+                                    && editor.value() == snapshot
                                 {
-                                    return;
-                                }
-                                if let Some(editor) = &project.browser.editor {
                                     editor.apply_layout(&snapshot, starts, spans.as_deref());
                                 }
                             });
@@ -1188,8 +1244,8 @@ impl NullwaveApp {
         }
         b.formatting.cancel();
         if !b.dirty() {
-            b.editor = None;
-            b.find = Default::default();
+            b.finish_edit();
+            cx.notify();
             return;
         }
         let snapshot = b.editor.as_ref().unwrap().value();
@@ -1218,6 +1274,7 @@ impl NullwaveApp {
                             .as_ref()
                             .is_some_and(|e| e.value() == snapshot)
                     {
+                        // Drop the discarded buffer, including its undo stack.
                         p.browser.editor = None;
                         p.browser.find = Default::default();
                         app.focus(Field::None);
@@ -1242,7 +1299,7 @@ impl NullwaveApp {
         }
         let token = b.formatting.next();
         let cancel = token.clone();
-        let draft = b.editor.as_ref().map(Editor::value);
+        let draft = b.draft();
         let task = cx.background_spawn(async move {
             let result = format_text(&doc.path, draft.as_deref().unwrap_or(&doc.text), &|| {
                 cancel.load(Ordering::Acquire)
@@ -1262,7 +1319,7 @@ impl NullwaveApp {
                     return;
                 }
                 b.formatting.cancel();
-                if draft != b.editor.as_ref().map(Editor::value) {
+                if draft != b.draft() {
                     app.notice = "草稿已更改，未应用格式化结果".into();
                 } else {
                     match result {
@@ -1356,7 +1413,7 @@ impl NullwaveApp {
         let b = &p.browser;
         let doc = b.shown().cloned();
         let mut options = Vec::new();
-        if b.editor.is_none() && doc.as_ref().is_some_and(|d| d.reading.is_some()) {
+        if !b.editing() && doc.as_ref().is_some_and(|d| d.reading.is_some()) {
             options.push(if b.markdown_source {
                 "显示阅读视图"
             } else {
@@ -1402,7 +1459,11 @@ impl NullwaveApp {
                             .zip(p.browser.shown())
                             .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
                         {
+                            if p.browser.editing() {
+                                return;
+                            }
                             p.browser.markdown_source = !p.browser.markdown_source;
+                            p.browser.editor = None;
                             if p.browser.find.visible {
                                 app.find_matches(cx);
                             }
@@ -1493,6 +1554,7 @@ impl NullwaveApp {
         let text: Arc<str> = b
             .editor
             .as_ref()
+            .filter(|e| e.editable())
             .map(|e| Arc::from(e.value()))
             .unwrap_or_else(|| {
                 reader
@@ -1513,7 +1575,7 @@ impl NullwaveApp {
                     || !b.find.visible
                     || b.editor
                         .as_ref()
-                        .is_some_and(|e| e.value() != text.as_ref())
+                        .is_some_and(|e| e.editable() && e.value() != text.as_ref())
                 {
                     return;
                 }
@@ -1539,6 +1601,7 @@ impl NullwaveApp {
         {
             let b = &mut p.browser;
             if let Some(editor) = &b.editor
+                && editor.editable()
                 && b.find.snapshot.as_deref() != Some(&editor.value())
             {
                 self.find_matches(cx);

@@ -70,10 +70,85 @@ pub(super) fn drop_target(
     }))
 }
 
+pub(super) fn group_header(
+    project: Uuid,
+    group: &store::SessionGroup,
+    expanded: bool,
+    count: usize,
+    scale: f32,
+    art: &mut Artwork,
+    window: &mut Window,
+    cx: &Context<NullwaveApp>,
+) -> Stateful<Div> {
+    let id = group.id;
+    let accent = theme_accent();
+    action(
+        format!("session-group-{project}-{id}"),
+        format!("{}，{} 个会话", group.name, count),
+        cx,
+        move |app, _, _| {
+            if let Some(g) = app
+                .projects
+                .iter_mut()
+                .find(|p| p.instance == project)
+                .and_then(|p| {
+                    p.retained
+                        .gpui_session_groups
+                        .iter_mut()
+                        .find(|g| g.id == id)
+                })
+            {
+                g.collapsed = !g.collapsed;
+            }
+        },
+    )
+    .h(px(28. * scale))
+    .flex_none()
+    .justify_start()
+    .px(px(7.))
+    .gap(px(6.))
+    .drag_over::<Target>(move |s, _, _, _| s.bg(theme_tint(accent, 62)))
+    .on_drop(cx.listener(move |app, dragged: &Target, _, cx| {
+        app.notice = sidebar::drop_into_group(&mut app.projects, dragged, project, id)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        cx.stop_propagation();
+        cx.notify();
+    }))
+    .child(art.element(
+        Art::Symbol(
+            if expanded {
+                "chevron.down"
+            } else {
+                "chevron.right"
+            },
+            9,
+            accent,
+        ),
+        10.,
+        12.,
+        window,
+    ))
+    .child(
+        label(single_line(&group.name), 12. * scale, accent)
+            .font_weight(Weight::SEMIBOLD)
+            .line_clamp(1)
+            .flex_1()
+            .min_w_0(),
+    )
+    .child(
+        label(count.to_string(), 10. * scale, theme_muted())
+            .font_family(MONO)
+            .flex_none(),
+    )
+}
+
 pub(super) struct SessionRow<'a> {
     pub project: &'a Project,
     pub row: Row,
     pub active: bool,
+    pub grouped: bool,
     pub title: String,
     pub scale: f32,
     pub width: f32,
@@ -92,6 +167,7 @@ impl SessionRow<'_> {
             project,
             row: entry,
             active,
+            grouped,
             title,
             scale: s,
             width,
@@ -208,7 +284,8 @@ impl SessionRow<'_> {
                     )),
             );
         let model = single_line(model);
-        let width = width - PROJECT_CHILD_INSET;
+        let inset = if grouped { 3. } else { PROJECT_CHILD_INSET };
+        let width = width - PROJECT_CHILD_INSET - if grouped { 9. } else { 0. };
         let date_space = date_width(width, s, active);
         let date = summary
             .filter(|_| date_space >= 20. * s)
@@ -258,7 +335,7 @@ impl SessionRow<'_> {
         .relative()
         .flex_none()
         .h(px(43. * s))
-        .ml(px(PROJECT_CHILD_INSET))
+        .ml(px(inset))
         .w(px((width - 22.).max(0.)))
         .overflow_hidden()
         .mr(px(2.))

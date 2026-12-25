@@ -157,6 +157,7 @@ pub(super) fn source_byte_at_display_index(
 }
 
 pub(super) struct Reader {
+    pub selection: Option<text_selection::Message>,
     pub app: WeakEntity<NullwaveApp>,
     pub data: Arc<Reading>,
     pub style: typography::Typography,
@@ -218,7 +219,9 @@ impl Reader {
                     .map(|(span, role)| (span, token_style(role))),
             );
         }
-        let found = intersection(self.hit.as_ref(), &range).map(highlight);
+        let found = intersection(self.hit.as_ref(), &range)
+            .map(highlight)
+            .or_else(|| self.selection.as_ref()?.highlight(range.start, text));
         (
             StyledText::new(text.to_owned())
                 .with_highlights(gpui::combine_highlights(styles, found)),
@@ -243,6 +246,9 @@ impl Reader {
         InteractiveText::new(id, styled)
             .on_click(ranges, move |i, w, cx| {
                 let _ = app.update(cx, |app, cx| {
+                    if !file && app.chat().is_some_and(|c| c.text_selection.active()) {
+                        return;
+                    }
                     let url = &destinations[i];
                     if inspector && !url.starts_with("https://") && !url.starts_with("http://") {
                         app.inspect_link(url, true, cx);
@@ -259,6 +265,7 @@ impl Reader {
         index: usize,
         line: &super::super::markdown::Line,
         table: &super::super::markdown::TableRow,
+        cx: &Context<NullwaveApp>,
     ) -> Div {
         let mut cells = row().w_full().gap(px(1.)).items_stretch();
         for (column, cell) in table.cells.iter().enumerate() {
@@ -275,6 +282,7 @@ impl Reader {
                 pulldown_cmark::Alignment::Right => 2,
                 _ => 0,
             };
+            let layout = styled.layout().clone();
             let text = self.link_text(
                 gpui::ElementId::named_usize(format!("markdown-table-cell:{index}"), column),
                 styled,
@@ -300,6 +308,9 @@ impl Reader {
                 }))
                 .when(alignment == 1, |d| d.text_center())
                 .when(alignment == 2, |d| d.text_right())
+                .when_some(self.selection.as_ref(), |d, selection| {
+                    selection.track(d, cell.range.start, &layout, alignment as f32 * 0.5, cx)
+                })
                 .child(text);
             cells = cells.child(
                 div()
@@ -341,7 +352,7 @@ impl Reader {
             });
         }
         if let Some(table) = &line.table {
-            return self.table_row(index, line, table);
+            return self.table_row(index, line, table, cx);
         }
         let size = self.size
             * match line.heading {
@@ -395,6 +406,9 @@ impl Reader {
                     if line.rule { 0.55 } else { 0.35 },
                 ))
             });
+        if let Some(selection) = &self.selection {
+            content = selection.track(content, line.range.start, styled.layout(), 0., cx);
+        }
         content =
             content.child(self.link_text(("markdown-links", index), styled, ranges, destinations));
         if !self.file

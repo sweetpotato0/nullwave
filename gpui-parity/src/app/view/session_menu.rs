@@ -1,11 +1,22 @@
 use super::*;
-use crate::app::session_actions::{Choice, EntryId};
+use crate::app::session_actions::{Choice, EntryId, Naming};
 
 const MENU_WIDTH: f32 = 216.;
 const SUB_WIDTH: f32 = 190.;
 
-fn positions((x, y): (f32, f32), w: f32, h: f32, terminal: bool, tools: usize) -> [(f32, f32); 2] {
-    let height = if terminal { 280. } else { 248. };
+fn menu_height(terminal: bool, grouped: bool) -> f32 {
+    280. + if terminal { 32. } else { 0. } + if grouped { 64. } else { 0. }
+}
+
+fn positions(
+    (x, y): (f32, f32),
+    w: f32,
+    h: f32,
+    terminal: bool,
+    grouped: bool,
+    tools: usize,
+) -> [(f32, f32); 2] {
+    let height = menu_height(terminal, grouped);
     let x = x.max(6.).min(w - MENU_WIDTH - 6.);
     let y = y.max(6.).min(h - height - 6.);
     let sx = if x + MENU_WIDTH + SUB_WIDTH < w - 5. {
@@ -13,7 +24,9 @@ fn positions((x, y): (f32, f32), w: f32, h: f32, terminal: bool, tools: usize) -
     } else {
         x - SUB_WIDTH + 1.
     };
-    let sy = (y + 110.).min(h - 14. - tools.max(1) as f32 * 32.).max(4.);
+    let sy = (y + 142. + if grouped { 64. } else { 0. })
+        .min(h - 14. - tools.max(1) as f32 * 32.)
+        .max(4.);
     [(x, y), (sx.max(4.), sy)]
 }
 
@@ -60,10 +73,14 @@ impl NullwaveApp {
             }
             tools.push((index, true, TOOLS[index].1));
         }
-        let [origin, sub] = positions(self.session_menu.at, w, h, terminal, tools.len());
+        let grouped = self.projects[i].group_for(&target.entry).is_some();
+        let [origin, sub] = positions(self.session_menu.at, w, h, terminal, grouped, tools.len());
         let mut menu = menu_frame(origin, MENU_WIDTH);
         for (choice, title, icon) in [
             (Choice::Rename, "重命名", "pencil"),
+            (Choice::NewGroup, "新建分组…", "folder.badge.plus"),
+            (Choice::RenameGroup, "重命名分组…", "pencil"),
+            (Choice::Ungroup, "移出分组", "folder"),
             (Choice::Prompts, "提示词足迹", "clock.arrow.circlepath"),
             (
                 Choice::CopyId,
@@ -80,7 +97,9 @@ impl NullwaveApp {
             (Choice::Archive, "归档会话", "archivebox"),
             (Choice::Close, "关闭会话", "xmark"),
         ] {
-            if choice == Choice::Split && !terminal {
+            if (choice == Choice::Split && !terminal)
+                || (!grouped && matches!(choice, Choice::RenameGroup | Choice::Ungroup))
+            {
                 continue;
             }
             if choice == Choice::Reviews
@@ -176,6 +195,11 @@ impl NullwaveApp {
         window: &mut Window,
         cx: &Context<Self>,
     ) -> Div {
+        let (title, hint, confirm) = match self.session_menu.naming {
+            Naming::Session => ("重命名会话", "会话名称", "保存"),
+            Naming::NewGroup => ("新建会话分组", "分组名称", "创建"),
+            Naming::RenameGroup(_) => ("重命名分组", "分组名称", "保存"),
+        };
         let problem = !self.session_menu.problem.is_empty();
         let enabled = !self.session_menu.saving && !self.session_menu.name.trim().is_empty();
         at(
@@ -196,7 +220,7 @@ impl NullwaveApp {
             row()
                 .gap(px(7.))
                 .child(self.symbol("pencil", 13, theme_text(), 17., window))
-                .child(label("重命名会话", 14., theme_text()).font_weight(Weight::BOLD)),
+                .child(label(title, 14., theme_text()).font_weight(Weight::BOLD)),
         )
         .child(
             row()
@@ -206,7 +230,7 @@ impl NullwaveApp {
                 .bg(rgb(theme_raised()))
                 .border_1()
                 .border_color(rgb(theme_accent()))
-                .child(self.input(Field::SessionTitle, "会话名称", cx)),
+                .child(self.input(Field::SessionTitle, hint, cx)),
         )
         .when(problem, |d| {
             d.child(label(self.session_menu.problem.clone(), 11., AMBER))
@@ -216,7 +240,7 @@ impl NullwaveApp {
                 .justify_end()
                 .gap(px(8.))
                 .child(
-                    button("取消重命名", Action::Panel(Panel::Rename), cx)
+                    button("取消", Action::Panel(Panel::Rename), cx)
                         .h(px(24.))
                         .w(px(52.))
                         .bg(theme_highlight(36))
@@ -236,7 +260,7 @@ impl NullwaveApp {
                         if self.session_menu.saving {
                             "保存中…"
                         } else {
-                            "保存"
+                            confirm
                         },
                         13.,
                         if theme_palette().light {
@@ -255,8 +279,13 @@ fn review_menu_fits_at_all_four_window_edges() {
     for (w, h) in [(800., 510.), (1340., 824.)] {
         for pt in [(0., 0.), (w, 0.), (w, h), (0., h)] {
             for terminal in [true, false] {
-                let [(x, y), (sx, sy)] = positions(pt, w, h, terminal, 8);
-                assert!(x >= 6. && x + MENU_WIDTH <= w - 6. && y >= 6. && y + 248. <= h - 6.);
+                let [(x, y), (sx, sy)] = positions(pt, w, h, terminal, true, 8);
+                assert!(
+                    x >= 6.
+                        && x + MENU_WIDTH <= w - 6.
+                        && y >= 6.
+                        && y + menu_height(terminal, true) <= h - 6.
+                );
                 assert!(sx >= 4. && sx + SUB_WIDTH <= w - 4. && sy >= 4. && sy + 266. <= h - 4.);
                 assert!(sx + SUB_WIDTH <= x + 1. || x + MENU_WIDTH <= sx + 1.);
             }

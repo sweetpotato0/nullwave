@@ -36,8 +36,12 @@ pub(in crate::app) struct Fragment {
 }
 
 impl Fragment {
+    pub fn offset(&self, source: &str) -> usize {
+        source.floor_char_boundary(self.part * PAGE)
+    }
+
     pub fn raw<'a>(&self, source: &'a str) -> &'a str {
-        let start = source.floor_char_boundary(self.part * PAGE);
+        let start = self.offset(source);
         let end = source.floor_char_boundary(((self.part + 1) * PAGE).min(source.len()));
         &source[start..end]
     }
@@ -160,6 +164,14 @@ impl Transcript {
             self.pending = None;
         }
         self.large.retain(|entry| entry.index != index);
+    }
+
+    pub(in crate::app) fn rendered(&self, index: usize) -> Option<Arc<Reading>> {
+        self.large
+            .iter()
+            .find(|entry| entry.index == index)?
+            .data
+            .clone()
     }
 
     pub(in crate::app) fn parsed(&mut self, index: usize) -> Option<Option<Arc<Reading>>> {

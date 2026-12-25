@@ -975,6 +975,7 @@ impl NullwaveApp {
         }
         if let (Some(data), Some(state)) = (doc.reading.clone(), tab.reading.clone()) {
             let reader = reading::Reader {
+                selection: None,
                 data,
                 app: cx.weak_entity(),
                 style: self.typography.clone(),

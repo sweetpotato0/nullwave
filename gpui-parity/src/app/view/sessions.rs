@@ -66,15 +66,18 @@ impl NullwaveApp {
             .font_family(self.typography.family())
             .text_size(px(size))
             .line_height(px(self.typography.line(size)));
-        for (value, color) in [(&op.input, theme_accent()), (&op.detail, theme_text())] {
+        let selection = self.chat()?.text_selection.message(usize::MAX);
+        for (offset, value, color) in [
+            (0, &op.input, theme_accent()),
+            (op.input.len() + 1, &op.detail, theme_text()),
+        ] {
             if !value.is_empty() {
-                content = content.child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .text_color(rgb(color))
-                        .child(value.clone()),
-                );
+                content = content.child(selection.plain(
+                    div().flex_none().w_full().text_color(rgb(color)),
+                    offset,
+                    value,
+                    cx,
+                ));
             }
         }
         if op.input.is_empty() && op.detail.is_empty() {
@@ -104,7 +107,6 @@ impl NullwaveApp {
         let dismiss = |app: &mut NullwaveApp, _: &mut Window, _: &mut Context<Self>| {
             app.activity_preview = None
         };
-        let target = preview.clone();
         let footer = row()
             .h(px(42.))
             .flex_none()
@@ -121,20 +123,6 @@ impl NullwaveApp {
                 ))
             })
             .child(div().flex_1())
-            .child(chip("复制", cx, move |app, _, cx| {
-                if let Some(op) = app
-                    .active_owner()
-                    .zip(app.chat())
-                    .and_then(|(owner, chat)| target.resolve(owner, chat))
-                {
-                    let value = [op.input.as_str(), op.detail.as_str()]
-                        .into_iter()
-                        .filter(|v| !v.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    cx.write_to_clipboard(ClipboardItem::new_string(value));
-                }
-            }))
             .child(chip("关闭", cx, dismiss).bg(rgb(theme_raised())));
         let header = row()
             .h(px(47.))
@@ -575,6 +563,8 @@ impl NullwaveApp {
             return div();
         };
         let expanded = chat.expanded.contains(&index);
+        let selection = chat.text_selection.message(index);
+        let mut offset = 0;
         let mut summary = row().flex_1().flex_wrap().gap_x(px(10.)).gap_y(px(4.));
         for &(symbol, ref text) in &group.segments {
             let ink = match symbol {
@@ -599,15 +589,21 @@ impl NullwaveApp {
                         window,
                     ))
                     .child(
-                        label(
-                            text.clone(),
-                            size,
-                            if group.running { ink } else { theme_muted() },
-                        )
-                        .font_family(self.typography.family()),
+                        selection.plain(
+                            div()
+                                .text_size(px(size))
+                                .line_height(px((size * 1.22).ceil()))
+                                .text_color(rgb(if group.running { ink } else { theme_muted() }))
+                                .font_family(self.typography.family()),
+                            offset,
+                            text,
+                            cx,
+                        ),
                     ),
             );
+            offset += text.len() + " · ".len();
         }
+        offset = offset.saturating_sub(" · ".len());
         let mut body = col().w_full().px(px(3.)).gap(px(6.)).child(
             action(
                 format!("work-{id}-{index}"),
@@ -619,6 +615,7 @@ impl NullwaveApp {
                         .filter(|p| p.selected == Some(id))
                         .and_then(Project::chat_mut)
                         && c.work.contains_key(&index)
+                        && !c.text_selection.active()
                     {
                         if !c.expanded.insert(index) {
                             c.expanded.remove(&index);
@@ -723,11 +720,8 @@ impl NullwaveApp {
                         copy_labels.push("复制输出".into());
                         copy_values.push(op.detail.clone());
                     }
-                    let copy_text = [title.as_str(), op.input.as_str(), op.detail.as_str()]
-                        .into_iter()
-                        .filter(|part| !part.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
+                    let start = offset + 1;
+                    offset = start + title.len();
                     let copy_values = Arc::<[String]>::from(copy_values);
                     details = details.child(
                         action(
@@ -735,7 +729,9 @@ impl NullwaveApp {
                             title.clone(),
                             cx,
                             move |app, _, _| {
-                                if app.active_owner() == Some(owner) {
+                                if app.active_owner() == Some(owner)
+                                    && !app.chat().is_some_and(|c| c.text_selection.active())
+                                {
                                     app.activity_preview = Some(target.clone());
                                 }
                             },
@@ -770,25 +766,18 @@ impl NullwaveApp {
                             window,
                         ))
                         .child(
-                            label(title, size * 0.9, ink)
-                                .font_family(self.typography.family())
-                                .min_w_0()
-                                .flex_1(),
-                        )
-                        .child(
-                            action(
-                                format!("copy-work-operation-{id}-{index}-{j}-{k}"),
-                                "复制执行内容",
+                            selection.plain(
+                                div()
+                                    .text_size(px(size * 0.9))
+                                    .line_height(px((size * 0.9 * 1.22).ceil()))
+                                    .text_color(rgb(ink))
+                                    .font_family(self.typography.family())
+                                    .min_w_0()
+                                    .flex_1(),
+                                start,
+                                &title,
                                 cx,
-                                move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_text.clone(),
-                                    ));
-                                },
-                            )
-                            .flex_none()
-                            .size(px(20.))
-                            .child(label("⧉", 12., theme_muted())),
+                            ),
                         ),
                     );
                 }
@@ -845,9 +834,11 @@ impl NullwaveApp {
             .get(&index)
             .map_or(&[][..], |s| s.images.as_slice());
         let body = chat.message_body(index);
+        let selection = chat.text_selection.message(index);
         let content = if let Some(data) = document {
             let lines = fragment.lines(&data);
             let reader = reading::Reader {
+                selection: Some(selection),
                 data,
                 app: cx.weak_entity(),
                 style: self.typography.clone(),
@@ -861,10 +852,12 @@ impl NullwaveApp {
                 .w_full()
                 .children(lines.map(|line| reader.row(line, self, cx)))
         } else {
-            div()
-                .w_full()
-                .whitespace_normal()
-                .child(fragment.raw(body).to_owned())
+            selection.plain(
+                div().w_full().whitespace_normal(),
+                fragment.offset(body),
+                fragment.raw(body),
+                cx,
+            )
         };
         let mut message = if user {
             row()
@@ -964,37 +957,6 @@ impl NullwaveApp {
                         },
                     )
                     .when(!body.is_empty(), |d| d.child(content)),
-            )
-            .relative()
-            .group("conversation-message")
-            .child(
-                action(
-                    ("copy-message", item),
-                    "复制消息",
-                    cx,
-                    move |app, _, cx| {
-                        if let Some(text) = app
-                            .project()
-                            .filter(|project| project.selected == Some(id))
-                            .and_then(Project::chat)
-                            .and_then(|chat| chat.messages.get(index))
-                            .map(|(_, text)| text.clone())
-                        {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            app.notice = "已复制消息".into();
-                        }
-                    },
-                )
-                .size(px(24.))
-                .absolute()
-                .right(px(1.))
-                .top(px(2.))
-                .rounded(px(6.))
-                .bg(rgba((theme_panel() << 8) | 220))
-                .border_1()
-                .border_color(rgb(theme_edge()))
-                .opacity(0.88)
-                .child(label("⧉", 12., theme_text())),
             );
         frame.child(message)
     }
@@ -1043,6 +1005,7 @@ impl NullwaveApp {
             return col();
         };
         let id = *id;
+        chat.text_selection.begin_frame();
         let mut view = col().size_full().relative();
         let mut header = row()
             .absolute()

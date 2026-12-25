@@ -431,6 +431,7 @@ impl Project {
         result.history_index = Some(rows);
         result.tab_order = Some(order);
         result.sidebar_order = Some(self.sidebar_order());
+        result.gpui_session_groups = self.normalized_groups();
         if let Some(assigned) = result
             .metadata
             .get_mut("assignedThreads")

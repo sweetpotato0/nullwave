@@ -422,7 +422,7 @@ impl NullwaveApp {
                             let reload = b
                                 .document
                                 .as_ref()
-                                .filter(|_| b.editor.is_none() && b.source != Source::Changes)
+                                .filter(|_| !b.editing() && b.source != Source::Changes)
                                 .map(|d| (d.path.clone(), b.line));
                             let source = b.source.clone();
                             app.branch(index, cx);
@@ -892,7 +892,7 @@ impl NullwaveApp {
         let editable =
             doc.is_some_and(|d| !d.diff && !d.is_library() && (!image || !d.text.is_empty()));
         if !image || editable {
-            if b.editor.is_some() {
+            if b.editing() {
                 controls = controls
                     .child(icon_button(
                         art,
@@ -1050,7 +1050,7 @@ impl NullwaveApp {
                     "clock.arrow.circlepath",
                     "提交历史",
                     Action::GitLensHistory,
-                    doc.is_some_and(|d| !d.is_library()) && !changing && b.editor.is_none(),
+                    doc.is_some_and(|d| !d.is_library()) && !changing && !b.editing(),
                 ),
                 (
                     "graph",
@@ -1310,6 +1310,13 @@ impl NullwaveApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let b = &self.project().unwrap().browser;
+        if b.editor.is_none()
+            && b.preview_source()
+            && raw_window_handle::HasWindowHandle::window_handle(window).is_ok()
+        {
+            self.mount_editor(false, window, cx);
+        }
         self.update_source_caret(window, cx);
         let browser = row()
             .size_full()
@@ -1332,6 +1339,7 @@ impl NullwaveApp {
             && b.reference_peek.is_none()
             && b.gitlens_view == GitLensView::None
         {
+            editor.update_blame(b.blame.as_ref());
             body = body.child(
                 div()
                     .flex_1()
@@ -1358,6 +1366,7 @@ impl NullwaveApp {
                 && let Some(state) = &b.reading_view
             {
                 let reader = reading::Reader {
+                    selection: None,
                     data,
                     app: cx.weak_entity(),
                     style: self.typography.clone(),

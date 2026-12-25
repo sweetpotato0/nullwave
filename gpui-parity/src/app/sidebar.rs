@@ -10,6 +10,11 @@ pub(super) enum Row {
     Saved(usize),
 }
 
+pub(super) enum Block {
+    Session(Row),
+    Group(usize, Vec<Row>),
+}
+
 impl Project {
     pub(super) fn slot_matches_key(slot: &Slot, key: &str) -> bool {
         slot.id.to_string().eq_ignore_ascii_case(key)
@@ -91,10 +96,55 @@ impl Project {
         rows
     }
 
+    // Emit a group at the position of its first visible member. Keep the
+    // underlying order intact, including placeholders for late history.
+    pub(super) fn sidebar_blocks(&self) -> Vec<Block> {
+        let groups = &self.retained.gpui_session_groups;
+        let mut by_key = HashMap::new();
+        for (i, group) in groups.iter().enumerate() {
+            for key in &group.members {
+                by_key.entry(key.to_ascii_lowercase()).or_insert(i);
+            }
+        }
+        let mut positions = vec![None; groups.len()];
+        let mut blocks = Vec::new();
+        self.visit_sidebar(|row, key| {
+            let Some(row) = row else { return };
+            let group = (!by_key.is_empty())
+                .then(|| {
+                    by_key
+                        .get(&key.to_ascii_lowercase())
+                        .copied()
+                        .or_else(|| match row {
+                            Row::Live(i) => by_key.get(&self.slots[i].id.to_string()).copied(),
+                            Row::Saved(_) => None,
+                        })
+                })
+                .flatten();
+            if let Some(i) = group {
+                let pos = *positions[i].get_or_insert_with(|| {
+                    blocks.push(Block::Group(i, Vec::new()));
+                    blocks.len() - 1
+                });
+                if let Block::Group(_, rows) = &mut blocks[pos] {
+                    rows.push(row);
+                }
+            } else {
+                blocks.push(Block::Session(row));
+            }
+        });
+        blocks
+    }
+
     pub(super) fn adjacent_session(&self, delta: isize) -> Option<Uuid> {
         let ids: Vec<_> = self
-            .sidebar_rows()
+            .sidebar_blocks()
             .into_iter()
+            .flat_map(|block| match block {
+                Block::Session(row) => vec![row],
+                Block::Group(i, rows) if !self.retained.gpui_session_groups[i].collapsed => rows,
+                Block::Group(..) => Vec::new(),
+            })
             .filter_map(|row| match row {
                 Row::Live(i) if Some(self.slots[i].id) != self.split => Some(self.slots[i].id),
                 _ => None,
@@ -125,6 +175,110 @@ impl Project {
                 .find(|&i| self.history[i].id == *id)
                 .map(Row::Saved),
         }
+    }
+
+    pub(super) fn group_for(&self, entry: &EntryId) -> Option<Uuid> {
+        let row = self.resolve_row(entry)?;
+        let key = self.sidebar_key(row);
+        let local = match row {
+            Row::Live(i) => Some(self.slots[i].id.to_string()),
+            Row::Saved(_) => None,
+        };
+        self.retained
+            .gpui_session_groups
+            .iter()
+            .find(|group| {
+                group.members.iter().any(|id| {
+                    id.eq_ignore_ascii_case(&key)
+                        || local.as_ref().is_some_and(|v| id.eq_ignore_ascii_case(v))
+                })
+            })
+            .map(|g| g.id)
+    }
+
+    // Before persisting or moving an entry, replace a provisional tab UUID
+    // with its server thread ID. Missing history may still arrive later.
+    pub(super) fn normalized_groups(&self) -> Vec<store::SessionGroup> {
+        let mut groups = self.retained.gpui_session_groups.clone();
+        if groups.is_empty() {
+            return groups;
+        }
+        let aliases: HashMap<_, _> = self
+            .slots
+            .iter()
+            .filter_map(|slot| match &slot.kind {
+                Kind::Chat(chat) => Some((slot.id.to_string(), chat.id.as_deref()?)),
+                _ => None,
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        for group in &mut groups {
+            group.members.retain_mut(|key| {
+                if let Some(thread) = aliases.get(&key.to_ascii_lowercase()) {
+                    *key = thread.to_string();
+                }
+                !key.is_empty() && seen.insert(key.to_ascii_lowercase())
+            });
+        }
+        groups.retain(|g| !g.members.is_empty());
+        groups
+    }
+
+    fn assign_group(&mut self, key: &str, destination: Option<Uuid>) {
+        if self.retained.gpui_session_groups.is_empty() {
+            return;
+        }
+        let mut groups = self.normalized_groups();
+        for g in &mut groups {
+            g.members.retain(|id| !id.eq_ignore_ascii_case(key));
+            if Some(g.id) == destination {
+                g.members.push(key.to_owned());
+                g.collapsed = false;
+            }
+        }
+        groups.retain(|g| !g.members.is_empty());
+        self.retained.gpui_session_groups = groups;
+    }
+
+    pub(super) fn ungroup(&mut self, entry: &EntryId) {
+        if let Some(row) = self.resolve_row(entry) {
+            self.assign_group(&self.sidebar_key(row), None);
+        }
+    }
+
+    pub(super) fn name_group(
+        &mut self,
+        entry: &EntryId,
+        group: Option<Uuid>,
+        name: &str,
+    ) -> Result<()> {
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control),
+            "请输入 1 到 64 个字符的单行组名"
+        );
+        let row = self
+            .resolve_row(entry)
+            .ok_or_else(|| anyhow::anyhow!("会话已变更"))?;
+        if let Some(id) = group {
+            let g = self
+                .retained
+                .gpui_session_groups
+                .iter_mut()
+                .find(|g| g.id == id)
+                .ok_or_else(|| anyhow::anyhow!("分组已变更"))?;
+            g.name = name.to_owned();
+        } else {
+            let key = self.sidebar_key(row);
+            self.assign_group(&key, None);
+            self.retained.gpui_session_groups.push(store::SessionGroup {
+                id: Uuid::new_v4(),
+                name: name.to_owned(),
+                members: vec![key],
+                collapsed: false,
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn sidebar_order(&self) -> Vec<String> {
@@ -182,6 +336,7 @@ pub(super) fn move_entry(
     } else {
         None
     };
+    let group = relative.and_then(|entry| projects[to].group_for(entry));
     let mut order = projects[to].sidebar_order();
     order.retain(|k| !k.eq_ignore_ascii_case(&key));
     let pos = if let Some(target) = target {
@@ -235,6 +390,7 @@ pub(super) fn move_entry(
             "目标项目的会话记录无效"
         );
         let src = &mut projects[from];
+        src.assign_group(&key, None);
         src.history.remove(i);
         src.forget_assignment(&key);
         NullwaveApp::metadata_ids(&mut src.retained.metadata, "movedThreadIDs", &key, false);
@@ -261,15 +417,105 @@ pub(super) fn move_entry(
         list.as_array_mut().unwrap().push(entry);
         dest.history.push(thread);
     }
+    projects[to].assign_group(&key, group);
     order.insert(pos, key);
     projects[to].retained.sidebar_order = Some(order);
     projects[to].sync_slot_order();
     Ok(())
 }
 
+pub(super) fn drop_into_group(
+    projects: &mut [Project],
+    source: &Target,
+    destination: Uuid,
+    group: Uuid,
+) -> Result<()> {
+    let p = projects
+        .iter()
+        .find(|p| p.instance == destination)
+        .ok_or_else(|| anyhow::anyhow!("项目已关闭"))?;
+    let anchor = p
+        .sidebar_blocks()
+        .into_iter()
+        .find_map(|block| match block {
+            Block::Group(i, rows) if p.retained.gpui_session_groups[i].id == group => {
+                rows.last().copied()
+            }
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("分组已变更，请重新拖动"))?;
+    let entry = match anchor {
+        Row::Live(i) => EntryId::Live(p.slots[i].id),
+        Row::Saved(i) => EntryId::Saved(p.history[i].id.clone()),
+    };
+    move_entry(projects, source, destination, Some(&entry), false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn group_survives_thread_start_resume_move_and_rename() -> Result<()> {
+        let local = Uuid::new_v4();
+        let mut p = Project::restore(serde_json::from_value(json!({
+            "path":"/a","historyIndex":[{"id":"past","title":"旧"}],
+            "gpuiChats":[{"id":local,"thread":null,"draft":"未发送","title":"新会话"}],
+            "gpuiSelectedChat":local
+        }))?);
+        let owner = p.instance;
+        let entry = EntryId::Live(local);
+        assert!(p.name_group(&entry, None, "  ").is_err());
+        p.name_group(&entry, None, " 调试 ")?;
+        let group = p.group_for(&entry).unwrap();
+        p.chat_mut()
+            .unwrap()
+            .handle(chat::Event::Ready("server".into()));
+        assert_eq!(p.group_for(&entry), Some(group));
+        let saved = Target {
+            project: owner,
+            entry: EntryId::Saved("past".into()),
+        };
+        assert!(
+            drop_into_group(std::slice::from_mut(&mut p), &saved, owner, Uuid::new_v4()).is_err()
+        );
+        assert!(p.group_for(&saved.entry).is_none());
+        drop_into_group(std::slice::from_mut(&mut p), &saved, owner, group)?;
+        p.name_group(&entry, Some(group), "排查")?;
+        let mut p = Project::restore(serde_json::from_value(serde_json::to_value(p.snapshot())?)?);
+        assert_eq!(p.retained.gpui_session_groups[0].name, "排查");
+        assert_eq!(
+            p.retained.gpui_session_groups[0].members,
+            ["server", "past"]
+        );
+        let past = p.history.iter().position(|r| r.id == "past").unwrap();
+        let resumed = EntryId::Live(p.resume_history(past).unwrap());
+        assert_eq!(p.group_for(&resumed), Some(group));
+        p.ungroup(&resumed);
+        assert!(p.group_for(&resumed).is_none());
+        p.ungroup(&entry);
+        assert!(p.retained.gpui_session_groups.is_empty());
+        assert_eq!(p.sidebar_rows().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_follows_group_order_and_respects_collapse_after_restore() -> Result<()> {
+        let mut p = Project::restore(serde_json::from_value(json!({
+            "path":"/project","threads":["a","b","c","d"], "selectedThread":"a",
+            "sidebarOrder":["a","b","c","d"],
+            "gpuiSessionGroups":[{"id":Uuid::new_v4(),"name":"调试","members":["a","c"]}]
+        }))?);
+        let next = |p: &Project| p.slot(p.adjacent_session(1).unwrap()).unwrap().key();
+        assert_eq!(next(&p), "c");
+        p.selected = p.slots.iter().find(|s| s.key() == "d").map(|s| s.id);
+        let mut saved = serde_json::to_value(p.snapshot())?;
+        saved["gpuiSessionGroups"][0]["collapsed"] = json!(true);
+        let p = Project::restore(serde_json::from_value(saved)?);
+        assert_eq!(next(&p), "b");
+        assert_eq!(p.sidebar_order(), ["a", "b", "c", "d"]);
+        Ok(())
+    }
+
     #[test]
     fn delayed_history_keeps_its_reserved_position_and_supplies_live_metadata() -> Result<()> {
         let mut p = Project::restore(serde_json::from_value(json!({

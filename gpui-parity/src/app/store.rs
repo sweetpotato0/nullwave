@@ -33,6 +33,8 @@ pub struct SavedProject {
     pub selected_terminal: Option<String>,
     pub tab_order: Option<Vec<String>>,
     pub sidebar_order: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gpui_session_groups: Vec<SessionGroup>,
     pub history_index: Option<Vec<History>>,
     pub gpui_draft: String,
     pub gpui_chats: Vec<SavedChat>,
@@ -42,6 +44,15 @@ pub struct SavedProject {
     #[serde(flatten)]
     pub metadata: Metadata,
 }
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SessionGroup {
+    pub id: uuid::Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+    pub members: Vec<String>,
+}
+
 // Local tab identity is independent of the server's thread ID. A new tab can
 // be restored before its first message, without sending a synthetic resume ID.
 #[derive(Clone, Serialize, Deserialize)]

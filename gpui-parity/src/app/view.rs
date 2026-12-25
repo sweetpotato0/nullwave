@@ -528,6 +528,11 @@ impl NullwaveApp {
             let show = filter.is_empty() || p.name.to_lowercase().contains(&filter);
             if !show
                 && !p
+                    .retained
+                    .gpui_session_groups
+                    .iter()
+                    .any(|g| g.name.to_lowercase().contains(&filter))
+                && !p
                     .slots
                     .iter()
                     .any(|s| s.label().to_lowercase().contains(&filter))
@@ -695,19 +700,29 @@ impl NullwaveApp {
                 }
                 let mut unnamed = 0;
                 let mut skipped = 0.;
-                for entry in p.sidebar_rows() {
-                    if loading
-                        && matches!(entry, Row::Live(i) if matches!(p.slots[i].kind,Kind::Cli(_,None)))
-                    {
-                        continue;
-                    }
-                    let (active, name, summary) = match entry {
-                        Row::Live(i) => {
-                            let slot = &p.slots[i];
-                            let summary = slot
-                                .conversation_id()
-                                .and_then(|id| summaries.get(id).copied());
-                            let n = if let Some(row) = summary.filter(|row| {
+                for block in p.sidebar_blocks() {
+                    let (group, entries) = match block {
+                        sidebar::Block::Session(entry) => (None, vec![entry]),
+                        sidebar::Block::Group(i, entries) => {
+                            (Some(&p.retained.gpui_session_groups[i]), entries)
+                        }
+                    };
+                    let show_all =
+                        show || group.is_some_and(|g| g.name.to_lowercase().contains(&filter));
+                    let mut rows = Vec::new();
+                    for entry in entries {
+                        if loading
+                            && matches!(entry, Row::Live(i) if matches!(p.slots[i].kind,Kind::Cli(_,None)))
+                        {
+                            continue;
+                        }
+                        let (active, name, summary) = match entry {
+                            Row::Live(i) => {
+                                let slot = &p.slots[i];
+                                let summary = slot
+                                    .conversation_id()
+                                    .and_then(|id| summaries.get(id).copied());
+                                let n = if let Some(row) = summary.filter(|row| {
                                 !row.title.trim().is_empty() && (matches!(slot.kind, Kind::Cli(0, _)) ||
                                     matches!(&slot.kind,Kind::Chat(c) if c.title.trim().is_empty()))
                             }) {
@@ -719,45 +734,120 @@ impl NullwaveApp {
                             } else {
                                 std::borrow::Cow::Borrowed(slot.label())
                             };
-                            (
-                                selected && !p.files && p.selected == Some(slot.id),
-                                n,
-                                summary,
-                            )
+                                (
+                                    selected && !p.files && p.selected == Some(slot.id),
+                                    n,
+                                    summary,
+                                )
+                            }
+                            Row::Saved(j) => (
+                                false,
+                                std::borrow::Cow::Borrowed(p.history[j].title.as_str()),
+                                Some(&p.history[j]),
+                            ),
+                        };
+                        if show_all || name.to_lowercase().contains(&filter) {
+                            rows.push((entry, active, name, summary));
                         }
-                        Row::Saved(j) => (
-                            false,
-                            std::borrow::Cow::Borrowed(p.history[j].title.as_str()),
-                            Some(&p.history[j]),
-                        ),
-                    };
-                    if !show && !name.to_lowercase().contains(&filter) {
+                    }
+                    if rows.is_empty() {
                         continue;
                     }
-                    let y = top - 14. + 2.;
-                    let height = 43. * s;
-                    top += height + 2.;
+                    let expanded = group.is_none_or(|g| !g.collapsed || !filter.is_empty());
+                    let header = if group.is_some() { 28. * s + 5. } else { 0. };
+                    let bottom = if group.is_some() { 4. } else { 0. };
+                    let row_height = 43. * s;
+                    let height = header
+                        + bottom
+                        + if expanded {
+                            (row_height + 2.) * rows.len() as f32
+                        } else {
+                            0.
+                        };
+                    let mut y = top - 14.;
+                    top += height;
                     if y + height < 291. - dy - 64. || y > h - 80. + 64. {
-                        skipped += height + 2.;
+                        skipped += height;
                         continue;
                     }
                     if skipped > 0. {
                         section = section.child(div().flex_none().h(px(skipped)));
                         skipped = 0.;
                     }
-                    section = section.child(
-                        sidebar_row::SessionRow {
-                            project: p,
-                            row: entry,
-                            active,
-                            title: sidebar_row::single_line(&name),
-                            width: w,
-                            scale: s,
-                            middle: 44. + y + height / 2.,
-                            summary,
+                    // A group shares one rounded surface. Long groups still
+                    // instantiate session rows only around the viewport.
+                    let mut container = None;
+                    let mut content = if let Some(g) = group {
+                        container = Some(section);
+                        col()
+                            .flex_none()
+                            .ml(px(PROJECT_CHILD_INSET))
+                            .mr(px(2.))
+                            .mt(px(4.))
+                            .pb(px(3.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(theme_tint(theme_accent(), 56))
+                            .bg(gpui::linear_gradient(
+                                132.,
+                                gpui::linear_color_stop(theme_tint(theme_accent(), 22), 0.),
+                                gpui::linear_color_stop(theme_highlight(10), 1.),
+                            ))
+                            .child(sidebar_row::group_header(
+                                p.instance,
+                                g,
+                                expanded,
+                                rows.len(),
+                                s,
+                                &mut self.art,
+                                window,
+                                cx,
+                            ))
+                    } else {
+                        section
+                    };
+                    y += header;
+                    if expanded {
+                        let mut gap = 0.;
+                        for (entry, active, name, summary) in rows {
+                            y += 2.;
+                            if y + row_height < 291. - dy - 64. || y > h - 80. + 64. {
+                                gap += row_height + 2.;
+                            } else {
+                                if gap > 0. {
+                                    content = content.child(div().flex_none().h(px(gap)));
+                                    gap = 0.;
+                                }
+                                content = content.child(
+                                    sidebar_row::SessionRow {
+                                        project: p,
+                                        row: entry,
+                                        active,
+                                        grouped: group.is_some(),
+                                        title: sidebar_row::single_line(&name),
+                                        width: w,
+                                        scale: s,
+                                        middle: 44. + y + row_height / 2.,
+                                        summary,
+                                    }
+                                    .render(
+                                        &mut self.art,
+                                        window,
+                                        cx,
+                                    ),
+                                );
+                            }
+                            y += row_height;
                         }
-                        .render(&mut self.art, window, cx),
-                    );
+                        if gap > 0. {
+                            content = content.child(div().flex_none().h(px(gap)));
+                        }
+                    }
+                    section = if let Some(parent) = container {
+                        parent.child(content)
+                    } else {
+                        content
+                    };
                 }
                 if skipped > 0. {
                     section = section.child(div().flex_none().h(px(skipped)));
@@ -1250,6 +1340,7 @@ impl Render for NullwaveApp {
                 }
                 cx.notify();
             }));
+        root = self.selection_events(root, cx);
         if self.aurora && !tidal && self.backdrop_name != "光学极光" {
             root = root.child(backdrop_scene(
                 &self.backdrop_name,

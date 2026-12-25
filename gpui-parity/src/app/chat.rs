@@ -108,6 +108,7 @@ pub(super) enum Switch {
 pub struct Chat {
     pub(super) markdown_cache: std::cell::RefCell<std::collections::VecDeque<MarkdownCacheEntry>>,
     pub(super) transcript: transcript::Transcript,
+    pub(super) text_selection: super::text_selection::Selection,
     pub(super) visible: Arc<AtomicBool>,
     pub(super) read_only: bool,
     pub(super) read_error: Option<String>,
@@ -196,6 +197,7 @@ enum QueueRpc {
 }
 impl Chat {
     pub(super) fn clear_markdown(&mut self) {
+        self.text_selection.clear();
         self.transcript.clear();
         self.markdown_cache.get_mut().clear();
     }
@@ -581,6 +583,7 @@ impl Chat {
             n += 1;
         }
         self.history_trimmed = true;
+        self.text_selection.clear();
         self.messages.drain(..n);
         self.transcript.remove_prefix(n, self.log.get());
         self.markdown_cache.get_mut().clear();
@@ -685,6 +688,9 @@ impl Chat {
                 self.restore_expanded_work(&disclosures);
                 // Keep the virtual row map and parsed documents of unchanged replies.
                 // Rebuilding it from raw slices moves a paused reader on every poll.
+                if !self.messages.starts_with(&previous) {
+                    self.text_selection.clear();
+                }
                 previous_transcript.retain_unchanged(&previous, &self.messages, &self.source_parts);
                 self.transcript = previous_transcript;
                 self.log = previous_log;

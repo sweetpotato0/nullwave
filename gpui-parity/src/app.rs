@@ -27,6 +27,7 @@ mod sidebar;
 mod store;
 mod syntax;
 mod terminal;
+mod text_selection;
 mod transfer;
 mod typography;
 mod usage;
@@ -1037,7 +1038,7 @@ impl Browser {
                 .editor
                 .as_ref()
                 .zip(self.document.as_ref())
-                .is_some_and(|(e, d)| e.value() != d.text.as_ref())
+                .is_some_and(|(e, d)| e.editable() && e.value() != d.text.as_ref())
     }
 }
 struct Slot {
@@ -4717,7 +4718,7 @@ impl NullwaveApp {
                                 .scroll_to_item(index, gpui::ScrollStrategy::Center);
                         }
                         b.entries = Arc::new(rows);
-                        if b.source == Source::Changes && b.editor.is_none() {
+                        if b.source == Source::Changes && !b.editing() {
                             let current = b
                                 .document
                                 .as_ref()
@@ -4854,7 +4855,7 @@ impl NullwaveApp {
         let (Some(d), Some(editor)) = (b.document.clone(), b.editor.as_ref()) else {
             return;
         };
-        if !p.files || b.saving || d.diff || d.is_library() {
+        if !p.files || !editor.editable() || b.saving || d.diff || d.is_library() {
             return;
         }
         let instance = p.instance;
@@ -4879,12 +4880,10 @@ impl NullwaveApp {
                 match result {
                     Ok(d) => {
                         b.problem.clear();
-                        if b.editor
+                        let saved = b
+                            .editor
                             .as_ref()
-                            .is_some_and(|e| e.value() == d.text.as_ref())
-                        {
-                            b.editor = None;
-                        }
+                            .is_some_and(|e| e.value() == d.text.as_ref());
                         b.wrapped = Some(gpui::ListState::new(
                             d.starts.len(),
                             gpui::ListAlignment::Top,
@@ -4897,6 +4896,9 @@ impl NullwaveApp {
                         b.find = Default::default();
                         b.reading_view = d.reading_state();
                         b.document = Some(Arc::new(d));
+                        if saved {
+                            b.finish_edit();
+                        }
                         if app.current == Some(i) {
                             app.notice = "已保存".into();
                             refresh_changes = b.source == Source::Changes;

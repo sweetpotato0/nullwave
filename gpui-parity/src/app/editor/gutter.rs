@@ -26,11 +26,6 @@ define_class!(
     }
 );
 
-fn color(rgb: u32) -> Retained<NSColor> {
-    let [_, r, g, b] = rgb.to_be_bytes().map(|v| v as f64 / 255.);
-    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.)
-}
-
 impl LineRuler {
     pub(super) fn attach(
         scroll: &NSScrollView,
@@ -47,6 +42,9 @@ impl LineRuler {
         let ruler: Retained<Self> = unsafe {
             msg_send![super(allocated), initWithScrollView: scroll, orientation: NSRulerOrientation::VerticalRuler]
         };
+        // AppKit can pass the entire scroll view as the dirty rect. Keep the
+        // ruler's background and labels from painting over the document.
+        ruler.setClipsToBounds(true);
         scroll.setHasHorizontalRuler(false);
         scroll.setHasVerticalRuler(true);
         scroll.setVerticalRulerView(Some(&ruler));
@@ -59,6 +57,12 @@ impl LineRuler {
     pub(super) fn update_lines(&self, starts: Vec<usize>) {
         self.ivars().starts.replace(starts);
         self.resize(self.ivars().size.get());
+    }
+
+    pub(super) fn position(&self, offset: usize) -> (usize, usize) {
+        let starts = self.ivars().starts.borrow();
+        let row = starts.partition_point(|&start| start <= offset) - 1;
+        (row + 1, offset - starts[row] + 1)
     }
 
     pub(super) fn resize(&self, size: f32) {
