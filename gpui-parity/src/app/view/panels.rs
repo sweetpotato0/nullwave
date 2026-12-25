@@ -3807,6 +3807,7 @@ impl NullwaveApp {
                     | Panel::Summary
                     | Panel::SessionUsage
                     | Panel::SessionMenu
+                    | Panel::ProjectMenu
             ) {
                 rgba(0)
             } else {
@@ -3846,6 +3847,9 @@ impl NullwaveApp {
         }
         if panel == Panel::SessionMenu {
             return self.session_menu_view(shade, w, h, window, cx);
+        }
+        if panel == Panel::ProjectMenu {
+            return self.project_menu_view(shade, w, h, cx);
         }
         if panel == Panel::Rename {
             return shade.child(self.rename_view(w, h, window, cx));

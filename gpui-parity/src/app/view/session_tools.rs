@@ -131,12 +131,7 @@ impl NullwaveApp {
                     .flex_none()
                     .when(state != activity::Activity::Running, |d| d.child(dot(tint)))
                     .when(state == activity::Activity::Running, |d| {
-                        d.child(self.art.element(
-                            Art::Symbol("arrow.triangle.2.circlepath", 11, tint),
-                            12.,
-                            12.,
-                            window,
-                        ))
+                        d.child(self.art.running_mark(tint, 12., window))
                     }),
             )
             .child(

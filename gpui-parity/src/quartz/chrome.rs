@@ -27,7 +27,7 @@ pub(super) fn draw(ctx: &CGContext, size: CGSize) {
         0.,
     );
     top(ctx, width, true, true, Default::default(), None, false);
-    sidebar(ctx, height, 244., 0, true, 100, false, false);
+    sidebar(ctx, height, 244., 0, true, 100, false, false, false);
     activity(ctx, height, 244., 0, false);
     strip(ctx, height - 34., true);
 }
@@ -483,6 +483,7 @@ pub(super) fn sidebar(
     scale: u16,
     modal: bool,
     live_fields: bool,
+    collaboration_active: bool,
 ) {
     let (regular, medium, semi) = unsafe {
         (
@@ -495,12 +496,18 @@ pub(super) fn sidebar(
     let shift = w - 244.;
     let opacity = if modal { 0.5 } else { 1. };
     let off = ((w - 20.).min(280.) + 8.) / 4.;
-    for (i, delta) in [58. - off, off - 58., 0.].into_iter().enumerate() {
+    for (i, delta) in [58. - off, off - 58.].into_iter().enumerate() {
         ctx.save();
         ctx.translate(shift / 2. + delta, 0.);
         draw_insights(ctx, compact, Some(i), opacity);
         ctx.restore();
     }
+    collaboration_navigation(
+        ctx,
+        w,
+        f64::from(artwork::collaboration_navigation_top(compact)),
+        collaboration_active,
+    );
     ctx.save();
     if compact {
         ctx.translate(0., -43.);
@@ -653,6 +660,36 @@ pub(super) fn sidebar(
         shape(ctx, bounds, ink, 0.25, 0.8, false, opacity);
     }
     ctx.restore();
+}
+
+fn collaboration_navigation(ctx: &CGContext, width: f64, y: f64, active: bool) {
+    let frame = rect(10., y, width - 20., 24.);
+    let background = if active { 0.20 } else { 0.08 };
+    let [r, g, b, a] = color(ACCENT, background);
+    ctx.set_rgb_fill_color(r, g, b, a);
+    ctx.add_path(&round_path(
+        box_at(
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ),
+        7.,
+    ));
+    ctx.fill_path();
+    let [r, g, b, a] = color(ACCENT, if active { 0.52 } else { 0.15 });
+    ctx.set_rgb_stroke_color(r, g, b, a);
+    ctx.set_line_width(0.7);
+    ctx.add_path(&round_path(
+        box_at(
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ),
+        7.,
+    ));
+    ctx.stroke_path();
 }
 
 // SwiftUI weights the interpolation by the endpoint opacities. Sample the
@@ -994,30 +1031,13 @@ fn content_layer(bounds: NSRect, draw: impl FnOnce(&CGContext)) -> Retained<CALa
 pub(super) fn draw_insights(ctx: &CGContext, compact: bool, only: Option<usize>, opacity: f32) {
     let (medium, semi) = unsafe { (NSFontWeightMedium, NSFontWeightSemibold) };
     let d = if compact { 50. } else { 64. };
-    let centers = if compact {
-        [76., 76., 132.]
-    } else {
-        [89., 89., 164.]
-    };
+    let centers = if compact { [76., 76.] } else { [89., 89.] };
     let symbols = if compact {
-        [
-            rect(58., 61.5, 13., 14.),
-            rect(173.5, 62.5, 13., 12.),
-            rect(115.5, 119., 13., 11.),
-        ]
+        [rect(58., 61.5, 13., 14.), rect(173.5, 62.5, 13., 12.)]
     } else {
-        [
-            rect(56.5, 72., 16., 17.),
-            rect(172., 73., 17., 15.),
-            rect(114., 148.5, 17., 14.),
-        ]
+        [rect(56.5, 72., 16., 17.), rect(172., 73., 17., 15.)]
     };
-    let labels = if compact {
-        [78.5, 77.5, 133.]
-    } else {
-        [92.5, 91., 166.]
-    };
-    // The lower red insight follows the compact sidebar's usage label.
+    let labels = if compact { [78.5, 77.5] } else { [92.5, 91.] };
     for (i, (x, ink, mid, symbol, title)) in [
         (
             64.,
@@ -1031,13 +1051,6 @@ pub(super) fn draw_insights(ctx: &CGContext, compact: bool, only: Option<usize>,
             0x4ade80,
             [0.121119253, 0.181194574, 0.175680935, 0.565],
             "chart.xyaxis.line",
-            "用量",
-        ),
-        (
-            122.,
-            0xf87171,
-            [0.180844277, 0.145591944, 0.168348134, 0.565],
-            "point.3.connected.trianglepath.dotted",
             "用量",
         ),
     ]

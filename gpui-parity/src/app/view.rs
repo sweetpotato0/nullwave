@@ -9,7 +9,7 @@ mod session_tools;
 mod sidebar_row;
 mod wechat_card;
 use super::*;
-use crate::quartz::artwork::{PROJECT_CHILD_INSET, PopupKind};
+use crate::quartz::artwork::{PROJECT_CHILD_INSET, PopupKind, SIDEBAR_ARTWORK_TOP};
 use gpui::{CursorStyle, Div, FontWeight as Weight, Role, Stateful, uniform_list};
 
 fn blend(base: u32, tint: u32, amount: f32) -> u32 {
@@ -524,6 +524,7 @@ impl NullwaveApp {
             });
         }
         for (i, p) in ordered {
+            let owner = p.instance;
             let selected = self.current == Some(i);
             let show = filter.is_empty() || p.name.to_lowercase().contains(&filter);
             if !show
@@ -619,6 +620,17 @@ impl NullwaveApp {
                     row()
                         .h(px(34. * s))
                         .pr(px(4.))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |app, e, _, cx| {
+                                app.project_menu_at(
+                                    owner,
+                                    file_actions::MenuTarget::Project,
+                                    e,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(
                             sidebar_row::drop_target(
                                 action(("project", i), p.name.clone(), cx, move |a, _, cx| {
@@ -659,6 +671,12 @@ impl NullwaveApp {
                                 }
                             }
                         })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |app, e, _, cx| {
+                                app.project_menu_at(owner, file_actions::MenuTarget::Files, e, cx);
+                            }),
+                        )
                         .mt(px(2.))
                         .ml(px(PROJECT_CHILD_INSET))
                         .h(px(27. * s)),
@@ -865,6 +883,7 @@ impl NullwaveApp {
             projects: self.projects.len(),
             hint: !live_fields && hint,
             zoom: if live_fields { 100 } else { self.scale },
+            collaboration_active: self.panel == Some(Panel::Room),
         };
         let mut side = col().relative().w(px(w)).flex_none().h_full().child(
             at(0., 0.).child(
@@ -884,20 +903,12 @@ impl NullwaveApp {
             self.aurora,
             window,
         )));
-        for (i, (name, panel)) in [
-            ("会话总览", Panel::Overview),
-            ("用量分析", Panel::Usage),
-            ("任务协作室", Panel::Room),
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, (name, panel)) in [("会话总览", Panel::Overview), ("用量分析", Panel::Usage)]
+            .into_iter()
+            .enumerate()
         {
             let x = [mid - off, mid + off, mid][i];
-            let y = if compact {
-                [32., 32., 88.]
-            } else {
-                [45., 45., 120.]
-            }[i];
+            let y = if compact { 32. } else { 45. };
             side = side.child(
                 at(x - d / 2., y - d / 2.).child(
                     button(name, Action::Panel(panel), cx)
@@ -906,6 +917,62 @@ impl NullwaveApp {
                 ),
             );
         }
+        let room_active = self.panel == Some(Panel::Room);
+        let collaboration_top =
+            crate::quartz::artwork::collaboration_navigation_top(compact) - SIDEBAR_ARTWORK_TOP;
+        side = side.child(
+            at(10., collaboration_top).child(
+                action(
+                    "sidebar-collaboration",
+                    "任务协作室  ⇧⌘W",
+                    cx,
+                    |app, _, cx| app.act(Action::Panel(Panel::Room), cx),
+                )
+                .justify_start()
+                .w(px(w - 20.))
+                .h(px(24.))
+                .px(px(8.))
+                .gap(px(7.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(if room_active {
+                    theme_tint(theme_accent(), 92)
+                } else {
+                    theme_highlight(12)
+                })
+                .bg(if room_active {
+                    theme_tint(theme_accent(), 45)
+                } else {
+                    theme_highlight(7)
+                })
+                .child(self.symbol(
+                    "point.3.connected.trianglepath.dotted",
+                    11,
+                    if room_active {
+                        theme_accent()
+                    } else {
+                        theme_muted()
+                    },
+                    14.,
+                    window,
+                ))
+                .child(
+                    label(
+                        "任务协作室",
+                        10.5,
+                        if room_active {
+                            theme_accent()
+                        } else {
+                            theme_text()
+                        },
+                    )
+                    .font_weight(Weight::SEMIBOLD),
+                )
+                .child(div().flex_1())
+                .child(label("⇧⌘W", 8.5, theme_muted()).font_family(MONO))
+                .child(self.symbol("chevron.right", 8, theme_muted(), 10., window)),
+            ),
+        );
         side = side
             .child(
                 at(w - 39., 219. - dy)
@@ -1361,11 +1428,22 @@ impl Render for NullwaveApp {
                 );
             }
             root = root.children(self.lens_overlay(w, h, window, cx));
+            if self.panel == Some(Panel::ProjectMenu) {
+                root = root.child(self.overlay(Panel::ProjectMenu, w, h, window, cx));
+            }
             return self.gallery_overlay(root, w, h, cx);
         }
         for (i, project) in self.projects.iter_mut().enumerate() {
             project.sync_status(self.current == Some(i));
         }
+        self.art.animate_status = self.main_visible
+            && !self.still
+            && !self.lens_open()
+            && self.gallery.is_none()
+            && (self.panel.is_none()
+                || self.covers_workspace()
+                || self.panel == Some(Panel::Resources))
+            && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
         root = root.child(self.top(w, window, cx));
         if let Some(old) = self.visible_chat.take() {
             old.store(false, Ordering::Release);
@@ -1376,15 +1454,7 @@ impl Render for NullwaveApp {
         }
         let mut middle = row().w_full().h(px((h - 78.).max(1.))).flex_none();
         let running = self.status_counts().running;
-        let animating = self.sidebar
-            && self.main_visible
-            && running > 0
-            && !self.still
-            && !self.lens_open()
-            && (self.panel.is_none()
-                || self.covers_workspace()
-                || self.panel == Some(Panel::Resources))
-            && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        let animating = self.sidebar && running > 0 && self.art.animate_status;
         self.art.update_beam(window, l.side, animating);
         if self.sidebar {
             middle = middle

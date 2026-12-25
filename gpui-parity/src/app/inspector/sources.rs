@@ -10,16 +10,27 @@ pub(in crate::app) struct Parts {
 }
 
 impl Parts {
-    // History must never trigger a network request or an absolute-path read.
+    // Keep references lazy. Restoring history itself must not read files or use the network.
     pub(in crate::app) fn restore_image(&mut self, part: &Value) -> bool {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        if self.images.len() >= 8 {
+        if self.images.len() + self.local_images.len() >= 8 {
             return false;
         }
-        let inline = part["url"]
+        let source = part["url"]
             .as_str()
             .or_else(|| part["image_url"].as_str())
             .or_else(|| part["imageUrl"].as_str())
+            .or_else(|| part["path"].as_str());
+        if let Some(url) = source.filter(|s| {
+            !s.is_empty()
+                && s.len() <= 8192
+                && !s.starts_with("data:")
+                && (s.starts_with("https://") || s.starts_with("file://") || !s.contains("://"))
+        }) {
+            self.local_images.push(Arc::from(url));
+            return true;
+        }
+        let inline = source
             .and_then(|url| url.strip_prefix("data:"))
             .and_then(|data| data.split_once(";base64,"));
         let claude = &part["source"];

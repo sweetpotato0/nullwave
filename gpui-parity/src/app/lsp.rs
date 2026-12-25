@@ -492,7 +492,13 @@ impl Session {
         pending: &mut VecDeque<WorkerCommand>,
     ) -> Result<Option<Self>> {
         let server = find_server(language)?;
-        let mut child = ProcessCommand::new(&server.executable)
+        let mut command = ProcessCommand::new(&server.executable);
+        if language == Language::Go {
+            // Finder can launch the app without the shell's Go toolchain path.
+            // gopls itself is discoverable in ~/go/bin, but needs "go" to create views.
+            command.env("PATH", go_toolchain_path()?);
+        }
+        let mut child = command
             .args(&server.arguments)
             .current_dir(root)
             .stdin(Stdio::piped())
@@ -602,16 +608,14 @@ impl Session {
         commands: &Receiver<WorkerCommand>,
         pending: &mut VecDeque<WorkerCommand>,
     ) -> Result<Option<Value>> {
-        write_frame(
-            &mut self.input,
-            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
-        )?;
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        write_frame(&mut self.input, &request)?;
         wait_response(
             &mut self.child,
             &mut self.input,
             &self.incoming,
             &self.stderr,
-            id,
+            &request,
             commands,
             pending,
         )
@@ -781,11 +785,12 @@ fn wait_response(
     input: &mut ChildStdin,
     incoming: &Receiver<Value>,
     stderr: &Arc<Mutex<Vec<u8>>>,
-    id: u64,
+    request: &Value,
     commands: &Receiver<WorkerCommand>,
     pending: &mut VecDeque<WorkerCommand>,
 ) -> Result<Option<Value>> {
     let start = std::time::Instant::now();
+    let mut retries = 0;
     loop {
         match commands.try_recv() {
             Ok(WorkerCommand::Stop) => {
@@ -819,10 +824,32 @@ fn wait_response(
                     }
                     continue;
                 }
-                if message.get("id") != Some(&json!(id)) {
+                if message.get("id") != request.get("id") {
                     continue;
                 }
                 if let Some(error) = message.get("error") {
+                    // rust-analyzer can invalidate a snapshot while indexing.
+                    // The original request is complete. Keep its document open
+                    // and retry only read-only navigation within the same deadline.
+                    if error["code"] == -32801
+                        && matches!(
+                            request["method"].as_str(),
+                            Some("textDocument/definition" | "textDocument/references")
+                        )
+                        && retries < 3
+                    {
+                        retries += 1;
+                        match commands.recv_timeout(Duration::from_millis(50 * retries)) {
+                            Ok(WorkerCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                return Ok(None);
+                            }
+                            Ok(command) => pending.push_back(command),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                        ensure!(start.elapsed() <= RESPONSE_TIMEOUT, "语言服务器请求超时");
+                        write_frame(input, request)?;
+                        continue;
+                    }
                     bail!("语言服务器返回错误 · {error}");
                 }
                 return Ok(Some(message.get("result").cloned().unwrap_or(Value::Null)));
@@ -877,6 +904,36 @@ fn closed_output_error(
 struct ServerCommand {
     executable: PathBuf,
     arguments: Vec<OsString>,
+}
+
+fn go_toolchain_path() -> Result<OsString> {
+    let mut dirs: Vec<_> = env::var_os("PATH")
+        .iter()
+        .flat_map(env::split_paths)
+        .filter(|path| path.is_absolute())
+        .collect();
+    if let Some(root) = env::var_os("GOROOT")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        dirs.push(root.join("bin"));
+    }
+    for path in [
+        "/usr/local/go/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ] {
+        if !dirs.iter().any(|p| p == Path::new(path)) {
+            dirs.push(path.into());
+        }
+    }
+    ensure!(
+        dirs.iter().any(|dir| dir.join("go").is_file()),
+        "gopls 找不到 Go 工具链，请安装 Go 或将 go 所在目录加入 PATH"
+    );
+    Ok(env::join_paths(dirs)?)
 }
 
 fn find_server(language: Language) -> Result<ServerCommand> {
@@ -1489,6 +1546,57 @@ mod tests {
             MAX_REFERENCE_RESULTS
         );
         assert!(parse_references(&json!({"uri": "file:///tmp/a.rs"})).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires installed gopls and Go"]
+    fn gopls_resolves_a_definition_in_a_nested_module() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let module = root.join("service");
+        std::fs::create_dir(&module)?;
+        std::fs::write(
+            module.join("go.mod"),
+            "module example.org/service\n\ngo 1.21\n",
+        )?;
+        let source = "package main\nfunc main() { target() }\n";
+        std::fs::write(module.join("main.go"), source)?;
+        std::fs::write(module.join("target.go"), "package main\nfunc target() {}\n")?;
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut pending = std::collections::VecDeque::new();
+        let mut server = super::Session::start(&root, Language::Go, &rx, &mut pending)?.unwrap();
+        let target = server
+            .definition(
+                &root,
+                Language::Go,
+                "service/main.go".into(),
+                source.into(),
+                2,
+                15,
+                2,
+                &rx,
+                &mut pending,
+            )?
+            .expect("gopls should resolve target");
+        assert_eq!(target.path, Path::new("service/target.go"));
+        assert_eq!((target.line, target.character), (2, 6));
+        let references = server.references(
+            &root,
+            Language::Go,
+            target.path,
+            "package main\nfunc target() {}\n".into(),
+            2,
+            6,
+            3,
+            &rx,
+            &mut pending,
+        )?;
+        assert!(
+            references
+                .iter()
+                .any(|r| r.path == Path::new("service/main.go") && r.line == 2)
+        );
+        Ok(())
     }
 
     #[test]

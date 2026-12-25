@@ -211,7 +211,10 @@ impl SessionRow<'_> {
         let open = target.clone();
         let menu = target.clone();
         let icon = match entry {
-            Row::Live(i) if matches!(&project.slots[i].kind, Kind::Chat(c) if c.read_only) => {
+            Row::Live(i)
+                if status != Activity::Running
+                    && matches!(&project.slots[i].kind, Kind::Chat(c) if c.read_only) =>
+            {
                 "lock.fill"
             }
             Row::Live(i) if matches!(&project.slots[i].kind, Kind::Chat(c) if c.connecting) => {
@@ -249,7 +252,9 @@ impl SessionRow<'_> {
             .flex_none()
             .w(px(34. * s))
             .gap(px(3. * s))
-            .child(
+            .child(if icon == "arrow.triangle.2.circlepath" {
+                art.running_mark(state_ink, 12. * s, window)
+            } else {
                 art.element(
                     Art::Symbol(
                         icon,
@@ -267,8 +272,9 @@ impl SessionRow<'_> {
                     12. * s,
                     12. * s,
                     window,
-                ),
-            )
+                )
+                .into_any_element()
+            })
             .child(
                 row()
                     .size(px(18. * s))

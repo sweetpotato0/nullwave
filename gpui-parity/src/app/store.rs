@@ -932,6 +932,16 @@ pub(super) fn pinned_projects() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+pub(super) fn set_pinned_projects(projects: &[PathBuf]) -> Result<()> {
+    let data = objc2_foundation::NSData::with_bytes(&serde_json::to_vec(projects)?);
+    // SAFETY: NSData is a property-list object and is retained for this call.
+    unsafe {
+        NSUserDefaults::standardUserDefaults()
+            .setObject_forKey(Some(&data), &NSString::from_str("onePinnedProjects"));
+    }
+    Ok(())
+}
+
 fn defaults_data(key: &str) -> Option<Vec<u8>> {
     let value = NSUserDefaults::standardUserDefaults().dataForKey(&NSString::from_str(key))?;
     let length = value.length() as usize;

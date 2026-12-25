@@ -495,6 +495,7 @@ enum Panel {
     SessionUsage,
     Handoff,
     SessionMenu,
+    ProjectMenu,
     Rename,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -665,6 +666,7 @@ enum Action {
     RoomLoadMoreTasks,
     RoomReply(usize),
     RoomOpenSession(usize),
+    RoomBreadcrumbBack,
     RoomToggleMention,
     RoomMention(usize),
     RoomArtifactLoad(usize),
@@ -1058,6 +1060,14 @@ struct CollaborationRunLink {
     file_write_mode: String,
     finished: bool,
 }
+#[derive(Clone)]
+struct RoomBreadcrumb {
+    project_root: PathBuf,
+    task_id: String,
+    task_title: String,
+    agent_name: String,
+    slot_id: Uuid,
+}
 enum Kind {
     Cli(usize, Option<Box<Terminal>>),
     Chat(Chat),
@@ -1198,6 +1208,7 @@ pub(crate) struct NullwaveApp {
     inspector_stacked: bool,
     handoff: inspector::Handoff,
     session_menu: session_actions::Menu,
+    project_menu: Option<file_actions::ProjectMenu>,
     tree_width: f32,
     files_only: bool,
     file_owner: Option<gpui::WeakEntity<NullwaveApp>>,
@@ -1258,6 +1269,7 @@ pub(crate) struct NullwaveApp {
     room_agent_has_profile: bool,
     room_agent_menu: bool,
     room_task_id: Option<String>,
+    room_breadcrumb: Option<RoomBreadcrumb>,
     room_project: Option<PathBuf>,
     room_drafts: std::collections::HashMap<(PathBuf, String), RoomDraft>,
     picker: composer::Picker,
@@ -1363,6 +1375,7 @@ impl NullwaveApp {
                 == Some("stacked"),
             handoff: Default::default(),
             session_menu: Default::default(),
+            project_menu: None,
             tree_width: store::number("nullwave.fileTreeWidth", 211.),
             files_only: false,
             file_owner: None,
@@ -1427,6 +1440,7 @@ impl NullwaveApp {
             room_agent_has_profile: false,
             room_agent_menu: false,
             room_task_id: None,
+            room_breadcrumb: None,
             room_project: None,
             room_drafts: Default::default(),
             picker: Default::default(),
@@ -2085,6 +2099,7 @@ impl NullwaveApp {
                 | Action::RoomLoadMoreTasks
                 | Action::RoomReply(_)
                 | Action::RoomOpenSession(_)
+                | Action::RoomBreadcrumbBack
                 | Action::RoomToggleMention
                 | Action::RoomMention(_)
                 | Action::RoomArtifactLoad(_)
@@ -2145,6 +2160,7 @@ impl NullwaveApp {
                 self.room_reply(index, cx);
             }
             Action::RoomOpenSession(index) => self.room_open_session(index, cx),
+            Action::RoomBreadcrumbBack => self.room_breadcrumb_back(cx),
             Action::RoomToggleMention => {
                 self.room_mention_picker_open = !self.room_mention_picker_open;
                 self.room_mention_query.clear();
@@ -3969,6 +3985,19 @@ impl NullwaveApp {
         let Some(project_index) = self.current else {
             return;
         };
+        let project_root = self.projects[project_index].root.clone();
+        let task_id = self.room_task_id.clone();
+        let task_title = task_id
+            .as_deref()
+            .and_then(|task_id| {
+                self.collaboration_snapshot
+                    .as_ref()?
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == task_id)
+                    .map(|task| task.title.clone())
+            })
+            .unwrap_or_else(|| "协作任务".into());
         let existing = self.projects[project_index].slots.iter().find_map(|slot| {
             matches!(&slot.kind, Kind::Chat(chat) if chat.id.as_deref() == Some(thread_id.as_str()))
                 .then_some(slot.id)
@@ -3995,7 +4024,41 @@ impl NullwaveApp {
             self.projects[project_index].slots.push(slot);
             id
         };
+        if let Some(task_id) = task_id {
+            self.room_breadcrumb = Some(RoomBreadcrumb {
+                project_root,
+                task_id,
+                task_title,
+                agent_name,
+                slot_id,
+            });
+        }
         self.activate(slot_id, cx);
+    }
+
+    fn room_breadcrumb_back(&mut self, cx: &mut Context<Self>) {
+        let Some(breadcrumb) = self.room_breadcrumb.clone() else {
+            return;
+        };
+        let Some(project_index) = self
+            .projects
+            .iter()
+            .position(|project| project.root == breadcrumb.project_root)
+        else {
+            self.room_breadcrumb = None;
+            self.notice = "关联项目已从工作区移除".into();
+            cx.notify();
+            return;
+        };
+        self.select_project(project_index, false, cx);
+        self.projects[project_index].files = false;
+        self.room_section = RoomSection::Discussion;
+        self.change_channel(Some(breadcrumb.project_root), Some(breadcrumb.task_id));
+        self.panel_revision.cancel();
+        self.room_refresh.cancel();
+        self.panel = Some(Panel::Room);
+        self.refresh_room(cx);
+        cx.notify();
     }
 
     fn room_mention(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -4956,6 +5019,13 @@ impl NullwaveApp {
         let p = &mut self.projects[i];
         if p.slot(id).is_none() {
             return;
+        }
+        if self
+            .room_breadcrumb
+            .as_ref()
+            .is_some_and(|breadcrumb| breadcrumb.slot_id != id)
+        {
+            self.room_breadcrumb = None;
         }
         self.panel = None;
         self.panel_revision.cancel();

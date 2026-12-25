@@ -318,12 +318,7 @@ fn overview_card(
                         .size(px(12.))
                         .justify_center()
                         .when(status == Activity::Running, |v| {
-                            v.child(art.element(
-                                Art::Symbol("arrow.triangle.2.circlepath", 11, tint),
-                                12.,
-                                12.,
-                                window,
-                            ))
+                            v.child(art.running_mark(tint, 12., window))
                         })
                         .when(status != Activity::Running, |v| {
                             v.child(div().size(px(5.)).rounded_full().bg(rgb(tint)))

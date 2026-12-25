@@ -75,7 +75,7 @@ const STEPS: &[(&str, f32, f32, Option<Panel>)] = &[
     ("close-resources", 22., 395., None),
     ("usage", 180., 89., Some(Panel::Usage)),
     ("close-usage", 22., 395., None),
-    ("room", 122., 164., Some(Panel::Room)),
+    ("room", 122., 139., Some(Panel::Room)),
     ("close-room", 22., 395., None),
     ("scheduled", 60., 762., Some(Panel::Scheduled)),
     ("close-scheduled", 22., 395., None),
@@ -90,6 +90,32 @@ fn steps() -> impl Iterator<Item = (&'static str, f32, f32, Option<Panel>)> {
 
 fn click(w: &mut Window, c: &mut App, x: f32, y: f32) {
     mouse_click(w, c, x, y, false, 1);
+}
+
+fn context_click(w: &mut Window, c: &mut App, x: f32, y: f32) {
+    let position = point(px(x), px(y));
+    w.dispatch_event(
+        MouseDownEvent {
+            position,
+            button: MouseButton::Right,
+            click_count: 1,
+            modifiers: Default::default(),
+            first_mouse: false,
+        }
+        .to_platform_input(),
+        c,
+    );
+    w.dispatch_event(
+        MouseUpEvent {
+            position,
+            button: MouseButton::Right,
+            click_count: 1,
+            modifiers: Default::default(),
+        }
+        .to_platform_input(),
+        c,
+    );
+    w.draw(c).clear(c);
 }
 
 fn mouse_click(w: &mut Window, c: &mut App, x: f32, y: f32, command: bool, click_count: usize) {
@@ -151,6 +177,37 @@ pub(crate) fn native_benchmark() -> Result<()> {
                         w.draw(c).clear(c);
                     })
                     .unwrap();
+                let reduced =
+                    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+                for (busy, still, sidebar, panel, expected) in [
+                    (true, false, true, None, 2),
+                    (true, false, false, None, 1),
+                    (true, false, true, Some(Panel::Overview), 3),
+                    (true, true, true, None, 0),
+                    (false, false, true, None, 0),
+                ] {
+                    window
+                        .update(cx, |root, _, cx| {
+                            root.chat_mut().unwrap().busy = busy;
+                            root.still = still;
+                            root.sidebar = sidebar;
+                            root.panel = panel;
+                            cx.notify();
+                        })
+                        .unwrap();
+                    handle
+                        .update(cx, |_, w, c| {
+                            w.draw(c).clear(c);
+                            let count = spinning_marks(w);
+                            assert_eq!(
+                                count,
+                                if reduced { 0 } else { expected },
+                                "running={busy}, still={still}, sidebar={sidebar}"
+                            );
+                        })
+                        .unwrap();
+                }
+                println!("Running marks, hidden sidebar, overview and power saving passed");
                 for (name, x, y, panel) in steps() {
                     cx.background_executor()
                         .timer(Duration::from_millis(40))
@@ -170,6 +227,39 @@ pub(crate) fn native_benchmark() -> Result<()> {
     Ok(())
 }
 
+fn spinning_marks(window: &Window) -> usize {
+    use objc2_quartz_core::CALayer;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    fn count(layer: &CALayer, depth: usize) -> usize {
+        if depth == 0 {
+            return 0;
+        }
+        // SAFETY: the layer hierarchy remains on the main thread throughout this check.
+        let Some(children) = (unsafe { layer.sublayers() }) else {
+            return 0;
+        };
+        let mut total = 0;
+        let mut arcs = 0;
+        for i in 0..children.count() {
+            let child = children.objectAtIndex(i);
+            if child.animationKeys().is_some_and(|keys| {
+                keys.containsObject(objc2_foundation::ns_string!("session-rotation"))
+            }) {
+                arcs += 1;
+            }
+            total += count(&child, depth - 1);
+        }
+        total + usize::from(arcs == 2)
+    }
+    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+    else {
+        panic!("expected NSWindow")
+    };
+    // SAFETY: GPUI owns this view while the window is borrowed.
+    let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    count(&view.layer().unwrap(), 4)
+}
+
 // Run on the main thread via --parity --file-clicks. The server is disabled
 // so the modifier test is deterministic and never accesses a user's projects.
 pub(crate) fn file_clicks() -> Result<()> {
@@ -186,6 +276,7 @@ pub(crate) fn file_clicks() -> Result<()> {
         c.new(|cx| {
             let mut a = NullwaveApp::fixture(w, cx, sample);
             a.language_server = lsp::Controller::new([false; 3]);
+            a.isolated = true;
             a.typography = Default::default();
             a.sidebar = true;
             a
@@ -195,6 +286,40 @@ pub(crate) fn file_clicks() -> Result<()> {
     let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
     cx.run_until_parked();
     cx.update_window(handle, |_, w, c| w.draw(c).clear(c))?;
+    for (x, y, name) in [
+        (110., 355., "project"),
+        (110., 388., "files"),
+        (325., 180., "folder"),
+        (325., 209., "source"),
+    ] {
+        cx.update_window(handle, |_, w, c| context_click(w, c, x, y))?;
+        ensure!(
+            cx.update(|app| window.read(app).map(|root| root.panel.is_some()))?,
+            "right click ignored on {name}"
+        );
+        cx.capture_screenshot(handle)?
+            .save(output.join(format!("menu-{name}.png")))?;
+        cx.update_window(handle, |_, w, c| match name {
+            "project" => click(w, c, x + 64., y + 20.),
+            "files" => click(w, c, x + 64., y + 53.),
+            _ => click(w, c, 1150., 500.),
+        })?;
+        cx.update(|app| {
+            window.read(app).map(|root| {
+                ensure!(root.panel.is_none(), "menu still open on {name}");
+                ensure!(
+                    root.pinned_projects.contains(&root.projects[0].root),
+                    "project was not pinned"
+                );
+                ensure!(
+                    root.projects[0].files && root.projects[0].browser.document.is_some(),
+                    "active file lost"
+                );
+                Ok::<_, anyhow::Error>(())
+            })
+        })??;
+    }
+    println!("Project pin, current files window, folder and file context menus passed");
     cx.update_window(handle, |_, w, c| click(w, c, 651., 148.))?;
     cx.capture_screenshot(handle)?
         .save(output.join("file-caret.png"))?;
@@ -513,6 +638,45 @@ pub(crate) fn session_clicks() -> Result<()> {
         cx.update_window(handle, |_, w, c| click(w, c, 100., 419.))?;
     }
     println!("New group, drag, collapse and expand passed");
+
+    // A screenshot may not be written yet when the first imageView event arrives.
+    let screenshots = tempfile::tempdir_in("/tmp")?;
+    let path = screenshots.path().join("工作台 1.png");
+    let item = json!({"id":"retry","type":"imageView","path":path});
+    cx.update(|c| {
+        window.update(c, |app, _, cx| {
+            let chat = app.chat_mut().unwrap();
+            chat.handle(chat::Event::Work(
+                chat::Operation::parse(&item, "turn", false).unwrap(),
+            ));
+            chat.expanded.insert(2);
+            cx.notify();
+        })
+    })?;
+    for stage in ["missing", "ready", "gallery"] {
+        cx.update_window(handle, |_, w, c| w.draw(c).clear(c))?;
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, c| w.draw(c).clear(c))?;
+        cx.capture_screenshot(handle)?
+            .save(output.join(format!("image-{stage}.png")))?;
+        if stage == "missing" {
+            image::RgbImage::from_pixel(160, 90, image::Rgb([32, 178, 170])).save(&path)?;
+        }
+        if stage != "gallery" {
+            cx.update_window(handle, |_, w, c| click(w, c, 350., 241.))?;
+        }
+    }
+    ensure!(
+        cx.update(|app| window
+            .read(app)
+            .map(|root| root
+                .gallery
+                .as_ref()
+                .is_some_and(|g| g.images[g.selected].dimensions == (160, 90)
+                    && matches!(g.artwork, Some(Ok(_))))))?,
+        "retry did not open the restored screenshot"
+    );
+    println!("Missing image, click to retry, thumbnail and original gallery passed");
     Ok(())
 }
 

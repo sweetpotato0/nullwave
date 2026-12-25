@@ -1005,6 +1005,10 @@ impl NullwaveApp {
             return col();
         };
         let id = *id;
+        let breadcrumb = self
+            .room_breadcrumb
+            .clone()
+            .filter(|breadcrumb| breadcrumb.slot_id == id);
         chat.text_selection.begin_frame();
         let mut view = col().size_full().relative();
         let mut header = row()
@@ -1167,6 +1171,48 @@ impl NullwaveApp {
                 .into_any_element()
         };
         view = view.child(log).child(header);
+        if let Some(breadcrumb) = breadcrumb {
+            let task_title = breadcrumb.task_title.clone();
+            let agent_name = breadcrumb.agent_name.clone();
+            view = view.child(
+                row()
+                    .absolute()
+                    .top(px(8.))
+                    .left(px(16.))
+                    .h(px(38.))
+                    .max_w(px(420.))
+                    .gap(px(7.))
+                    .px(px(8.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(theme_edge()))
+                    .bg(rgba((theme_panel() << 8) | 236))
+                    .child(
+                        action(
+                            "room-breadcrumb-back",
+                            "返回任务协作室",
+                            cx,
+                            |app, _, cx| app.act(Action::RoomBreadcrumbBack, cx),
+                        )
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .child(label("‹", 17., theme_accent())),
+                    )
+                    .child(
+                        col()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(label("任务协作室", 9., theme_accent()))
+                            .child(
+                                row()
+                                    .min_w_0()
+                                    .gap(px(4.))
+                                    .child(label(task_title, 10.5, theme_text()).flex_1())
+                                    .child(label(format!("· {agent_name}"), 9., theme_muted())),
+                            ),
+                    ),
+            );
+        }
         if self.field == Field::Composer
             && self.picker.token.is_some()
             && self.picker.owner == Some(id)

@@ -458,16 +458,8 @@ impl Operation {
             | "imageGeneration"
             | "functionCallOutput"
             | "function_call_output" => {
-                if let Some(path) = item["path"]
-                    .as_str()
-                    .or(item["savedPath"].as_str())
-                    .or(item["url"].as_str())
-                    .or(item["imageUrl"].as_str())
-                    .or(item["image_url"].as_str())
-                    .filter(|s| !s.is_empty() && s.len() <= 8192)
-                {
-                    images.push(Arc::from(path));
-                } else if ty == "imageGeneration"
+                // savedPath can belong to a previous machine or a cleaned-up cache.
+                if ty == "imageGeneration"
                     && let Some(data) = item["result"]
                         .as_str()
                         .filter(|s| !s.is_empty() && s.len() <= available)
@@ -477,6 +469,19 @@ impl Operation {
                     } else {
                         Arc::from(format!("data:image/png;base64,{data}"))
                     });
+                } else if let Some(path) = item["path"]
+                    .as_str()
+                    .or(item["savedPath"].as_str())
+                    .or(item["url"].as_str())
+                    .or(item["imageUrl"].as_str())
+                    .or(item["image_url"].as_str())
+                    .filter(|s| {
+                        !s.is_empty()
+                            && (s.len() <= 8192
+                                || (s.starts_with("data:image/") && s.len() <= available))
+                    })
+                {
+                    images.push(Arc::from(path));
                 }
                 if images.is_empty() && !matches!(ty, "imageView" | "image_view") {
                     return None;
@@ -967,6 +972,16 @@ mod tests {
         assert_eq!(chat.expanded.iter().copied().collect::<Vec<_>>(), [1]);
         chat.handle(Event::Snapshot(vec![op("b")]));
         assert!(chat.expanded.is_empty());
+    }
+
+    #[test]
+    fn generated_image_keeps_pixels_when_the_saved_path_is_stale() {
+        let op = Operation::parse(
+            &json!({"id":"image","type":"imageGeneration","savedPath":"/missing/old.png","result":"AQID"}),
+            "turn", false,
+        ).unwrap();
+        assert_eq!(op.images.len(), 1);
+        assert_eq!(&*op.images[0], "data:image/png;base64,AQID");
     }
 
     #[test]

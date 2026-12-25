@@ -116,14 +116,14 @@ pub(super) fn referenced(
             let (_, state, url) = pending.next().unwrap();
             let placeholder = match state {
                 Status::Loading => label("正在载入图片…", 11., theme_muted()).into_any_element(),
-                Status::Failed | Status::Remote => {
-                    let title = if matches!(state, Status::Remote) {
-                        "加载网络图片"
-                    } else {
-                        "图片不可用 · 重试"
+                Status::Failed(_) | Status::Remote => {
+                    let title = match state {
+                        Status::Failed(reason) => format!("{reason} · 重试"),
+                        _ => "加载网络图片".to_owned(),
                     };
-                    action(id, title, cx, move |app, _, cx| {
+                    action(id, title.clone(), cx, move |app, _, cx| {
                         app.thumbnail(url.clone(), file, inspector, true, cx);
+                        cx.notify();
                     })
                     .px(px(8.))
                     .py(px(6.))
@@ -212,7 +212,13 @@ pub(super) fn popover(g: &Gallery, w: f32, h: f32, cx: &Context<NullwaveApp>) ->
                 .size_full()
                 .object_fit(gpui::ObjectFit::Contain),
         ),
-        Some(Err(_)) => frame.child(label("图片无法显示", 13., theme_muted())),
+        Some(Err(error)) => frame.child(
+            action("retry-gallery", "重新加载原图", cx, |app, _, cx| {
+                app.step_gallery(0, cx)
+            })
+            .p(px(8.))
+            .child(label(format!("{error} · 重试"), 13., theme_muted())),
+        ),
         None => frame.child(label("正在载入图片…", 12., theme_muted())),
     };
     div()

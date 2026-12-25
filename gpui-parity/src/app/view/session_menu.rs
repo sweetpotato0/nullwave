@@ -45,6 +45,74 @@ fn menu_frame((x, y): (f32, f32), width: f32) -> Div {
 }
 
 impl NullwaveApp {
+    pub(super) fn project_menu_view(&self, shade: Div, w: f32, h: f32, cx: &Context<Self>) -> Div {
+        use file_actions::{MenuChoice::*, MenuTarget};
+        let Some(context) = &self.project_menu else {
+            return shade;
+        };
+        let Some(project) = self.projects.iter().find(|p| p.instance == context.owner) else {
+            return shade;
+        };
+        let choices = match &context.target {
+            MenuTarget::Project => vec![
+                (
+                    Pin,
+                    if self.pinned_projects.contains(&project.root) {
+                        "取消固定"
+                    } else {
+                        "固定项目"
+                    },
+                ),
+                (Reveal, "在访达中显示"),
+                (Refresh, "刷新会话列表"),
+                (Scheduled, "查看此项目的定时任务"),
+                (NewChat, "新建 Codex 工作台会话"),
+                (Archive, "移除项目（可在归档中还原）"),
+            ],
+            MenuTarget::Files => vec![(Independent, "独立窗口打开"), (Open, "在当前窗口打开")],
+            MenuTarget::Entry { path, folder, .. } => {
+                let mut items = if *folder {
+                    vec![(
+                        Open,
+                        if project.browser.tree.expanded.contains(path) {
+                            "折叠文件夹"
+                        } else {
+                            "展开文件夹"
+                        },
+                    )]
+                } else {
+                    vec![(Independent, "在新窗口打开"), (Open, "在当前窗口打开")]
+                };
+                items.extend([(Reveal, "在访达中显示"), (CopyPath, "复制路径")]);
+                items
+            }
+        };
+        let height = 10. + choices.len() as f32 * 32.;
+        let origin = (
+            context.at.0.min(w - MENU_WIDTH - 6.).max(6.),
+            context.at.1.min(h - height - 6.).max(6.),
+        );
+        let mut menu = menu_frame(origin, MENU_WIDTH);
+        for (choice, title) in choices {
+            let ink = if matches!(choice, Archive) {
+                theme_palette().swatches[4]
+            } else {
+                theme_text()
+            };
+            menu = menu.child(
+                action(title, title, cx, move |app, window, cx| {
+                    app.project_menu_choice(choice, window, cx)
+                })
+                .h(px(32.))
+                .flex_none()
+                .px(px(10.))
+                .justify_start()
+                .child(label(title, 13., ink)),
+            );
+        }
+        shade.child(menu)
+    }
+
     pub(super) fn session_menu_view(
         &mut self,
         shade: Div,

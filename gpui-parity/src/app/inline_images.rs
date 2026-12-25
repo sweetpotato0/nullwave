@@ -12,6 +12,7 @@ struct Scope {
     project: Uuid,
     session: Option<Uuid>,
     root: PathBuf,
+    project_root: PathBuf,
     document: Option<PathBuf>,
     inspector: bool,
 }
@@ -41,6 +42,7 @@ impl Scope {
         };
         Some(Self {
             project: p.instance,
+            project_root: p.root.clone(),
             session,
             root,
             document,
@@ -52,7 +54,7 @@ impl Scope {
 struct Cached {
     scope: Scope,
     url: Arc<str>,
-    value: Option<chat::Attachment>,
+    value: Result<chat::Attachment, String>,
     cost: usize,
     time: std::time::Instant,
 }
@@ -60,13 +62,60 @@ struct Cached {
 pub(super) struct Thumbnails {
     entries: RefCell<VecDeque<Cached>>,
     loading: std::cell::Cell<bool>,
+    retry: RefCell<Option<(Scope, Arc<str>)>>,
 }
 
 pub(super) enum Status {
     Ready(chat::Attachment),
     Loading,
     Remote,
-    Failed,
+    Failed(String),
+}
+
+// Tool outputs, unlike file previews, often refer to screenshots in /tmp
+// or generated files under CODEX_HOME. Only accept explicit absolute images.
+fn transcript_image_file(url: &str) -> Result<(PathBuf, std::fs::File)> {
+    ensure!(
+        url.len() <= 8192 && (url.starts_with('/') || url.starts_with("file://")),
+        "无效的图片路径"
+    );
+    let decoded = percent_encoding::percent_decode_str(url).decode_utf8()?;
+    ensure!(
+        !decoded.split('/').any(|s| s == ".."),
+        "图片路径不能包含上级目录"
+    );
+    let (path, _) = file_link::resolve(Path::new("/"), None, url)?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    ensure!(
+        matches!(
+            ext.as_str(),
+            "png"
+                | "apng"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "bmp"
+                | "ico"
+                | "tiff"
+                | "tif"
+                | "svg"
+        ),
+        "不支持的外部图片格式"
+    );
+    // macOS exposes these two system directories as symlinks. Use their real
+    // locations so project_file can still reject symlinks in every component.
+    let base = if path.starts_with("tmp") || path.starts_with("var") {
+        Path::new("/private")
+    } else {
+        Path::new("/")
+    };
+    let file = files::project_file(base, &path)?;
+    Ok((path, file))
 }
 
 fn image_bytes(
@@ -122,8 +171,16 @@ fn image_bytes(
                 Ok((format!("图片.{ext}"), data))
             });
     }
-    let (path, _) = file_link::resolve(root, doc, url)?;
-    let file = files::project_file(root, &path)?;
+    let (path, file) = match file_link::resolve(root, doc, url) {
+        Ok((path, _)) => {
+            let file = files::project_file(root, &path)?;
+            (path, file)
+        }
+        Err(_) if doc.is_none() && (url.starts_with('/') || url.starts_with("file://")) => {
+            transcript_image_file(url)?
+        }
+        Err(error) => return Err(error),
+    };
     ensure!(file.metadata()?.len() <= LIMIT as u64, "图片超过 64 MiB");
     let mut data = Vec::new();
     file.take((LIMIT + 1) as u64).read_to_end(&mut data)?;
@@ -144,20 +201,39 @@ impl NullwaveApp {
         cx: &Context<Self>,
     ) -> Status {
         let Some(scope) = Scope::current(self, file, inspector) else {
-            return Status::Failed;
+            return Status::Failed("会话或文件已关闭".into());
         };
         let cache = &self.thumbnails;
+        let matches_url =
+            |other: &Arc<str>| Arc::ptr_eq(&url, other) || (url.len() <= 8192 && &url == other);
+        let retry = retry
+            || cache
+                .retry
+                .borrow()
+                .as_ref()
+                .is_some_and(|(s, u)| *s == scope && matches_url(u));
+        if retry && cache.loading.get() {
+            cache.retry.replace(Some((scope, url)));
+            return Status::Loading;
+        }
+        if retry {
+            cache.retry.take();
+        }
         let mut items = cache.entries.borrow_mut();
-        if let Some(pos) = items.iter().position(|e| {
-            e.scope == scope && (Arc::ptr_eq(&url, &e.url) || (url.len() <= 8192 && url == e.url))
-        }) {
+        if let Some(pos) = items
+            .iter()
+            .position(|e| e.scope == scope && matches_url(&e.url))
+        {
             let entry = items.remove(pos).unwrap();
             if !retry
                 && (url.starts_with("data:")
                     || url.starts_with("https://")
                     || entry.time.elapsed() < Duration::from_secs(60))
             {
-                let status = entry.value.clone().map_or(Status::Failed, Status::Ready);
+                let status = entry
+                    .value
+                    .clone()
+                    .map_or_else(Status::Failed, Status::Ready);
                 items.push_back(entry);
                 return status;
             }
@@ -170,11 +246,32 @@ impl NullwaveApp {
         }
         let src = url.clone();
         let root = scope.root.clone();
+        let project = scope.project_root.clone();
         let doc = scope.document.clone();
         let job = cx.background_spawn(async move {
             image_bytes(&root, doc.as_deref(), &src, retry)
+                .or_else(|error| {
+                    if doc.is_none()
+                        && root != project
+                        && !src.starts_with(['/', ':'])
+                        && !src.starts_with("data:")
+                        && !src.contains("://")
+                        && error.downcast_ref::<rustix::io::Errno>()
+                            == Some(&rustix::io::Errno::NOENT)
+                    {
+                        image_bytes(&project, None, &src, false)
+                    } else {
+                        Err(error)
+                    }
+                })
                 .and_then(|(name, data)| composer::images::decode_preview(name, data))
-                .ok()
+                .map_err(|e| {
+                    if e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) {
+                        "找不到图片文件".into()
+                    } else {
+                        e.to_string().chars().take(48).collect()
+                    }
+                })
         });
         cx.spawn(async move |app, cx| {
             let value = job.await;
@@ -212,6 +309,34 @@ impl NullwaveApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transcript_images_can_come_from_temporary_files_but_cannot_follow_links() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let captures = tempfile::tempdir_in("/tmp")?;
+        let path = captures.path().join("查看 截图.png");
+        image::DynamicImage::new_rgba8(8, 12).save(&path)?;
+        let uri = reqwest::Url::from_file_path(&path).unwrap();
+        for source in [path.to_str().unwrap(), uri.as_str()] {
+            let (name, original) = image_bytes(project.path(), None, source, false)?;
+            let image = composer::images::decode_preview(name, original)?;
+            assert_eq!(image.dimensions, (8, 12));
+            assert!(
+                image_bytes(project.path(), Some(Path::new("README.md")), source, true).is_err()
+            );
+        }
+        let link = captures.path().join("link.png");
+        std::os::unix::fs::symlink(&path, &link)?;
+        for source in [
+            link.to_str().unwrap(),
+            "/tmp/../private/tmp/escape.png",
+            "file://host/tmp/screen.png",
+            "/etc/hosts",
+        ] {
+            assert!(image_bytes(project.path(), None, source, true).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn local_and_embedded_images_are_resolved_without_escaping_the_root() -> Result<()> {
         let tmp = tempfile::tempdir()?;

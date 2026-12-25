@@ -280,21 +280,150 @@ impl Browser {
     }
 }
 
-impl NullwaveApp {
-    pub(super) fn file_row_context_menu(
-        &mut self,
+pub(super) enum MenuTarget {
+    Project,
+    Files,
+    Entry {
         path: PathBuf,
-        window: &Window,
+        folder: bool,
+        line: Option<usize>,
+    },
+}
+
+pub(super) struct ProjectMenu {
+    pub owner: Uuid,
+    pub at: (f32, f32),
+    pub target: MenuTarget,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MenuChoice {
+    Pin,
+    Reveal,
+    Refresh,
+    Scheduled,
+    NewChat,
+    Archive,
+    Independent,
+    Open,
+    CopyPath,
+}
+
+impl NullwaveApp {
+    pub(super) fn project_menu_at(
+        &mut self,
+        owner: Uuid,
+        target: MenuTarget,
+        event: &gpui::MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        let target = path.clone();
-        self.popup_options(
-            window,
-            cx,
-            0,
-            vec!["在新窗口打开".into()],
-            move |app, _, cx| app.open_file_in_window(target, cx),
-        );
+        self.project_menu = Some(ProjectMenu {
+            owner,
+            target,
+            at: (event.position.x.into(), event.position.y.into()),
+        });
+        self.panel = Some(Panel::ProjectMenu);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(super) fn project_menu_choice(
+        &mut self,
+        choice: MenuChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel != Some(Panel::ProjectMenu) {
+            return;
+        }
+        self.panel = None;
+        let Some(menu) = self.project_menu.take() else {
+            return;
+        };
+        let Some(i) = self.projects.iter().position(|p| p.instance == menu.owner) else {
+            return;
+        };
+        let root = self.projects[i].root.clone();
+        let mut entry = None;
+        if let MenuTarget::Entry { path, folder, line } = menu.target {
+            if self.current != Some(i) || files::validate(&path).is_err() {
+                return;
+            }
+            let Some(index) = self.projects[i]
+                .browser
+                .entries
+                .iter()
+                .position(|e| e.path == path && e.folder == folder && e.line == line)
+            else {
+                return;
+            };
+            entry = Some((index, path));
+        }
+        match choice {
+            MenuChoice::Pin => {
+                let mut pins = self.pinned_projects.clone();
+                if pins.contains(&root) {
+                    pins.retain(|path| path != &root);
+                } else {
+                    pins.push(root);
+                }
+                if !self.isolated
+                    && let Err(e) = store::set_pinned_projects(&pins)
+                {
+                    self.notice = format!("保存固定项目失败 · {e}");
+                    return;
+                }
+                self.pinned_projects = pins;
+            }
+            MenuChoice::Reveal => {
+                cx.reveal_path(&entry.map_or_else(|| root.clone(), |(_, path)| root.join(path)))
+            }
+            MenuChoice::Refresh => {
+                self.projects[i].history_loaded = false;
+                self.discover_history(i, cx);
+                self.branch(i, cx);
+            }
+            MenuChoice::Scheduled => {
+                self.act(Action::Panel(Panel::Scheduled), cx);
+                self.schedule.scope = Some(root);
+            }
+            MenuChoice::NewChat => {
+                self.select_project(i, false, cx);
+                self.act(Action::NewChat, cx);
+            }
+            MenuChoice::Archive => {
+                if self.projects[i].browser.dirty()
+                    || self.projects[i].slots.iter().any(|s| !s.can_remove())
+                {
+                    self.notice = "请先保存文件、处理草稿或停止正在运行的会话".into();
+                    return;
+                }
+                self.select_project(i, false, cx);
+                self.archive_current(cx);
+            }
+            MenuChoice::Independent => {
+                self.open_file_window_for(i, entry.map(|(_, path)| path), cx)
+            }
+            MenuChoice::Open => {
+                if let Some((index, _)) = entry {
+                    self.open_entry(index, false, window, cx);
+                } else {
+                    if self.current != Some(i) {
+                        self.select(i, cx);
+                    }
+                    if !self.projects[i].files {
+                        self.act(Action::Files, cx);
+                    }
+                }
+            }
+            MenuChoice::CopyPath => {
+                if let Some((_, path)) = entry {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        root.join(path).to_string_lossy().into_owned(),
+                    ));
+                }
+            }
+        }
     }
 
     pub(super) fn set_language_server_enabled_for(
@@ -796,15 +925,15 @@ impl NullwaveApp {
     }
 
     pub fn open_file_window(&mut self, cx: &mut Context<Self>) {
-        self.open_file_window_for(None, cx);
+        if let Some(i) = self.current {
+            self.open_file_window_for(i, None, cx);
+        }
     }
 
-    pub(super) fn open_file_in_window(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.open_file_window_for(Some(path), cx);
-    }
-
-    fn open_file_window_for(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
-        let Some(p) = self.project() else { return };
+    fn open_file_window_for(&mut self, i: usize, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(p) = self.projects.get(i) else {
+            return;
+        };
         let root = p.root.clone();
         if let Some(handle) = self.file_windows.get(&root)
             && handle

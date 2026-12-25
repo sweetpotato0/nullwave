@@ -5,6 +5,7 @@ mod labels;
 pub(super) mod layers;
 mod palette;
 mod project;
+mod spinner;
 mod symbols;
 pub(crate) mod tidal;
 mod trace;

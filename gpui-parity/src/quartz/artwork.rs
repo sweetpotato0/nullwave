@@ -118,6 +118,11 @@ fn alerts_and_large_session_counts_reserve_their_actual_space() {
 
 /// Shared by the rasterized file row and the GPUI session rows and hit targets.
 pub const PROJECT_CHILD_INSET: f32 = 18.;
+pub const SIDEBAR_ARTWORK_TOP: f32 = 44.;
+
+pub const fn collaboration_navigation_top(compact: bool) -> f32 {
+    if compact { 107. } else { 127. }
+}
 
 #[derive(Clone, PartialEq)]
 pub struct ProjectRow {
@@ -142,6 +147,7 @@ pub enum Art {
         hint: bool,
         live_fields: bool,
         zoom: u16,
+        collaboration_active: bool,
     },
     Activity {
         running: usize,
@@ -186,6 +192,7 @@ struct Paint {
 #[derive(Default)]
 pub struct Artwork {
     cache: Vec<(Paint, Arc<RenderImage>)>,
+    pub animate_status: bool,
     pub modal: bool,
     backdrop: super::window::Backdrop,
     pub(in crate::quartz) beam: super::window::Beam,
@@ -195,6 +202,29 @@ pub struct Artwork {
     pub(crate) labels: super::labels::Labels,
 }
 impl Artwork {
+    pub fn running_mark(&mut self, tint: u32, side: f32, window: &mut Window) -> gpui::AnyElement {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if self.animate_status
+            && matches!(
+                HasWindowHandle::window_handle(window).map(|h| h.as_raw()),
+                Ok(RawWindowHandle::AppKit(_))
+            )
+        {
+            return super::spinner::element(side, tint).into_any_element();
+        }
+        self.element(
+            Art::Symbol(
+                "arrow.triangle.2.circlepath",
+                (side * 11. / 12.).round() as u8,
+                tint,
+            ),
+            side,
+            side,
+            window,
+        )
+        .into_any_element()
+    }
+
     pub fn update_beam(&mut self, window: &Window, width: f32, animate: bool) {
         self.beam.update(window, width, animate);
     }
@@ -416,6 +446,7 @@ pub(super) fn draw(ctx: &CGContext, art: Art, size: CGSize, modal: bool) {
             hint,
             live_fields,
             zoom,
+            collaboration_active,
         } => {
             fill(PANEL, 0., 0., w - 8., h);
             fill(BASE, w - 8., 0., 8., h);
@@ -432,6 +463,7 @@ pub(super) fn draw(ctx: &CGContext, art: Art, size: CGSize, modal: bool) {
                 zoom,
                 modal,
                 live_fields,
+                collaboration_active,
             );
             ctx.restore();
         }

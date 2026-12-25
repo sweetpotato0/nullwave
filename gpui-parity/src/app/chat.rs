@@ -1016,9 +1016,12 @@ fn image_only_history_preserves_the_message_and_original_data() -> Result<()> {
         chat.handle(e);
     }
     assert_eq!(chat.messages.len(), 2);
-    assert_eq!(chat.messages[1].1, "图片不可用");
+    assert!(chat.messages[1].1.contains("1 张图片"));
     assert_eq!(&*chat.source_parts[&0].images[0].bytes, &bytes);
-    assert!(!chat.source_parts.contains_key(&1));
+    assert_eq!(
+        &*chat.source_parts[&1].local_images[0],
+        "https://example.org/a.png"
+    );
     let mut parts = super::inspector::Parts::default();
     assert!(parts.restore_image(&json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":STANDARD.encode(&bytes)}})));
     assert!(!parts.restore_image(&json!({"type":"image","url":"data:image/png;base64,!"})));

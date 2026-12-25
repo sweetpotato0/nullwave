@@ -13,6 +13,10 @@ pub(super) struct Gallery {
 }
 
 impl Gallery {
+    fn decode(item: &Attachment) -> Result<Arc<gpui::RenderImage>> {
+        files::decode_image(&item.bytes, item.mime == "image/svg+xml")
+    }
+
     pub fn visible(&self, app: &NullwaveApp) -> bool {
         app.gallery_owner() == Some(self.owner.clone()) && app.panel == self.panel
     }
@@ -101,12 +105,12 @@ impl NullwaveApp {
         self.decoding_image = true;
         let token = g.revision.next();
         let check = token.clone();
-        let bytes = g.images[g.selected].bytes.clone();
+        let item = g.images[g.selected].clone();
         let worker = cx.background_spawn(async move {
             if check.load(Ordering::Acquire) {
                 return None;
             }
-            Some(files::decode_image(&bytes, false).map_err(|e| e.to_string()))
+            Some(Gallery::decode(&item).map_err(|e| e.to_string()))
         });
         cx.spawn(async move |app, cx| {
             let result = worker.await;
@@ -234,6 +238,15 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, b"after");
         Ok(())
     }
+    #[test]
+    fn original_image_preview_uses_the_attachments_format() -> Result<()> {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="42" height="42"/>"#;
+        let item = composer::images::decode_preview("test.svg".into(), svg.to_vec())?;
+        let original = Gallery::decode(&item)?;
+        assert_eq!(u32::from(original.size(0).width), 1024);
+        Ok(())
+    }
+
     #[test]
     fn navigation_cancels_only_superseded_frames() {
         let image = Attachment {

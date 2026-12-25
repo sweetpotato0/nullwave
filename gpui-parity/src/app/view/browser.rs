@@ -638,6 +638,7 @@ impl NullwaveApp {
     }
 
     fn file_rows(&self, quick: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let owner = self.project().unwrap().instance;
         let b = &self.project().unwrap().browser;
         let entries = b.entries.clone();
         let path = b.document.as_ref().map(|d| d.path.clone());
@@ -675,6 +676,8 @@ impl NullwaveApp {
                         .to_string_lossy()
                         .into_owned();
                         let context_path = entry.path.clone();
+                        let folder = entry.folder;
+                        let line = entry.line;
                         let depth = if nested {
                             0
                         } else {
@@ -726,13 +729,19 @@ impl NullwaveApp {
                                     cx.notify()
                                 });
                             })
-                            .when(!entry.folder, |d| {
-                                d.on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                                    let _ = context_menu_owner.update(cx, |app, cx| {
-                                        app.file_row_context_menu(context_path.clone(), window, cx);
-                                    });
-                                    cx.stop_propagation();
-                                })
+                            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                let _ = context_menu_owner.update(cx, |app, cx| {
+                                    app.project_menu_at(
+                                        owner,
+                                        file_actions::MenuTarget::Entry {
+                                            path: context_path.clone(),
+                                            folder,
+                                            line,
+                                        },
+                                        event,
+                                        cx,
+                                    );
+                                });
                             })
                             .when(!nested, |d| {
                                 d.child(
