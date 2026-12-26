@@ -7,6 +7,7 @@ mod claude;
 mod collaboration;
 mod follow;
 mod prompt;
+mod status;
 mod transcript;
 mod work;
 use anyhow::{Context, Result, ensure};
@@ -28,7 +29,10 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-pub(super) use work::{ActivityPreview, Operation, WorkGroup};
+pub(super) use work::{
+    ActivityPreview, DetailLabel, GROUPED_COPY_LIMIT, GROUPED_PREVIEW_LIMIT, Operation, WorkGroup,
+    grouped_field, grouped_preview_text,
+};
 
 pub enum Request {
     Release,
@@ -64,6 +68,7 @@ pub enum Event {
     ReadOnly(Option<String>),
     Snapshot(Vec<Event>),
     Turn(String),
+    StatusHeader(String),
     Ready(String),
     Model(Option<String>, Option<String>),
     Settings(Value),
@@ -151,9 +156,10 @@ pub struct Chat {
     pub(super) log: std::cell::OnceCell<gpui::ListState>,
     pub expanded: std::collections::HashSet<usize>,
     pub(super) work: std::collections::BTreeMap<usize, WorkGroup>,
-    // Also used by WeChat turn tracking. The transcript no longer renders a
-    // locally estimated elapsed-time label from this timestamp.
+    // Keep the original instant stable for WeChat turn tracking, even while
+    // the visible timer is paused for a decision.
     pub started_at: Option<Instant>,
+    pub(super) status: status::TurnStatus,
     pub run_version: u64,
     pub interrupted: bool,
     pub completed: bool,
@@ -561,14 +567,8 @@ impl Chat {
             if self.title.is_empty() {
                 self.title = text.chars().take(48).collect();
             }
-            self.stopping = false;
-            self.busy = true;
+            self.begin_run();
             self.awaiting = awaiting;
-            self.started_at = Some(Instant::now());
-            self.run_version = self.run_version.saturating_add(1);
-            self.interrupted = false;
-            self.failed = false;
-            self.completed = false;
             self.follow_output(true);
         }
         self.skills_pending |= skills;
@@ -582,7 +582,21 @@ impl Chat {
         if decided {
             self.pending = None;
         }
+        if answered || decided {
+            self.update_status_wait();
+        }
         Ok(())
+    }
+    fn begin_run(&mut self) {
+        self.stopping = false;
+        self.busy = true;
+        self.started_at = Some(Instant::now());
+        self.status = Default::default();
+        self.run_version = self.run_version.saturating_add(1);
+        self.interrupted = false;
+        self.failed = false;
+        self.completed = false;
+        self.update_status_wait();
     }
     fn push(&mut self, role: String, value: String) {
         self.estimate = self.estimate.update(&value, false);
@@ -623,9 +637,15 @@ impl Chat {
     }
     pub fn handle(&mut self, event: Event) {
         let refresh_tail = matches!(event, Event::Append(_) | Event::Sources(_));
+        let wait_changed = matches!(
+            event,
+            Event::Input(_) | Event::Approval(..) | Event::ApprovalCancelled | Event::Resolved(_)
+        );
         if !matches!(
             event,
             Event::Append(_)
+                | Event::StatusHeader(_)
+                | Event::Turn(_)
                 | Event::WorkOutput { .. }
                 | Event::Usage(..)
                 | Event::ContextWindow(_)
@@ -648,6 +668,7 @@ impl Chat {
                     || (self.stopping && !failed);
             self.finish_work(failed, interrupted);
             self.started_at = None;
+            self.status = Default::default();
             self.questions.clear();
             if !matches!(event, Event::Closed) {
                 self.interrupted = !failed && (self.stopping || matches!(event, Event::Cancelled))
@@ -674,7 +695,18 @@ impl Chat {
             }
         }
         match event {
-            Event::Turn(id) => self.turn = Some(id),
+            Event::Turn(id) => {
+                // A server-queued turn can start without a local Send.
+                if !self.busy && self.writable() {
+                    self.begin_run();
+                }
+                self.turn = Some(id);
+            }
+            Event::StatusHeader(header) => {
+                if self.busy && self.turn.is_some() {
+                    self.status.header = Some(header);
+                }
+            }
             Event::Released => self.released = true,
             Event::ReadOnly(problem) => {
                 self.read_only = true;
@@ -959,6 +991,9 @@ impl Chat {
                 self.pending = None;
             }
         }
+        if wait_changed {
+            self.update_status_wait();
+        }
         if refresh_tail && let Some(index) = self.messages.len().checked_sub(1) {
             self.remeasure_message(index);
         }
@@ -1155,6 +1190,7 @@ struct Protocol {
     finished: std::collections::VecDeque<String>,
     inputs: Vec<Value>,
     streaming: bool,
+    summary: status::Summary,
     model: Option<String>,
     approval: Option<Value>,
     request_id: u64,
@@ -1503,7 +1539,10 @@ impl Protocol {
                     }
                 }
                 Some(n) if n == self.request_id => {
-                    if let Some(id) = result["turn"]["id"].as_str() {
+                    if let Some(id) = result["turn"]["id"].as_str()
+                        && self.turn.is_none()
+                        && !self.finished.iter().any(|finished| finished == id)
+                    {
                         self.turn = Some(id.into());
                         emit(tx, Event::Turn(id.into()))?;
                     }
@@ -1651,6 +1690,13 @@ impl Protocol {
                     emit(tx, Event::Work(op))?;
                 }
             }
+            "item/reasoning/summaryTextDelta"
+                if self.turn.is_some() && self.turn.as_deref() == p["turnId"].as_str() =>
+            {
+                if let Some(header) = self.summary.delta(p) {
+                    emit(tx, Event::StatusHeader(header))?;
+                }
+            }
             "item/agentMessage/delta" => {
                 self.streaming = true;
                 emit(
@@ -1665,7 +1711,14 @@ impl Protocol {
                     .map(str::to_owned)
                     .or_else(|| self.turn.clone())
                     .unwrap_or_default();
-                if item["type"] == "userMessage" {
+                if item["type"] == "reasoning" {
+                    if method == "item/completed"
+                        && self.turn.as_deref() == Some(&turn)
+                        && let Some(header) = self.summary.complete(item)
+                    {
+                        emit(tx, Event::StatusHeader(header))?;
+                    }
+                } else if item["type"] == "userMessage" {
                     if let Some(item_id) = item["id"].as_str()
                         && self.seen_user_items.insert(item_id.to_owned())
                     {
@@ -1752,6 +1805,7 @@ impl Protocol {
                 }
                 self.turn = None;
                 self.streaming = false;
+                self.summary = Default::default();
                 self.approval = None;
                 if self.collaboration_policy.is_none() {
                     let request_id = self.request_id + 1;

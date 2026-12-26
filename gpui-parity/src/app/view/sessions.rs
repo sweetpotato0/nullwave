@@ -1,6 +1,50 @@
 use super::*;
 use gpui::{Window, relative, uniform_list};
 
+fn elapsed_time(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!(
+            "{}h {:02}m {:02}s",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        ),
+    }
+}
+
+fn working_line(header: &str, seconds: u64, size: f32) -> Div {
+    let elapsed = elapsed_time(seconds);
+    row()
+        .flex_none()
+        .mx(px(20.))
+        .py(px(8.))
+        .overflow_hidden()
+        .font_family(MONO)
+        .child(
+            div()
+                .size(px((size * 0.5).round()))
+                .flex_none()
+                .rounded_full()
+                .bg(rgb(theme_text()))
+                .mr(px(size * 0.55)),
+        )
+        .child(
+            label(header.to_owned(), size, theme_muted())
+                .flex_none()
+                .max_w(relative(0.6))
+                .truncate(),
+        )
+        .child(label(format!(" ({elapsed} • "), size, theme_muted()).flex_none())
+        .child(
+            label("esc", size, theme_text())
+                .font_weight(Weight::BOLD)
+                .flex_none(),
+        )
+        .child(label(" to interrupt)", size, theme_muted()).flex_none())
+}
+
 fn composer_hint(
     token: &'static str,
     detail: &'static str,
@@ -70,8 +114,17 @@ impl NullwaveApp {
             self.activity_preview = None;
             return None;
         };
-        let title = sidebar_row::single_line(&op.title);
-        let subtitle = op.subtitle();
+        let operations = self
+            .project()
+            .filter(|p| !p.files)
+            .and_then(|p| preview.resolve_all((p.instance, p.selected?), p.chat()?))
+            .unwrap_or_else(|| vec![op]);
+        let title = sidebar_row::single_line(preview.summary.as_deref().unwrap_or(&op.title));
+        let subtitle = if operations.len() > 1 {
+            "命令与输出"
+        } else {
+            op.subtitle()
+        };
         let icon = if op.command {
             "terminal"
         } else if op.change {
@@ -98,27 +151,44 @@ impl NullwaveApp {
             .text_size(px(size))
             .line_height(px(self.typography.line(size)));
         let selection = self.chat()?.text_selection.message(usize::MAX);
-        let detail_offset = op.input.len() + 1;
-        for (offset, value, color) in [
-            (0, &op.input, theme_accent()),
-            (detail_offset, &op.detail, theme_text()),
-        ] {
+        if operations.len() > 1
+            && let Some(summary) = &preview.summary
+        {
+            content = content.child(label(summary.clone(), size * 0.86, theme_accent()));
+        }
+        if operations.len() > 1 {
+            let value = chat::grouped_preview_text(&operations, chat::GROUPED_PREVIEW_LIMIT);
             if !value.is_empty() {
-                let line = div().flex_none().w_full().text_color(rgb(color));
-                if offset == detail_offset && !op.syntax.is_empty() {
-                    let syntax =
-                        syntax::within(&op.syntax, offset..offset.saturating_add(value.len()))
-                            .map(|(range, role)| (range, reading::token_style(role)));
-                    let styled = gpui::StyledText::new(value.clone()).with_highlights(
-                        gpui::combine_highlights(syntax, selection.highlight(offset, value)),
-                    );
-                    content = content.child(
-                        selection
-                            .track(line.font_family(MONO), offset, styled.layout(), 0., cx)
-                            .child(styled),
-                    );
-                } else {
-                    content = content.child(selection.plain(line, offset, value, cx));
+                content = content.child(selection.plain(
+                    div().flex_none().w_full().text_color(rgb(theme_text())),
+                    0,
+                    &value,
+                    cx,
+                ));
+            }
+        } else {
+            let detail_offset = op.input.len() + 1;
+            for (offset, value, color) in [
+                (0, &op.input, theme_accent()),
+                (detail_offset, &op.detail, theme_text()),
+            ] {
+                if !value.is_empty() {
+                    let line = div().flex_none().w_full().text_color(rgb(color));
+                    if offset == detail_offset && !op.syntax.is_empty() {
+                        let syntax =
+                            syntax::within(&op.syntax, offset..offset.saturating_add(value.len()))
+                                .map(|(range, role)| (range, reading::token_style(role)));
+                        let styled = gpui::StyledText::new(value.clone()).with_highlights(
+                            gpui::combine_highlights(syntax, selection.highlight(offset, value)),
+                        );
+                        content = content.child(
+                            selection
+                                .track(line.font_family(MONO), offset, styled.layout(), 0., cx)
+                                .child(styled),
+                        );
+                    } else {
+                        content = content.child(selection.plain(line, offset, value, cx));
+                    }
                 }
             }
         }
@@ -994,6 +1064,14 @@ impl NullwaveApp {
                 .border_color(rgb(theme_edge()))
                 .gap(px(6.));
             let owner = self.active_owner().unwrap();
+            let mut rows_by_operation: std::collections::HashMap<usize, Vec<chat::DetailLabel>> =
+                std::collections::HashMap::new();
+            for row in group.detail_rows() {
+                rows_by_operation
+                    .entry(row.operation)
+                    .or_default()
+                    .push(row);
+            }
             let mut operations = group
                 .items
                 .iter()
@@ -1171,15 +1249,30 @@ impl NullwaveApp {
                     );
                     continue;
                 }
-                for (k, (icon, title)) in op.labels().into_iter().enumerate() {
-                    let target = op.preview(owner);
-                    let lines = op.change_lines(k);
+                let rows = rows_by_operation.remove(&j).unwrap_or_default();
+                for row in rows {
+                    let sources = row
+                        .operations
+                        .iter()
+                        .filter_map(|index| group.items.get(*index))
+                        .collect::<Vec<_>>();
+                    let target = chat::Operation::preview_many(owner, &sources, row.title.clone());
+                    let icon = row.icon;
+                    let title = row.title.clone();
+                    let lines = if row.operations.len() == 1 {
+                        sources
+                            .first()
+                            .and_then(|source| source.change_lines(row.label))
+                    } else {
+                        None
+                    };
                     let start = offset + 1;
                     offset = start + title.len();
                     let copy_target = target.clone();
+                    let copy_summary = title.clone();
                     details = details.child(
                         action(
-                            format!("preview-operation-{id}-{index}-{j}-{k}"),
+                            format!("preview-operation-{id}-{index}-{j}-{}", row.label),
                             title.clone(),
                             cx,
                             move |app, _, _| {
@@ -1193,29 +1286,44 @@ impl NullwaveApp {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |app, _, window, cx| {
-                                if let Some(current) =
-                                    app.chat().and_then(|chat| copy_target.resolve(owner, chat))
+                                if let Some(current) = app
+                                    .chat()
+                                    .and_then(|chat| copy_target.resolve_all(owner, chat))
                                 {
                                     let mut labels = vec!["复制活动摘要".to_owned()];
-                                    let Some((_, summary)) = current.labels().into_iter().nth(k)
-                                    else {
-                                        return;
+                                    let mut values = vec![copy_summary.clone()];
+                                    let input = if current.len() > 1 {
+                                        chat::grouped_field(
+                                            &current,
+                                            false,
+                                            chat::GROUPED_COPY_LIMIT,
+                                        )
+                                    } else {
+                                        current[0].input.clone()
                                     };
-                                    let mut values = vec![summary];
-                                    if !current.input.is_empty() {
+                                    if !input.is_empty() {
                                         labels.push(
-                                            if current.command {
+                                            if current.iter().any(|op| op.command) {
                                                 "复制命令"
                                             } else {
                                                 "复制参数"
                                             }
                                             .into(),
                                         );
-                                        values.push(current.input.clone());
+                                        values.push(input);
                                     }
-                                    if !current.detail.is_empty() {
+                                    let output = if current.len() > 1 {
+                                        chat::grouped_field(
+                                            &current,
+                                            true,
+                                            chat::GROUPED_COPY_LIMIT,
+                                        )
+                                    } else {
+                                        current[0].detail.clone()
+                                    };
+                                    if !output.is_empty() {
                                         labels.push("复制输出".into());
-                                        values.push(current.detail.clone());
+                                        values.push(output);
                                     }
                                     app.popup_options(
                                         window,
@@ -1253,7 +1361,8 @@ impl NullwaveApp {
                                     .min_w_0()
                                     .when(lines.is_none(), |d| d.flex_1())
                                     .when(lines.is_some(), |d| d.max_w(relative(0.58)))
-                                    .truncate(),
+                                    .when(op.command, |d| d.whitespace_normal())
+                                    .when(!op.command, |d| d.truncate()),
                                 start,
                                 &title,
                                 cx,
@@ -1443,7 +1552,7 @@ impl NullwaveApp {
             );
         frame.child(message)
     }
-    pub(super) fn conversation(&mut self, window: &mut Window, cx: &Context<Self>) -> Div {
+    pub(super) fn conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let empty = self.chat().is_some_and(|chat| chat.messages.is_empty());
         let paused = self.chat().is_some_and(|c| c.paused);
         let desktop = self.desktop_button().then(|| {
@@ -2095,6 +2204,8 @@ impl NullwaveApp {
             }
             view = view.child(pending);
         }
+        let working = chat.working_status();
+        let working_active = working.is_some();
         if chat.read_only {
             let problem = chat.read_error.clone().unwrap_or_else(|| {
                 "其他 Codex 客户端正在使用此会话，正在跟随已保存的记录。".into()
@@ -2133,6 +2244,21 @@ impl NullwaveApp {
                     ),
             );
         } else {
+            if let Some((header, elapsed)) = working {
+                // One wake-up for the next visible second. GPUI drops the task
+                // along with this row on tab changes, streaming or completion.
+                let seconds = elapsed.as_secs();
+                let key = format!("working-{id}-{}-{seconds}", chat.run_version);
+                window.use_keyed_state::<gpui::Task<()>>(key, cx, |_, cx| {
+                    cx.spawn(async move |this, cx| {
+                        let remaining = Duration::from_secs(1)
+                            - Duration::from_nanos(elapsed.subsec_nanos().into());
+                        cx.background_executor().timer(remaining).await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    })
+                });
+                view = view.child(working_line(&header, seconds, self.font_size * 0.92));
+            }
             view = view.child(self.composer(false, chat.busy, cx));
         }
         let footer_size = (self.font_size * 0.65).max(10.);
@@ -2172,6 +2298,16 @@ impl NullwaveApp {
                 label(
                     if !chat.writable() {
                         ""
+                    } else if chat.stopping {
+                        "正在中断…"
+                    } else if working_active {
+                        if chat.turn.is_none() {
+                            "Tab 排队 · ⇧↵ 换行"
+                        } else if store::flag("oneComposerCommandReturn", false) {
+                            "⌘↵ 补充 · Tab 排队 · ↵ 换行"
+                        } else {
+                            "↵ 补充 · Tab 排队 · ⇧↵ 换行"
+                        }
                     } else if chat.busy {
                         if chat.agent == schedule::Agent::Codex && chat.turn.is_some() {
                             if store::flag("oneComposerCommandReturn", false) {

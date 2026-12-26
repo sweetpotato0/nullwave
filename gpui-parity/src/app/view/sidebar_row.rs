@@ -327,7 +327,7 @@ impl SessionRow<'_> {
                         .flex_none(),
                 )
             });
-        let a = action(
+        let a = action_base(
             format!("sidebar-{}-{id:?}", project.instance),
             format!("{title}，{model}，{}", status.label()),
             cx,
@@ -359,6 +359,9 @@ impl SessionRow<'_> {
         .justify_start()
         .gap(px(9.))
         .rounded(px(7.))
+        .when(active, |d| {
+            d.hover(|s| s.bg(theme_tint(theme_accent(), 22)))
+        })
         .when(!active, |d| {
             d.hover(|s| {
                 s.bg(theme_tint(theme_text(), 12))

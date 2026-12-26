@@ -655,7 +655,7 @@ impl NullwaveApp {
                             }),
                         )
                         .child(
-                            action(
+                            action_base(
                                 format!("project-fold-{owner}"),
                                 if expanded {
                                     "折叠项目"
@@ -695,7 +695,7 @@ impl NullwaveApp {
                             .h_full(),
                         )
                         .child(
-                            action(("files", i), "打开项目文件", cx, move |a, w, cx| {
+                            action_base(("files", i), "打开项目文件", cx, move |a, w, cx| {
                                 if a.current == Some(i) {
                                     a.toggle_files(w, cx);
                                 } else {
@@ -722,7 +722,7 @@ impl NullwaveApp {
                             .hover(|d| d.bg(theme_tint(theme_text(), 17))),
                         )
                         .child(
-                            action(
+                            action_base(
                                 format!("project-room-{owner}"),
                                 "打开此项目的协作室",
                                 cx,

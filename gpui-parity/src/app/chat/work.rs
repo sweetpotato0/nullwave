@@ -3,6 +3,43 @@
 use super::super::syntax;
 use super::*;
 use std::path::Path;
+pub(in crate::app) const GROUPED_PREVIEW_LIMIT: usize = 1024 * 1024;
+pub(in crate::app) const GROUPED_COPY_LIMIT: usize = 128 * 1024;
+
+pub(in crate::app) fn grouped_preview_text(operations: &[&Operation], limit: usize) -> String {
+    let mut text = String::new();
+    let mut remaining = limit;
+    let mut truncated = false;
+    for operation in operations {
+        for part in [&operation.input, &operation.detail] {
+            if part.is_empty() {
+                continue;
+            }
+            if !text.is_empty() {
+                if remaining == 0 {
+                    truncated = true;
+                    break;
+                }
+                text.push('\n');
+                remaining -= 1;
+            }
+            let end = part.floor_char_boundary(remaining);
+            text.push_str(&part[..end]);
+            remaining -= end;
+            if end < part.len() {
+                truncated = true;
+                break;
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        text.push_str("\n…");
+    }
+    text
+}
 use workbench_core::work_summary::{Kind, Work, agent_active};
 
 fn clipped(text: &str, n: usize) -> String {
@@ -168,7 +205,7 @@ fn headline(text: &str) -> String {
 pub(in crate::app) struct Operation {
     files: Vec<(String, ChangeLines)>,
     id: String,
-    turn: String,
+    pub(super) turn: String,
     actions: Vec<(Kind, String)>,
     phrase: String,
     commands: Vec<(Kind, String)>,
@@ -194,25 +231,68 @@ pub(in crate::app) struct Operation {
 pub(in crate::app) struct ActivityPreview {
     owner: (Uuid, Uuid),
     turn: String,
-    item: String,
+    items: Vec<String>,
+    pub summary: Option<String>,
 }
 
 impl ActivityPreview {
     pub fn resolve<'a>(&self, owner: (Uuid, Uuid), chat: &'a Chat) -> Option<&'a Operation> {
-        if self.owner != owner {
+        self.resolve_all(owner, chat)?.into_iter().next()
+    }
+
+    pub fn resolve_all<'a>(
+        &self,
+        owner: (Uuid, Uuid),
+        chat: &'a Chat,
+    ) -> Option<Vec<&'a Operation>> {
+        if self.owner != owner || self.items.is_empty() || self.items.len() > 128 {
             return None;
         }
-        let (i, j) = chat.operation_location(&self.turn, &self.item)?;
-        let operation = &chat.work[&i].items[j];
-        (!operation.hidden).then_some(operation)
+        self.items
+            .iter()
+            .map(|item| {
+                let (i, j) = chat.operation_location(&self.turn, item)?;
+                let operation = &chat.work[&i].items[j];
+                (!operation.hidden).then_some(operation)
+            })
+            .collect()
     }
+}
+
+#[derive(Clone)]
+pub(in crate::app) struct DetailLabel {
+    pub operation: usize,
+    pub label: usize,
+    pub icon: &'static str,
+    pub title: String,
+    pub operations: Vec<usize>,
 }
 impl Operation {
     pub fn preview(&self, owner: (Uuid, Uuid)) -> ActivityPreview {
         ActivityPreview {
             owner,
             turn: self.turn.clone(),
-            item: self.id.clone(),
+            items: vec![self.id.clone()],
+            summary: None,
+        }
+    }
+
+    pub fn preview_many(
+        owner: (Uuid, Uuid),
+        operations: &[&Operation],
+        summary: String,
+    ) -> ActivityPreview {
+        ActivityPreview {
+            owner,
+            turn: operations
+                .first()
+                .map_or_else(String::new, |op| op.turn.clone()),
+            items: operations
+                .iter()
+                .take(128)
+                .map(|op| op.id.clone())
+                .collect(),
+            summary: Some(summary),
         }
     }
 
@@ -238,18 +318,109 @@ impl Operation {
         if self.commands.is_empty() {
             return vec![(self.symbol(), self.label())];
         }
-        let icon = if self.commands[0].0 == Kind::Read {
-            "book"
+        // Like the CLI, only coalesce reads when the whole command is reads.
+        // A mixed command keeps the server's action order, including repeats.
+        let mut rows = if self.reads_only() {
+            let mut seen = std::collections::HashSet::new();
+            let names = self
+                .actions
+                .iter()
+                .filter(|(_, name)| seen.insert(name))
+                .map(|(_, name)| headline(name))
+                .collect::<Vec<_>>();
+            vec![(
+                "book",
+                format!("{}读取 {}", self.command_prefix(), names.join(", ")),
+            )]
         } else {
-            symbol(self.commands[0].0)
+            self.commands
+                .iter()
+                .map(|(kind, phrase)| {
+                    let icon = if *kind == Kind::Read {
+                        "book"
+                    } else {
+                        symbol(*kind)
+                    };
+                    (
+                        icon,
+                        format!("{}{}", self.command_prefix(), headline(phrase)),
+                    )
+                })
+                .collect()
         };
-        let phrase = self
-            .commands
-            .iter()
-            .map(|(_, phrase)| phrase.as_str())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        vec![(icon, self.status_label(&clipped(&phrase, 4096)))]
+        // The exit code belongs to the shell invocation, not each subcommand.
+        if let Some(code) = self.exit_code.filter(|&code| code != 0)
+            && !self.declined
+            && !self.interrupted
+            && let Some((_, last)) = rows.last_mut()
+        {
+            last.push_str(&format!("（命令退出码 {code}）"));
+        }
+        rows
+    }
+    fn reads_only(&self) -> bool {
+        !self.commands.is_empty() && self.commands.iter().all(|(kind, _)| *kind == Kind::Read)
+    }
+    fn can_coalesce_reads(&self) -> bool {
+        !self.hidden
+            && self.images.is_empty()
+            && self.reads_only()
+            && !self.failed
+            && !self.interrupted
+            && !self.declined
+    }
+    pub(super) fn status_header(&self) -> String {
+        if self.command {
+            return if self.reads_only() {
+                let mut seen = std::collections::HashSet::new();
+                let files = self
+                    .actions
+                    .iter()
+                    .filter(|(kind, name)| *kind == Kind::Read && seen.insert(name.as_str()))
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>();
+                format!("Reading {}", files.join(", "))
+            } else {
+                "Running command".into()
+            };
+        }
+        let (kind, target) = self
+            .actions
+            .last()
+            .map_or((Kind::Tool, ""), |(kind, target)| (*kind, target.as_str()));
+        match kind {
+            Kind::Read => format!("Reading {target}"),
+            Kind::Search => format!(
+                "Searching {}",
+                self.phrase.strip_prefix("搜索").unwrap_or("files")
+            ),
+            Kind::List => format!(
+                "Listing {}",
+                self.phrase.strip_prefix("浏览 ").unwrap_or("files")
+            ),
+            Kind::Added | Kind::Deleted | Kind::Renamed | Kind::Modified | Kind::Mixed => {
+                "Editing files".into()
+            }
+            Kind::Run => "Running command".into(),
+            Kind::Web => self.phrase.replacen("搜索网页", "Searching the web", 1),
+            Kind::Agent => "Calling subagent".into(),
+            Kind::Compact => "Compacting context".into(),
+            Kind::Image => {
+                if self.phrase == "生成图像" {
+                    "Generating image".into()
+                } else {
+                    "Viewing image".into()
+                }
+            }
+            Kind::Tool => format!("Calling {target}"),
+        }
+    }
+    fn command_prefix(&self) -> &'static str {
+        if self.failed && !self.declined && self.exit_code.is_some_and(|code| code != 0) {
+            ""
+        } else {
+            self.status_prefix()
+        }
     }
     pub fn change_lines(&self, index: usize) -> Option<ChangeLines> {
         self.files.get(index).map(|(_, lines)| *lines)
@@ -270,10 +441,10 @@ impl Operation {
         symbol(self.actions.last().map_or(Kind::Run, |a| a.0))
     }
     pub fn label(&self) -> String {
-        self.status_label(&self.phrase)
+        format!("{}{}", self.status_prefix(), headline(&self.phrase))
     }
-    fn status_label(&self, phrase: &str) -> String {
-        let prefix = if self.declined {
+    fn status_prefix(&self) -> &'static str {
+        if self.declined {
             "已拒绝 · "
         } else if self.interrupted {
             "已中断 · "
@@ -283,8 +454,7 @@ impl Operation {
             "正在"
         } else {
             "已"
-        };
-        format!("{prefix}{}", headline(phrase))
+        }
     }
     pub(in crate::app) fn parse(item: &Value, turn: &str, started: bool) -> Option<Self> {
         let id = item["id"].as_str().unwrap_or_default();
@@ -610,6 +780,12 @@ impl Operation {
             }
             _ => return None,
         };
+        let exit_code = item["exitCode"].as_i64();
+        let successful_search_exit =
+            exit_code == Some(1) && commands.iter().any(|(kind, _)| *kind == Kind::Search);
+        let failed = matches!(status, "failed" | "declined")
+            || item["success"] == false
+            || exit_code.is_some_and(|n| n != 0) && !successful_search_exit;
         Some(Self {
             id: if id.is_empty() {
                 Uuid::new_v4().to_string()
@@ -622,7 +798,7 @@ impl Operation {
             images,
             command: matches!(ty, "commandExecution" | "command_execution"),
             change: matches!(ty, "fileChange" | "file_change"),
-            exit_code: item["exitCode"].as_i64(),
+            exit_code,
             duration_ms: item["durationMs"].as_u64(),
             syntax: syntax_spans,
             input,
@@ -632,9 +808,7 @@ impl Operation {
             phrase,
             running,
             lifecycle,
-            failed: matches!(status, "failed" | "declined")
-                || item["success"] == false
-                || item["exitCode"].as_i64().is_some_and(|n| n != 0),
+            failed,
             declined: status == "declined",
             interrupted: status == "interrupted",
             hidden: false,
@@ -659,6 +833,9 @@ pub(in crate::app) struct WorkGroup {
     pub running: bool,
 }
 impl WorkGroup {
+    pub fn detail_rows(&self) -> Vec<DetailLabel> {
+        collect_detail_rows(&self.items)
+    }
     fn can_append(&self, op: &Operation) -> bool {
         !op.declined
             && self
@@ -729,6 +906,95 @@ impl WorkGroup {
         let first = self.items.first()?;
         (!first.id.is_empty() && !first.turn.is_empty()).then_some((&first.turn, &first.id))
     }
+}
+
+pub(in crate::app) fn grouped_field(
+    operations: &[&Operation],
+    output: bool,
+    limit: usize,
+) -> String {
+    let mut text = String::new();
+    let mut remaining = limit;
+    for operation in operations {
+        let part = if output {
+            &operation.detail
+        } else {
+            &operation.input
+        };
+        if part.is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            if remaining == 0 {
+                text.push_str("\n…");
+                break;
+            }
+            text.push('\n');
+            remaining -= 1;
+        }
+        let end = part.floor_char_boundary(remaining);
+        text.push_str(&part[..end]);
+        remaining -= end;
+        if end < part.len() {
+            text.push_str("\n…");
+            break;
+        }
+    }
+    text
+}
+
+fn collect_detail_rows(items: &[Operation]) -> Vec<DetailLabel> {
+    let mut rows = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        let op = &items[index];
+        if op.hidden || (op.symbol() == "photo" && !op.images.is_empty()) {
+            index += 1;
+            continue;
+        }
+        if op.can_coalesce_reads() {
+            let start = index;
+            let mut names = std::collections::HashSet::new();
+            let mut ordered = Vec::new();
+            while let Some(next) = items.get(index)
+                && next.can_coalesce_reads()
+            {
+                for (kind, name) in &next.actions {
+                    if *kind == Kind::Read && names.insert(name.as_str()) {
+                        ordered.push(headline(name));
+                    }
+                }
+                index += 1;
+            }
+            rows.push(DetailLabel {
+                operation: start,
+                label: 0,
+                icon: "book",
+                title: format!(
+                    "{}读取 {}",
+                    if items[start..index].iter().any(|item| item.running) {
+                        "正在"
+                    } else {
+                        "已"
+                    },
+                    ordered.join(", ")
+                ),
+                operations: (start..index).collect(),
+            });
+            continue;
+        }
+        for (label, (icon, title)) in op.labels().into_iter().enumerate() {
+            rows.push(DetailLabel {
+                operation: index,
+                label,
+                icon,
+                title,
+                operations: vec![index],
+            });
+        }
+        index += 1;
+    }
+    rows
 }
 impl Chat {
     pub(super) fn expanded_work(&self) -> std::collections::HashSet<(String, String)> {
@@ -1021,6 +1287,85 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn mixed_commands_show_each_action_in_order_with_one_shared_preview() {
+        let item = json!({
+            "type": "commandExecution", "id": "inspect", "status": "completed",
+            "command": "cat palette.rs app.rs lsp.rs panels.rs && find panels",
+            "commandActions": [
+                {"type":"read","path":"src/app/palette.rs"},
+                {"type":"read","path":"src/app.rs"},
+                {"type":"read","path":"src/app/lsp.rs"},
+                {"type":"read","path":"src/app/view/panels.rs"},
+                {"type":"listFiles","path":"src/app/view/panels"}
+            ]
+        });
+        let mut chat = Chat::default();
+        chat.handle(Event::Work(Operation::parse(&item, "t", false).unwrap()));
+        assert_eq!(chat.messages[0].1, "已读取 4 个文件 · 已列出文件");
+        let group = &chat.work[&0];
+        assert_eq!(group.items.len(), 1);
+        assert_eq!(
+            group.items[0].labels(),
+            [
+                ("book", "已读取 palette.rs".into()),
+                ("book", "已读取 app.rs".into()),
+                ("book", "已读取 lsp.rs".into()),
+                ("book", "已读取 panels.rs".into()),
+                ("folder", "已浏览 panels".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn pure_reads_list_distinct_names_once_in_first_seen_order() {
+        let op = Operation::parse(&json!({
+            "type":"commandExecution","id":"read","status":"completed",
+            "commandActions":[{"type":"read","name":"b.rs"},{"type":"read","name":"a.rs"},{"type":"read","name":"b.rs"}]
+        }), "t", false).unwrap();
+        assert_eq!(op.labels(), [("book", "已读取 b.rs, a.rs".into())]);
+    }
+
+    #[test]
+    fn adjacent_read_commands_coalesce_but_mixed_actions_stay_in_order() {
+        let mut chat = Chat::default();
+        for (id, actions) in [
+            ("one", json!([{"type":"read","path":"src/b.rs"}])),
+            (
+                "two",
+                json!([{"type":"read","path":"src/a.rs"},{"type":"read","path":"src/b.rs"}]),
+            ),
+            (
+                "three",
+                json!([{"type":"search","path":"src","query":"needle"},{"type":"read","path":"src/c.rs"}]),
+            ),
+        ] {
+            chat.handle(Event::Work(Operation::parse(&json!({
+                "type":"commandExecution","id":id,"status":"completed","commandActions":actions
+            }), "t", false).unwrap()));
+        }
+        assert_eq!(
+            chat.work[&0]
+                .detail_rows()
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "已读取 b.rs, a.rs",
+                "已搜索 src 中的“needle”",
+                "已读取 c.rs",
+            ]
+        );
+        assert_eq!(chat.work[&0].detail_rows()[0].operations, [0, 1]);
+        let owner = (Uuid::new_v4(), Uuid::new_v4());
+        let preview = Operation::preview_many(
+            owner,
+            &[&chat.work[&0].items[0], &chat.work[&0].items[1]],
+            "已读取 b.rs, a.rs".into(),
+        );
+        assert_eq!(preview.resolve_all(owner, &chat).unwrap().len(), 2);
+    }
+
+    #[test]
     fn actions_and_unique_changes_survive_sparse_completion() {
         let mut chat = Chat::default();
         let first = json!({"type":"commandExecution","id":"1","command":"/bin/zsh -lc 'cat x'","commandActions":[{"type":"read","path":"/tmp/x"},{"type":"read","name":"x"},{"type":"search","path":"src","query":"abc"},{"type":"listFiles","path":"tests"}]});
@@ -1035,6 +1380,15 @@ mod tests {
         let op = &chat.work[&0].items[0];
         assert!(op.detail.ends_with("末尾"));
         assert_eq!(op.title, "cat x");
+        assert_eq!(
+            op.labels(),
+            [
+                ("book", "已读取 x".into()),
+                ("book", "已读取 x".into()),
+                ("magnifyingglass", "已搜索 src 中的“abc”".into()),
+                ("folder", "已浏览 tests".into()),
+            ]
+        );
         assert_eq!(
             chat.messages[0].1,
             "已读取 1 个文件 · 已搜索文件 1 次 · 已列出文件"
@@ -1165,11 +1519,31 @@ mod tests {
                 .into_iter()
                 .map(|s| s.1)
                 .collect::<Vec<_>>(),
-            ["失败 · 读取 a · 浏览 src"]
+            ["读取 a", "浏览 src（命令退出码 1）"]
         );
         assert!(key.resolve((owner.0, Uuid::new_v4()), &chat).is_none());
         chat.handle(Event::Snapshot(vec![op("b")]));
         assert!(key.resolve(owner, &chat).is_none());
+    }
+    #[test]
+    fn search_exit_one_is_reported_without_marking_a_command_failed() {
+        let op = Operation::parse(
+            &json!({
+                "type":"commandExecution","id":"search","status":"completed","exitCode":1,
+                "commandActions":[{"type":"search","path":"src","query":"missing"}]
+            }),
+            "t",
+            false,
+        )
+        .unwrap();
+        assert!(!op.failed);
+        assert_eq!(
+            op.labels(),
+            [(
+                "magnifyingglass",
+                "已搜索 src 中的“missing”（命令退出码 1）".into()
+            )]
+        );
     }
     #[test]
     fn follow_keeps_disclosures_by_identity_after_rows_move() {

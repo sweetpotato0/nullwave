@@ -861,15 +861,27 @@ pub(crate) fn composer_clicks() -> Result<()> {
     };
     let click_first = |cx: &mut HeadlessAppContext| -> Result<()> {
         let b = suggestions(cx);
+        let row_height = cx.update(|c| {
+            let app = window.read(c).unwrap();
+            let mention = app.picker.token.as_ref().is_some_and(|t| t.kind == '@');
+            app.typography
+                .line(app.font_size * if mention { 0.84 } else { 0.92 })
+                .max(18.)
+        });
         ensure!(
-            b.size.height >= px(26.)
+            b.size.height >= px(row_height)
                 && b.size.width >= px(80.)
                 && b.top() > px(0.)
                 && b.bottom() < px(824.),
             "composer mounted row outside viewport: {b:?}"
         );
         cx.update_window(handle, |_, w, c| {
-            click(w, c, f32::from(b.left()) + 48., f32::from(b.top()) + 13.)
+            click(
+                w,
+                c,
+                f32::from(b.left()) + 48.,
+                f32::from(b.top()) + row_height / 2.,
+            )
         })?;
         Ok(())
     };
@@ -1028,6 +1040,69 @@ pub(crate) fn composer_clicks() -> Result<()> {
             && a.chat().unwrap().draft == "另一个会话"
     }) {
         failed.push("stale file results after session switch");
+    }
+    // Exercise the real composer and interrupt binding without a subprocess.
+    set(&mut cx, "")?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    cx.update(|c| {
+        window.update(c, |a, _, cx| {
+            a.tools[0] = Some("/fixture/codex".into());
+            let chat = a.chat_mut().unwrap();
+            chat.tx = Some(tx);
+            chat.handle(chat::Event::Turn("inspect".into()));
+            chat.started_at = Some(Instant::now() - Duration::from_secs(2));
+            chat.handle(chat::Event::Text(
+                "你".into(),
+                "检查这几个文件和目录".into(),
+            ));
+            let item = json!({
+                "type":"commandExecution","id":"inspect-files","status":"completed",
+                "command":"cat palette.rs app.rs lsp.rs panels.rs && find panels",
+                "commandActions":[
+                    {"type":"read","name":"palette.rs"},{"type":"read","name":"app.rs"},
+                    {"type":"read","name":"lsp.rs"},{"type":"read","name":"panels.rs"},
+                    {"type":"listFiles","path":"panels"}
+                ]
+            });
+            chat.handle(chat::Event::Work(
+                chat::Operation::parse(&item, "inspect", false).unwrap(),
+            ));
+            chat.expanded.insert(chat.messages.len() - 1);
+            cx.notify();
+        })
+    })?;
+    draw(&mut cx)?;
+    cx.capture_screenshot(handle)?
+        .save(output.join("composer-working.png"))?;
+    cx.update(|c| {
+        window.update(c, |app, _, cx| {
+            let operation = json!({
+                "type":"commandExecution","id":"active-command","status":"inProgress",
+                "command":"git status --short && rg TODO src",
+                "commandActions":[{"type":"run","command":"git status --short"},{"type":"search","path":"src","query":"TODO"}]
+            });
+            app.chat_mut().unwrap().handle(chat::Event::Work(
+                chat::Operation::parse(&operation, "inspect", true).unwrap(),
+            ));
+            cx.notify();
+        })
+    })?;
+    draw(&mut cx)?;
+    cx.capture_screenshot(handle)?
+        .save(output.join("composer-running-command.png"))?;
+    key(&mut cx, "escape")?;
+    if !matches!(rx.try_recv(), Ok(Request::Stop))
+        || cx.update(|c| {
+            window
+                .read(c)
+                .unwrap()
+                .chat()
+                .unwrap()
+                .working_status()
+                .is_some()
+        })
+    {
+        failed.push("interrupt active turn");
     }
     ensure!(failed.is_empty(), "Composer regressions: {failed:?}");
     println!("Composer keyboard, mouse, completion and IME checks passed");

@@ -266,8 +266,19 @@ impl NullwaveApp {
             }
         };
         if let Some(preview) = &self.activity_preview {
-            let op = preview.resolve(self.active_owner()?, chat)?;
-            append(usize::MAX, &format!("{}\n{}", op.input, op.detail));
+            let operations = preview.resolve_all(self.active_owner()?, chat)?;
+            let text = if let Some(summary) = &preview.summary {
+                let mut text = format!("{summary}\n");
+                text.push_str(&super::chat::grouped_preview_text(
+                    &operations,
+                    super::chat::GROUPED_PREVIEW_LIMIT,
+                ));
+                text
+            } else {
+                let op = operations.first()?;
+                format!("{}\n{}", op.input, op.detail)
+            };
+            append(usize::MAX, &text);
         } else {
             if last >= chat.messages.len() {
                 return None;
@@ -281,13 +292,9 @@ impl NullwaveApp {
                         .collect::<Vec<_>>()
                         .join(" · ");
                     if chat.expanded.contains(&i) {
-                        for op in work.items.iter().filter(|op| {
-                            !op.hidden && (op.symbol() != "photo" || op.images.is_empty())
-                        }) {
-                            for (_, label) in op.labels() {
-                                text.push('\n');
-                                text.push_str(&label);
-                            }
+                        for row in work.detail_rows() {
+                            text.push('\n');
+                            text.push_str(&row.title);
                         }
                     }
                     append(i, &text);
