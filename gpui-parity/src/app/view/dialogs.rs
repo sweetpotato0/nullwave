@@ -282,10 +282,6 @@ impl NullwaveApp {
         else {
             return;
         };
-        if text.len() > 65536 {
-            self.notice = "提示词超过 64 KiB，无法回填".into();
-            return;
-        }
         match &slot.kind {
             Kind::Chat(c) if !c.writable() => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
@@ -455,7 +451,7 @@ impl NullwaveApp {
 
 impl Project {
     fn recall_draft(&mut self, owner: Uuid, previous: &str, replacement: String) -> bool {
-        if self.selected != Some(owner) || replacement.len() > 65536 {
+        if self.selected != Some(owner) {
             return false;
         }
         let Some(c) = self.chat_mut() else {
@@ -484,4 +480,6 @@ fn replacing_a_prompt_never_clobbers_a_new_draft_or_another_slot() {
     assert_eq!(project.chat_mut().unwrap().draft, "第一条");
     assert!(project.recall_draft(owner, "第一条", "从历史回填".into()));
     assert_eq!(project.chat_mut().unwrap().draft, "从历史回填");
+    assert!(project.recall_draft(owner, "从历史回填", "字".repeat(30000)));
+    assert_eq!(project.chat_mut().unwrap().draft.len(), 90000);
 }

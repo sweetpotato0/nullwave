@@ -2,6 +2,23 @@ use super::*;
 use crate::app::file_actions::Pending;
 use crate::app::inspector::{Reference, Target};
 
+pub(super) struct InspectorTabDrag;
+
+struct InspectorTabGhost(String);
+impl Render for InspectorTabGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        label(self.0.clone(), 12., theme_text())
+            .px(px(9.))
+            .py(px(6.))
+            .max_w(px(220.))
+            .rounded(px(7.))
+            .bg(rgb(theme_raised()))
+            .border_1()
+            .border_color(rgb(theme_edge()))
+            .shadow_md()
+    }
+}
+
 fn short(value: Option<u64>) -> String {
     value.map(compact_tokens).unwrap_or_else(|| "—".into())
 }
@@ -868,6 +885,10 @@ impl NullwaveApp {
                             },
                         )
                         .aria_selected(selected)
+                        .on_drag(InspectorTabDrag, {
+                            let title = title.clone();
+                            move |_, _, _, cx| cx.new(|_| InspectorTabGhost(title.clone()))
+                        })
                         .pl(px(8.))
                         .pr(px(3.))
                         .gap(px(6.))

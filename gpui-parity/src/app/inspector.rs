@@ -30,6 +30,9 @@ pub(super) struct Preview {
 }
 
 impl Inspector {
+    pub fn cancel_usage(&mut self) {
+        self.usage_request.cancel();
+    }
     pub fn cancel(&mut self) {
         self.preview_request.cancel();
         self.sources_request.cancel();
@@ -99,19 +102,11 @@ impl NullwaveApp {
                     && v.problem.is_none()
             })
             .map(|v| v.reference.clone());
-        let usage_pending = state.usage_request.0.is_some();
         if state.sources_open {
             self.refresh_sources(cx);
         }
         if let Some(reference) = reload {
             self.open_reference(reference, cx);
-        }
-        if !usage_pending
-            && self
-                .chat()
-                .is_some_and(|c| c.id.is_some() && c.disk_usage.is_none())
-        {
-            self.refresh_session_usage(cx);
         }
     }
     pub(super) fn load_summary(&mut self, cx: &mut Context<Self>) {
@@ -334,22 +329,17 @@ impl NullwaveApp {
                     .collect::<Result<Vec<_>>>()
                 {
                     let refs = refs.join(" ");
-                    if chat.draft.len() + refs.len() + 2 > 65536 {
-                        app.notice = "文件引用超过草稿上限".into();
-                    } else {
-                        if !refs.is_empty() {
-                            if !chat.draft.is_empty() && !chat.draft.ends_with(char::is_whitespace)
-                            {
-                                chat.draft.push(' ');
-                            }
-                            chat.draft.push_str(&refs);
+                    if !refs.is_empty() {
+                        if !chat.draft.is_empty() && !chat.draft.ends_with(char::is_whitespace) {
                             chat.draft.push(' ');
                         }
-                        app.project_mut().unwrap().files = false;
-                        app.focus(Field::Composer);
-                        app.selection = usize::MAX..usize::MAX;
-                        app.add_images(images, cx);
+                        chat.draft.push_str(&refs);
+                        chat.draft.push(' ');
                     }
+                    app.project_mut().unwrap().files = false;
+                    app.focus(Field::Composer);
+                    app.selection = usize::MAX..usize::MAX;
+                    app.add_images(images, cx);
                 } else {
                     app.notice = "文件名无法插入草稿".into();
                 }

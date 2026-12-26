@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const INPUT_LIMIT: usize = 2 * 1024 * 1024;
 const LINE_LIMIT: usize = 2 * 1024 * 1024;
 const ACTIVITY_LIMIT: usize = 32 * 1024;
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+const LATEST_TAIL_LIMIT: u64 = 32 * 1024 * 1024;
 
 type RolloutResult<T> = Result<T, Box<dyn Error>>;
 
@@ -390,6 +391,40 @@ struct Summary {
     has_gap: bool,
 }
 
+fn seek_latest_tail<R: BufRead + Read + Seek>(reader: &mut R, limit: u64) -> std::io::Result<bool> {
+    let length = reader.seek(SeekFrom::End(0))?;
+    if length <= limit {
+        reader.seek(SeekFrom::Start(0))?;
+        return Ok(false);
+    }
+    let start = length - limit;
+    reader.seek(SeekFrom::Start(start))?;
+    let starts_at_record = if start == 0 {
+        true
+    } else {
+        reader.seek(SeekFrom::Start(start - 1))?;
+        let mut previous = [0; 1];
+        reader.read_exact(&mut previous)?;
+        previous[0] == b'\n'
+    };
+    reader.seek(SeekFrom::Start(start))?;
+    if !starts_at_record {
+        loop {
+            let buffer = reader.fill_buf()?;
+            if buffer.is_empty() {
+                break;
+            }
+            if let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+                reader.consume(end + 1);
+                break;
+            }
+            let consumed = buffer.len();
+            reader.consume(consumed);
+        }
+    }
+    Ok(true)
+}
+
 impl Summary {
     fn new() -> Self {
         Self {
@@ -421,7 +456,11 @@ fn usage(value: Option<&JsonValue>) -> Option<Usage> {
     })
 }
 
-fn parse_thread(thread: &ThreadInput, cancelled: &dyn Fn() -> bool) -> RolloutResult<Summary> {
+fn parse_thread(
+    thread: &ThreadInput,
+    cancelled: &dyn Fn() -> bool,
+    latest_only: bool,
+) -> RolloutResult<Summary> {
     let metadata = fs::symlink_metadata(&thread.path)?;
     if !metadata.file_type().is_file() {
         return Err("rollout 路径必须是普通文件。".into());
@@ -441,6 +480,9 @@ fn parse_thread(thread: &ThreadInput, cancelled: &dyn Fn() -> bool) -> RolloutRe
     }
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut summary = Summary::new();
+    if latest_only && seek_latest_tail(&mut reader, LATEST_TAIL_LIMIT)? {
+        summary.has_gap = true;
+    }
     let mut current_model = String::from("未标记模型");
     let mut previous_total: Option<i64> = None;
     let mut previous_usage: Option<Usage> = None;
@@ -856,6 +898,23 @@ pub fn run_cancellable(
     input: &mut dyn Read,
     cancelled: &dyn Fn() -> bool,
 ) -> RolloutResult<Vec<u8>> {
+    run_cancellable_mode(input, cancelled, false)
+}
+
+/// Read recent usage for the active conversation without rescanning an
+/// arbitrarily large historical rollout on every open.
+pub fn run_latest_cancellable(
+    input: &mut dyn Read,
+    cancelled: &dyn Fn() -> bool,
+) -> RolloutResult<Vec<u8>> {
+    run_cancellable_mode(input, cancelled, true)
+}
+
+fn run_cancellable_mode(
+    input: &mut dyn Read,
+    cancelled: &dyn Fn() -> bool,
+    latest_only: bool,
+) -> RolloutResult<Vec<u8>> {
     let mut bytes = Vec::new();
     input
         .take((INPUT_LIMIT + 1) as u64)
@@ -885,7 +944,7 @@ pub fn run_cancellable(
         if cancelled() {
             return Err("已取消".into());
         }
-        let summary = parse_thread(&thread, cancelled)?;
+        let summary = parse_thread(&thread, cancelled, latest_only)?;
         if !first {
             output.push(',');
         }
@@ -924,5 +983,20 @@ mod tests {
             integer(object(object(&value, "payload").unwrap(), "n")),
             Some(3)
         );
+    }
+
+    #[test]
+    fn latest_tail_starts_at_a_jsonl_record_boundary() {
+        let mut starts_at_boundary = BufReader::new(std::io::Cursor::new(b"old\nnew\n"));
+        assert!(seek_latest_tail(&mut starts_at_boundary, 4).unwrap());
+        let mut remaining = String::new();
+        starts_at_boundary.read_to_string(&mut remaining).unwrap();
+        assert_eq!(remaining, "new\n");
+
+        let mut starts_mid_record = BufReader::new(std::io::Cursor::new(b"old\nnewest\n"));
+        assert!(seek_latest_tail(&mut starts_mid_record, 8).unwrap());
+        let mut remaining = String::new();
+        starts_mid_record.read_to_string(&mut remaining).unwrap();
+        assert_eq!(remaining, "newest\n");
     }
 }

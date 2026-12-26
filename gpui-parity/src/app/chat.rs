@@ -15,6 +15,7 @@ pub use prompt::{Attachment, IMAGE_BYTES, Questions, Skill, Submission};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use serde_json::{Value, json};
 use std::{
+    hash::{Hash, Hasher},
     io::{ErrorKind, Read, Write},
     os::unix::process::CommandExt,
     path::PathBuf,
@@ -31,9 +32,15 @@ pub(super) use work::{ActivityPreview, Operation, WorkGroup};
 
 pub enum Request {
     Release,
-    Steer { id: String, message: Submission },
+    Steer {
+        id: String,
+        message: Submission,
+    },
     Queue(Submission),
-    QueueWithId { id: String, message: Submission },
+    QueueWithId {
+        id: String,
+        message: Submission,
+    },
     QueueRemove(String),
     QueueReorder(Vec<String>),
     QueueStart(Option<String>),
@@ -42,7 +49,11 @@ pub enum Request {
     Send(String),
     Compose(Submission),
     Skills(PathBuf),
-    Models,
+    ComposerRpc {
+        token: String,
+        method: String,
+        params: Value,
+    },
     Answer(Value, Value),
     Scheduled(String, Option<String>, Option<String>),
     Stop,
@@ -55,10 +66,11 @@ pub enum Event {
     Turn(String),
     Ready(String),
     Model(Option<String>, Option<String>),
+    Settings(Value),
     ContextWindow(u64),
     Sources(super::inspector::Parts),
     Skills(Vec<Skill>),
-    Models(Vec<String>),
+    ComposerRpc(String, Result<Vec<Value>, String>),
     Input(Questions),
     Resolved(Value),
     StreamEnd,
@@ -119,10 +131,12 @@ pub struct Chat {
     pub images: Vec<Attachment>,
     pub preparing: bool,
     pub skills: Option<Vec<Skill>>,
-    pub models: Option<Vec<String>>,
+    pub composer_responses: std::collections::HashMap<String, Result<Vec<Value>, String>>,
     pub model: Option<String>,
+    pub model_provider: Option<String>,
+    pub permissions: Option<String>,
+    pub collaboration_mode: Option<Value>,
     pub skills_pending: bool,
-    pub models_pending: bool,
     pub selected_skills: Vec<Skill>,
     pub questions: std::collections::VecDeque<Questions>,
     pub queued: std::collections::VecDeque<Submission>,
@@ -137,6 +151,8 @@ pub struct Chat {
     pub(super) log: std::cell::OnceCell<gpui::ListState>,
     pub expanded: std::collections::HashSet<usize>,
     pub(super) work: std::collections::BTreeMap<usize, WorkGroup>,
+    // Also used by WeChat turn tracking. The transcript no longer renders a
+    // locally estimated elapsed-time label from this timestamp.
     pub started_at: Option<Instant>,
     pub run_version: u64,
     pub interrupted: bool,
@@ -423,7 +439,7 @@ impl Chat {
         let stop = matches!(r, Request::Stop);
         let answered = matches!(r, Request::Answer(..));
         let skills = matches!(r, Request::Skills(_));
-        let models = matches!(r, Request::Models);
+        let composer_rpc = matches!(r, Request::ComposerRpc { .. });
         match &r {
             Request::Release => ensure!(self.can_transfer(), "当前会话无法交接"),
             Request::Steer { message: p, .. } => {
@@ -466,7 +482,9 @@ impl Chat {
             }
             Request::Send(t) | Request::Scheduled(t, ..) => {
                 ensure!(
-                    !self.busy && !t.trim().is_empty() && t.len() <= 65536,
+                    !self.busy
+                        && !t.trim().is_empty()
+                        && (!matches!(r, Request::Scheduled(..)) || t.len() <= 65536),
                     "会话忙碌或消息无效"
                 );
                 sent = Some(t.clone())
@@ -485,7 +503,7 @@ impl Chat {
                 "审批请求已失效"
             ),
             Request::Stop => ensure!(self.busy && !self.stopping, "当前没有可中断的回合"),
-            Request::Skills(_) | Request::Models => {
+            Request::Skills(_) | Request::ComposerRpc { .. } => {
                 ensure!(self.agent == Agent::Codex, "仅 Codex 会话可用")
             }
         }
@@ -554,7 +572,9 @@ impl Chat {
             self.follow_output(true);
         }
         self.skills_pending |= skills;
-        self.models_pending |= models;
+        if composer_rpc && self.composer_responses.len() > 16 {
+            self.composer_responses.clear();
+        }
         self.stopping |= stop;
         if answered {
             self.questions.pop_front();
@@ -611,7 +631,8 @@ impl Chat {
                 | Event::ContextWindow(_)
                 | Event::Model(..)
                 | Event::Skills(_)
-                | Event::Models(_)
+                | Event::ComposerRpc(..)
+                | Event::Settings(_)
                 | Event::RoomChanged
         ) {
             self.stream_open = false;
@@ -626,8 +647,8 @@ impl Chat {
                 matches!(event, Event::Cancelled | Event::Closed | Event::ReadOnly(_))
                     || (self.stopping && !failed);
             self.finish_work(failed, interrupted);
-            self.questions.clear();
             self.started_at = None;
+            self.questions.clear();
             if !matches!(event, Event::Closed) {
                 self.interrupted = !failed && (self.stopping || matches!(event, Event::Cancelled))
             }
@@ -660,7 +681,6 @@ impl Chat {
                 self.connecting = false;
                 self.busy = false;
                 self.skills_pending = false;
-                self.models_pending = false;
                 self.read_error = problem;
             }
             Event::Snapshot(events) => {
@@ -737,6 +757,26 @@ impl Chat {
                 self.reported_model = model;
                 self.effort = effort;
             }
+            Event::Settings(settings) => {
+                if let Some(model) = settings["model"].as_str() {
+                    self.model = Some(model.to_owned());
+                    self.reported_model = Some(model.to_owned());
+                }
+                if let Some(provider) = settings["modelProvider"].as_str() {
+                    self.model_provider = Some(provider.to_owned());
+                }
+                if let Some(effort) = settings["effort"].as_str() {
+                    self.effort = Some(effort.to_owned());
+                }
+                if let Some(permissions) = settings["permissions"].as_str() {
+                    self.permissions = Some(permissions.to_owned());
+                } else if let Some(profile) = settings["activePermissionProfile"]["id"].as_str() {
+                    self.permissions = Some(profile.to_owned());
+                }
+                if let Some(mode) = settings.get("collaborationMode") {
+                    self.collaboration_mode = Some(mode.clone());
+                }
+            }
             Event::ContextWindow(value) => self.context_window = Some(value),
             Event::Sources(parts) => {
                 if self.messages.last().is_some_and(|(role, _)| role == "你") {
@@ -747,9 +787,13 @@ impl Chat {
                 self.skills_pending = false;
                 self.skills = Some(list)
             }
-            Event::Models(list) => {
-                self.models_pending = false;
-                self.models = Some(list)
+            Event::ComposerRpc(token, result) => {
+                self.composer_responses.insert(token, result);
+                if self.composer_responses.len() > 16 {
+                    if let Some(key) = self.composer_responses.keys().next().cloned() {
+                        self.composer_responses.remove(&key);
+                    }
+                }
             }
             Event::Input(q) => self.questions.push_back(q),
             Event::Resolved(id) => {
@@ -909,7 +953,7 @@ impl Chat {
                 self.turn = None;
                 self.connecting = false;
                 self.skills_pending = false;
-                self.models_pending = false;
+                self.composer_responses.clear();
                 self.tx = None;
                 self.busy = false;
                 self.pending = None;
@@ -942,10 +986,12 @@ fn emit(tx: &async_channel::Sender<Event>, e: Event) -> Result<()> {
     tx.send_blocking(e)
         .map_err(|_| anyhow::anyhow!("会话已关闭"))
 }
+// Limit the backlog of other requests, not the size of a single JSON line.
+const WRITE_BACKLOG: usize = 72 * 1024 * 1024;
 fn queue(out: &mut Vec<u8>, msg: Value) -> Result<()> {
+    ensure!(out.len() < WRITE_BACKLOG, "请求队列过大");
     serde_json::to_writer(&mut *out, &msg)?;
     out.push(b'\n');
-    ensure!(out.len() <= 72 * 1024 * 1024, "请求队列过大");
     Ok(())
 }
 fn rpc(out: &mut Vec<u8>, id: u64, method: &str, params: Value) -> Result<()> {
@@ -1115,10 +1161,107 @@ struct Protocol {
     interrupt: bool,
     steers: std::collections::HashMap<u64, (String, Submission)>,
     queue_rpcs: std::collections::HashMap<u64, QueueRpc>,
+    composer_rpcs: std::collections::HashMap<String, ComposerRpc>,
     seen_user_items: std::collections::HashSet<String>,
+    seen_file_changes: std::collections::HashMap<(String, String), u64>,
+    seen_file_change_order: std::collections::VecDeque<(String, String)>,
     collaboration_policy: Option<CollaborationPolicy>,
 }
+struct ComposerRpc {
+    method: String,
+    params: Value,
+    pages: Vec<Value>,
+    cursors: std::collections::HashSet<String>,
+}
+
+fn file_change_fingerprint(item: &Value, started: bool) -> u64 {
+    fn hash_value(value: &Value, hasher: &mut impl Hasher) {
+        match value {
+            Value::Null => 0u8.hash(hasher),
+            Value::Bool(value) => {
+                1u8.hash(hasher);
+                value.hash(hasher);
+            }
+            Value::Number(value) => {
+                2u8.hash(hasher);
+                if let Some(value) = value.as_i64() {
+                    0u8.hash(hasher);
+                    value.hash(hasher);
+                } else if let Some(value) = value.as_u64() {
+                    1u8.hash(hasher);
+                    value.hash(hasher);
+                } else if let Some(value) = value.as_f64() {
+                    2u8.hash(hasher);
+                    value.to_bits().hash(hasher);
+                }
+            }
+            Value::String(value) => {
+                3u8.hash(hasher);
+                value.hash(hasher);
+            }
+            Value::Array(values) => {
+                4u8.hash(hasher);
+                values.len().hash(hasher);
+                for value in values {
+                    hash_value(value, hasher);
+                }
+            }
+            Value::Object(values) => {
+                5u8.hash(hasher);
+                values.len().hash(hasher);
+                for (key, value) in values {
+                    key.hash(hasher);
+                    hash_value(value, hasher);
+                }
+            }
+        }
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    started.hash(&mut hasher);
+    for field in ["status", "success", "exitCode", "durationMs"] {
+        hash_value(&item[field], &mut hasher);
+    }
+    if let Some(changes) = item["changes"].as_array() {
+        changes.len().min(512).hash(&mut hasher);
+        for change in changes.iter().take(512) {
+            for field in ["path", "kind", "diff", "changeType"] {
+                hash_value(&change[field], &mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
 impl Protocol {
+    fn should_process_work_item(&mut self, item: &Value, turn: &str, started: bool) -> bool {
+        if item["type"] != "fileChange" && item["type"] != "file_change" {
+            return true;
+        }
+        if turn.is_empty() {
+            return true;
+        }
+        let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
+            return true;
+        };
+
+        let key = (turn.to_owned(), id.to_owned());
+        let fingerprint = file_change_fingerprint(item, started);
+        if self.seen_file_changes.get(&key) == Some(&fingerprint) {
+            return false;
+        }
+        if !self.seen_file_changes.contains_key(&key) {
+            self.seen_file_change_order.push_back(key.clone());
+            if self.seen_file_change_order.len() > 2048
+                && let Some(oldest) = self.seen_file_change_order.pop_front()
+            {
+                self.seen_file_changes.remove(&oldest);
+            }
+        }
+        self.seen_file_changes.insert(key, fingerprint);
+        true
+    }
+
     fn receive(
         &mut self,
         msg: Value,
@@ -1148,26 +1291,32 @@ impl Protocol {
         let Some(method) = msg["method"].as_str() else {
             let id = msg["id"].as_u64();
             let result = &msg["result"];
+            if let Some(token) = msg["id"]
+                .as_str()
+                .filter(|token| self.composer_rpcs.contains_key(*token))
+            {
+                let token = token.to_owned();
+                let Some(mut request) = self.composer_rpcs.remove(&token) else {
+                    return Ok(());
+                };
+                if let Some(problem) = msg["error"]["message"].as_str() {
+                    return emit(tx, Event::ComposerRpc(token, Err(problem.into())));
+                }
+                request.pages.push(result.clone());
+                if let Some(cursor) = result["nextCursor"].as_str()
+                    && request.cursors.insert(cursor.to_owned())
+                {
+                    let mut params = request.params.clone();
+                    params["cursor"] = json!(cursor);
+                    let method = request.method.clone();
+                    self.composer_rpcs.insert(token.clone(), request);
+                    return queue(out, json!({"id":token,"method":method,"params":params}));
+                }
+                return emit(tx, Event::ComposerRpc(token, Ok(request.pages)));
+            }
             // Discovery never completes or fails the active turn.
             match msg["id"].as_str() {
                 Some("skills") => return emit(tx, Event::Skills(Skill::list(result, root))),
-                Some("models") => {
-                    return emit(
-                        tx,
-                        Event::Models(
-                            result["data"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter(|m| m["hidden"] != true)
-                                .filter_map(|m| m["model"].as_str().or_else(|| m["id"].as_str()))
-                                .filter(|s| !s.is_empty() && s.len() <= 256)
-                                .take(100)
-                                .map(str::to_owned)
-                                .collect(),
-                        ),
-                    );
-                }
                 _ => {}
             }
             if let Some(err) = msg["error"]["message"].as_str() {
@@ -1346,12 +1495,10 @@ impl Protocol {
                         .rev()
                     {
                         for item in turn["items"].as_array().into_iter().flatten() {
-                            transcript_item(
-                                item,
-                                turn["id"].as_str().unwrap_or_default(),
-                                false,
-                                tx,
-                            )?;
+                            let turn_id = turn["id"].as_str().unwrap_or_default();
+                            if self.should_process_work_item(item, turn_id, false) {
+                                transcript_item(item, turn_id, false, tx)?;
+                            }
                         }
                     }
                 }
@@ -1515,7 +1662,8 @@ impl Protocol {
                 let item = &p["item"];
                 let turn = p["turnId"]
                     .as_str()
-                    .or(self.turn.as_deref())
+                    .map(str::to_owned)
+                    .or_else(|| self.turn.clone())
                     .unwrap_or_default();
                 if item["type"] == "userMessage" {
                     if let Some(item_id) = item["id"].as_str()
@@ -1538,25 +1686,32 @@ impl Protocol {
                         {
                             self.steers.retain(|_, (id, _)| id != client_id);
                         }
-                        transcript_item(item, turn, false, tx)?;
+                        transcript_item(item, &turn, false, tx)?;
                     }
                 } else if method == "item/completed" && item["type"] == "agentMessage" {
                     if !self.streaming {
-                        transcript_item(item, turn, false, tx)?
+                        transcript_item(item, &turn, false, tx)?
                     }
                     self.streaming = false;
                     emit(tx, Event::StreamEnd)?;
                 } else if item["type"] == "exitedReviewMode" {
                     if method == "item/completed" {
-                        transcript_item(item, turn, false, tx)?;
+                        transcript_item(item, &turn, false, tx)?;
                     }
-                } else if let Some(op) = Operation::parse(item, turn, method == "item/started") {
-                    emit(tx, Event::Work(op))?;
+                } else if self.should_process_work_item(item, &turn, method == "item/started") {
+                    if let Some(op) = Operation::parse(item, &turn, method == "item/started") {
+                        emit(tx, Event::Work(op))?;
+                    }
                 }
             }
             "model/rerouted" => {
                 if let Some(model) = p["toModel"].as_str() {
                     self.model = Some(model.into());
+                }
+            }
+            "thread/settings/updated" => {
+                if p["threadSettings"].is_object() {
+                    emit(tx, Event::Settings(p["threadSettings"].clone()))?;
                 }
             }
             "thread/tokenUsage/updated" => {
@@ -1768,10 +1923,30 @@ impl Protocol {
                 out,
                 json!({"id":"skills","method":"skills/list","params":{"cwds":[root]}}),
             ),
-            Request::Models => queue(
-                out,
-                json!({"id":"models","method":"model/list","params":{"limit":100}}),
-            ),
+            Request::ComposerRpc {
+                token,
+                method,
+                params,
+            } => {
+                ensure!(
+                    !token.is_empty() && token.len() <= 128 && method.len() <= 256,
+                    "app-server 请求标识无效"
+                );
+                ensure!(
+                    !self.composer_rpcs.contains_key(&token),
+                    "app-server 请求仍在处理中"
+                );
+                self.composer_rpcs.insert(
+                    token.clone(),
+                    ComposerRpc {
+                        method: method.clone(),
+                        params: params.clone(),
+                        pages: Vec::new(),
+                        cursors: std::collections::HashSet::new(),
+                    },
+                );
+                queue(out, json!({"id":token,"method":method,"params":params}))
+            }
             Request::Answer(id, answers) => {
                 let Some(index) = self.inputs.iter().position(|i| i == &id) else {
                     return Ok(());
@@ -1954,6 +2129,7 @@ fn serve(
             ..Default::default()
         };
         let mut out = Vec::new();
+        let mut written = 0;
         let mut line = Vec::new();
         let mut tail = Vec::new();
         let mut chunk = [0u8; 16384];
@@ -2008,7 +2184,9 @@ fn serve(
             if state.interrupt && state.turn.is_some() {
                 state.send(Request::Stop, &mut out)?;
             }
-            let next = if connected {
+            let next = if out.len() >= WRITE_BACKLOG {
+                None
+            } else if connected {
                 if let Some(request) = pending.take().or_else(|| deferred.pop_front()) {
                     Some(request)
                 } else {
@@ -2078,11 +2256,21 @@ fn serve(
                 }
             }
             state.poll_approval(&mut out, tx)?;
+            let mut progressed = false;
             if !out.is_empty() {
-                match input.write(&out) {
+                match input.write(&out[written..]) {
                     Ok(0) => anyhow::bail!("Codex 输入已关闭"),
                     Ok(n) => {
-                        out.drain(..n);
+                        progressed = true;
+                        written += n;
+                        // Do not move the remaining megabytes after every short pipe write.
+                        if written == out.len() {
+                            out.clear();
+                            written = 0;
+                        } else if written >= 1024 * 1024 && written >= out.len() / 2 {
+                            out.drain(..written);
+                            written = 0;
+                        }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                     Err(e) => return Err(e.into()),
@@ -2136,7 +2324,13 @@ fn serve(
                     if child.try_wait()?.is_some() {
                         anyhow::bail!("Codex 已退出 {}", String::from_utf8_lossy(&tail))
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    if !progressed {
+                        std::thread::sleep(Duration::from_millis(if out.is_empty() {
+                            20
+                        } else {
+                            1
+                        }));
+                    }
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -2155,6 +2349,69 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    #[test]
+    fn protocol_skips_file_change_replayed_after_resume() {
+        let item = json!({
+            "type":"fileChange",
+            "id":"same-edit",
+            "status":"completed",
+            "changes":[{"path":"src/main.rs","kind":"update","diff":"+fn ready() {}\n"}]
+        });
+        let mut protocol = Protocol::default();
+        let (sink, events) = async_channel::unbounded();
+        let root = Path::new("/project");
+        let mut out = Vec::new();
+        protocol
+            .receive(
+                json!({
+                    "id":2,
+                    "result":{"thread":{"id":"thread-1","turns":[
+                        {"id":"turn-a","items":[item.clone()]}
+                    ]}}
+                }),
+                root,
+                Some("thread-1"),
+                &mut out,
+                &sink,
+            )
+            .unwrap();
+        protocol
+            .receive(
+                json!({
+                    "method":"item/completed",
+                    "params":{"threadId":"thread-1","turnId":"turn-a","item":item}
+                }),
+                root,
+                Some("thread-1"),
+                &mut out,
+                &sink,
+            )
+            .unwrap();
+
+        let work_events = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| matches!(event, Event::Work(_)))
+            .count();
+        assert_eq!(work_events, 1);
+    }
+
+    #[test]
+    fn one_escaped_message_can_exceed_the_transport_backlog_budget() {
+        let mut out = Vec::new();
+        queue(&mut out, Value::String("\n".repeat(36 * 1024 * 1024 + 1))).unwrap();
+        assert!(out.ends_with(b"\\n\"\n"));
+    }
+
+    #[test]
+    fn direct_send_accepts_long_workbench_text() {
+        let (tx, rx) = sync_channel(1);
+        let mut chat = Chat {
+            tx: Some(tx),
+            ..Default::default()
+        };
+        chat.request(Request::Send("甲".repeat(30000))).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Request::Send(t)) if t.len() == 90000));
+    }
     #[test]
     fn long_replies_scroll_in_the_transcript_and_reset_on_replacement() {
         let mut c = Chat::default();
@@ -2358,6 +2615,57 @@ mod tests {
             matches!(rx.try_recv(), Ok(Event::Text(role, text)) if role=="Codex" && text=="mine")
         );
         assert!(rx.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn composer_rpc_preserves_app_server_pages_and_requests_next_cursor() -> Result<()> {
+        let mut protocol = Protocol::default();
+        let mut out = Vec::new();
+        let (tx, rx) = async_channel::unbounded();
+        protocol.send(
+            Request::ComposerRpc {
+                token: "menu-request".into(),
+                method: "model/list".into(),
+                params: json!({"limit":100}),
+            },
+            &mut out,
+        )?;
+        assert_eq!(
+            serde_json::from_str::<Value>(std::str::from_utf8(&out)?.trim())?,
+            json!({"id":"menu-request","method":"model/list","params":{"limit":100}})
+        );
+        out.clear();
+        protocol.receive(
+            json!({"id":"menu-request","result":{"data":[{"id":"z-first"},{"id":"a-second"}],"nextCursor":"page-2"}}),
+            std::path::Path::new("/project"),
+            None,
+            &mut out,
+            &tx,
+        )?;
+        assert_eq!(
+            serde_json::from_str::<Value>(std::str::from_utf8(&out)?.trim())?,
+            json!({"id":"menu-request","method":"model/list","params":{"limit":100,"cursor":"page-2"}})
+        );
+        out.clear();
+        protocol.receive(
+            json!({"id":"menu-request","result":{"data":[{"id":"m-third"}]}}),
+            std::path::Path::new("/project"),
+            None,
+            &mut out,
+            &tx,
+        )?;
+        let Event::ComposerRpc(token, Ok(pages)) = rx.try_recv()? else {
+            anyhow::bail!("分页 app-server 选项应作为完整响应返回")
+        };
+        assert_eq!(token, "menu-request");
+        assert_eq!(
+            pages
+                .iter()
+                .flat_map(|page| page["data"].as_array().into_iter().flatten())
+                .filter_map(|row| row["id"].as_str())
+                .collect::<Vec<_>>(),
+            ["z-first", "a-second", "m-third"]
+        );
         Ok(())
     }
     #[test]

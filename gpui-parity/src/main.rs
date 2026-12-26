@@ -532,6 +532,7 @@ fn parity_main(args: &[String]) -> Result<()> {
         [arg] if arg == "--file-clicks" => return app::interaction::file_clicks(),
         [arg] if arg == "--session-clicks" => return app::interaction::session_clicks(),
         [arg] if arg == "--selection-clicks" => return app::interaction::selection_clicks(),
+        [arg] if arg == "--composer-clicks" => return app::interaction::composer_clicks(),
         [arg] if arg == "--audit-live" => return audit::run(),
         #[cfg(feature = "live-capture")]
         [arg] if arg == "--live-app" => return live::run(live::Mode::App),

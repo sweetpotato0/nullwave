@@ -110,10 +110,11 @@ pub(super) fn index(
     ctx: &CGContext,
     w: f64,
     name: &str,
-    branch: &str,
+    _branch: &str,
     selected: bool,
     expanded: bool,
     files: bool,
+    room: bool,
     reserved: f64,
     scale: u16,
 ) {
@@ -141,7 +142,26 @@ pub(super) fn index(
         13. * s,
         unsafe { NSFontWeightSemibold },
         ink,
-        rect(27., top, (w - 70. - reserved).max(1.), (16. * s).ceil()),
+        rect(27., top, (w - 106. - reserved).max(1.), (16. * s).ceil()),
+    );
+    let folder_ink = if files { ACCENT } else { MUTED };
+    draw_symbol(
+        ctx,
+        "folder",
+        12. * s,
+        regular,
+        folder_ink,
+        rect(w - 74., y - 6. * s, 13. * s, 13. * s),
+        Mask::Shape,
+    );
+    draw_symbol(
+        ctx,
+        "point.3.connected.trianglepath.dotted",
+        11. * s,
+        regular,
+        if room { ACCENT } else { MUTED },
+        rect(w - 51., y - 6. * s, 13. * s, 13. * s),
+        Mask::Shape,
     );
     draw_symbol(
         ctx,
@@ -152,52 +172,4 @@ pub(super) fn index(
         rect(w - 24., y - 6., 11.5, 11.5),
         Mask::Shape,
     );
-    if expanded {
-        let inset = f64::from(super::artwork::PROJECT_CHILD_INSET);
-        ctx.save();
-        ctx.translate(inset, 0.);
-        let w = w - inset;
-        let ink = if files { ACCENT } else { TEXT };
-        let y = 34. * s + 2.;
-        if files {
-            rounded(ctx, rect(0., y, w, 27. * s), 7., ACCENT, 0.09, false);
-        }
-        let top = y + 7. * s;
-        draw_symbol(
-            ctx,
-            "folder",
-            10. * s,
-            regular,
-            ink,
-            rect(10., y + 9. * s, 11.5 * s, 9. * s),
-            Mask::Shape,
-        );
-        chrome::mono(
-            ctx,
-            "文件",
-            10. * s,
-            regular,
-            ink,
-            rect(9. + 19.5 * s, top, 20. * s, 13. * s),
-        );
-        if !branch.is_empty() {
-            chrome::mono(
-                ctx,
-                branch,
-                10. * s,
-                regular,
-                MUTED,
-                rect(15. + 39.5 * s, top, (w - 48. - 52. * s).max(1.), 13. * s),
-            );
-        }
-        chrome::mono(
-            ctx,
-            "⌘O",
-            10. * s,
-            regular,
-            ink,
-            rect(w - 9. - 12.5 * s, top, 12.5 * s, 13. * s),
-        );
-        ctx.restore();
-    }
 }

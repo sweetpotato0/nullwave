@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{Window, uniform_list};
+use gpui::{Window, relative, uniform_list};
 
 fn composer_hint(
     token: &'static str,
@@ -16,11 +16,42 @@ fn composer_hint(
     .px(px(8.))
     .gap(px(6.))
     .rounded(px(4.))
-    .bg(rgb(theme_base()))
+    .bg(rgb(theme_panel()))
     .border_1()
     .border_color(rgb(theme_edge()))
     .child(label(token, 12., theme_accent()).font_weight(Weight::BOLD))
-    .child(label(detail, 10., theme_muted()))
+    .child(label(detail, 10., theme_text()))
+}
+
+fn change_counts(added: usize, removed: usize, size: f32) -> Div {
+    row()
+        .flex_none()
+        .gap(px(5.))
+        .font_family(MONO)
+        .font_weight(Weight::MEDIUM)
+        .when(added > 0, |d| {
+            d.child(label(format!("+{added}"), size, theme_success()))
+        })
+        .when(removed > 0, |d| {
+            d.child(label(
+                format!("−{removed}"),
+                size,
+                theme_palette().swatches[4],
+            ))
+        })
+}
+
+fn headline_filename(path: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(512)
+        .collect()
 }
 
 impl NullwaveApp {
@@ -67,17 +98,28 @@ impl NullwaveApp {
             .text_size(px(size))
             .line_height(px(self.typography.line(size)));
         let selection = self.chat()?.text_selection.message(usize::MAX);
+        let detail_offset = op.input.len() + 1;
         for (offset, value, color) in [
             (0, &op.input, theme_accent()),
-            (op.input.len() + 1, &op.detail, theme_text()),
+            (detail_offset, &op.detail, theme_text()),
         ] {
             if !value.is_empty() {
-                content = content.child(selection.plain(
-                    div().flex_none().w_full().text_color(rgb(color)),
-                    offset,
-                    value,
-                    cx,
-                ));
+                let line = div().flex_none().w_full().text_color(rgb(color));
+                if offset == detail_offset && !op.syntax.is_empty() {
+                    let syntax =
+                        syntax::within(&op.syntax, offset..offset.saturating_add(value.len()))
+                            .map(|(range, role)| (range, reading::token_style(role)));
+                    let styled = gpui::StyledText::new(value.clone()).with_highlights(
+                        gpui::combine_highlights(syntax, selection.highlight(offset, value)),
+                    );
+                    content = content.child(
+                        selection
+                            .track(line.font_family(MONO), offset, styled.layout(), 0., cx)
+                            .child(styled),
+                    );
+                } else {
+                    content = content.child(selection.plain(line, offset, value, cx));
+                }
             }
         }
         if op.input.is_empty() && op.detail.is_empty() {
@@ -367,12 +409,82 @@ impl NullwaveApp {
             .flex_none()
             .mx(px(14.))
             .px(px(12.))
-            .py(px(17.5))
+            .py(px(5.))
             .gap(px(6.))
             .rounded(px(11.))
             .bg(rgb(theme_panel()))
             .border_1()
-            .border_color(rgb(theme_edge()));
+            .border_color(rgb(
+                if self.field == Field::Composer && self.panel.is_none() {
+                    theme_accent()
+                } else {
+                    theme_edge()
+                },
+            ));
+        if let Some(project) = self.project() {
+            let path = project.session_root().clone();
+            let is_worktree = path != project.root;
+            let full_path = path.display().to_string();
+            let display = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&full_path)
+                .to_owned();
+            let worktree_hint = if busy {
+                "运行中不可切换"
+            } else if chat.id.is_some() {
+                "新建会话后可切换"
+            } else {
+                "可点选切换"
+            };
+            frame = frame.child(
+                row()
+                    .w_full()
+                    .h(px(27.))
+                    .gap(px(8.))
+                    .child(label("工作目录", 11.5, theme_muted()))
+                    .child(
+                        action(
+                            "session-worktree-context",
+                            format!("选择会话工作目录 · {full_path}"),
+                            cx,
+                            |app, _, cx| {
+                                app.focus(Field::Composer);
+                                app.choose_worktree(cx);
+                            },
+                        )
+                        .h(px(24.))
+                        .gap(px(6.))
+                        .px(px(9.))
+                        .rounded_full()
+                        .bg(theme_tint(
+                            if is_worktree {
+                                theme_accent()
+                            } else {
+                                theme_muted()
+                            },
+                            17,
+                        ))
+                        .child(label(
+                            if is_worktree {
+                                "工作树"
+                            } else {
+                                "项目目录"
+                            },
+                            11.5,
+                            if is_worktree {
+                                theme_accent()
+                            } else {
+                                theme_muted()
+                            },
+                        ))
+                        .child(label(display, 11., theme_text()).max_w(px(360.))),
+                    )
+                    .child(div().flex_1())
+                    .child(label(worktree_hint, 10.5, theme_muted())),
+            );
+        }
         if !chat.images.is_empty() {
             let group: Arc<[chat::Attachment]> = chat.images.as_slice().into();
             let mut images = row()
@@ -435,9 +547,11 @@ impl NullwaveApp {
         .child(label("⊕", 16., theme_accent()));
         frame = frame.child(
             row()
-                .h(px(38.))
+                .min_h(px(63.))
+                .flex_none()
                 .gap(px(3.))
                 .text_size(px(self.font_size))
+                .line_height(px(self.typography.line(self.font_size)))
                 .font_family(self.typography.family())
                 .font_weight(self.typography.font_weight())
                 .child(attachment)
@@ -446,7 +560,7 @@ impl NullwaveApp {
                         .font_weight(Weight::BOLD)
                         .flex_none(),
                 )
-                .child(self.input(Field::Composer, "输入消息，@ 引用文件，/ 选择命令", cx))
+                .child(self.composer_input("输入消息，@ 引用文件，/ 选择命令", cx))
                 .when(busy, |d| {
                     d.child(
                         action("stop-session", "停止当前回合", cx, |app, _, cx| {
@@ -519,9 +633,11 @@ impl NullwaveApp {
                     .gap(px(3.))
                     .p(px(6.))
                     .rounded(px(9.))
-                    .bg(rgb(theme_panel()))
+                    .occlude()
+                    .bg(rgb(theme_raised()))
                     .border_1()
                     .border_color(rgb(theme_edge()))
+                    .shadow_lg()
                     .child(chip("截取屏幕选区…", cx, |app, _, cx| {
                         app.composer_image_menu = false;
                         app.capture_image(cx);
@@ -548,6 +664,209 @@ impl NullwaveApp {
                     .child(composer_hint("$", "选择技能", cx)),
             );
         }
+        if self.composer_active()
+            && let Some(id) = self.picker.owner
+        {
+            let rows = self.picker.rows.clone();
+            let count = rows.len();
+            let selected = self.picker.selected;
+            let waiting = self.picker_waiting();
+            let token = self.picker.token.clone();
+            let is_mention = token.as_ref().is_some_and(|t| t.kind == '@');
+            let is_slash = token.as_ref().is_some_and(|t| t.kind == '/');
+            let menu_size = self.font_size * if is_mention { 0.84 } else { 0.92 };
+            let line_height = self.typography.line(menu_size).max(18.);
+            let arrow_width = self.font_size * 1.25;
+            let name_width = self.font_size * if is_slash { 9. } else { 16. };
+            let menu_font = self.typography.family();
+            let entity = cx.weak_entity();
+            let list_token = token.clone();
+            let list = uniform_list("composer-suggestions", rows.len(), move |range, _, _| {
+                range
+                    .map(|index| {
+                        let item = &rows[index];
+                        let app = entity.clone();
+                        let query = list_token.clone();
+                        let expected = item.clone();
+                        let name = item.name.clone();
+                        let detail = item.detail.clone();
+                        row()
+                            .id(gpui::SharedString::from(format!(
+                                "composer-row-{index}-{name}"
+                            )))
+                            .role(Role::Button)
+                            .aria_label(format!("{name} · {detail}"))
+                            .w_full()
+                            .min_w_0()
+                            .h(px(line_height))
+                            .font_family(menu_font.clone())
+                            .cursor_pointer()
+                            .when(index == selected, |d| d.bg(rgb(0x47A8FF)))
+                            .on_click(move |_, window, cx| {
+                                let _ = app.update(cx, |app, cx| {
+                                    window.focus(&app.focus, cx);
+                                    if app.picker.owner == Some(id)
+                                        && app.picker.token == query
+                                        && app.picker.rows.get(index).is_some_and(|r| {
+                                            r.name == expected.name && r.detail == expected.detail
+                                        })
+                                    {
+                                        app.accept_choice(index, cx);
+                                        window.notify_text_input_changed(&app.focus);
+                                        window.notify_text_selection_changed(&app.focus);
+                                    }
+                                    cx.notify()
+                                });
+                            })
+                            .child(
+                                label(
+                                    if index == selected { "›" } else { " " },
+                                    menu_size,
+                                    if index == selected {
+                                        0x000000
+                                    } else {
+                                        0xffffff
+                                    },
+                                )
+                                .w(px(arrow_width))
+                                .text_center(),
+                            )
+                            .child(
+                                label(
+                                    name,
+                                    menu_size,
+                                    if index == selected {
+                                        0x000000
+                                    } else if list_token.as_ref().is_some_and(|t| t.kind == '/') {
+                                        0xffffff
+                                    } else {
+                                        0x47A8FF
+                                    },
+                                )
+                                .w(px(name_width))
+                                .max_w(relative(if is_mention { 0.24 } else { 0.28 }))
+                                .min_w_0()
+                                .text_ellipsis_start(),
+                            )
+                            .child(
+                                label(
+                                    detail,
+                                    menu_size,
+                                    if index == selected {
+                                        0x000000
+                                    } else {
+                                        0x9E9E9E
+                                    },
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .text_ellipsis(),
+                            )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .w_full()
+            .flex_none()
+            .h(px(line_height * count.min(8) as f32))
+            .track_scroll(&self.picker.scroll);
+            let mut picker = col()
+                .id("composer-suggestion-picker")
+                .flex_none()
+                .w_full()
+                .font_family(self.typography.family())
+                .bg(rgb(0x272934))
+                .overflow_hidden();
+            if is_mention {
+                picker = picker
+                    .child(
+                        label("Mentions", menu_size, 0xffffff)
+                            .font_weight(Weight::BOLD)
+                            .px(px(14.)),
+                    )
+                    .child(
+                        label(
+                            "Files, directories, plugins, skills and tasks",
+                            menu_size,
+                            0x9e9e9e,
+                        )
+                        .px(px(14.)),
+                    );
+            } else if !self.picker.title.is_empty() {
+                picker = picker.child(
+                    label(self.picker.title.clone(), menu_size, 0xffffff)
+                        .px(px(8.))
+                        .py(px(3.))
+                        .font_weight(Weight::BOLD)
+                        .flex_none(),
+                );
+            } else if !is_slash {
+                picker = picker.child(
+                    label("Skills", menu_size, 0xffffff)
+                        .font_weight(Weight::BOLD)
+                        .px(px(8.))
+                        .pb(px(3.)),
+                );
+            }
+            if is_mention {
+                let mut filters = row().flex_none().gap(px(12.)).px(px(14.)).py(px(9.));
+                for (index, title) in ["All Results", "Filesystem Only", "Skills"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let active = self.picker.filter == index;
+                    filters = filters.child(
+                        action(("composer-filter", index), title, cx, move |a, _, _| {
+                            a.filter_picker(index)
+                        })
+                        .px(px(4.))
+                        .rounded(px(2.))
+                        .when(active, |d| d.bg(theme_highlight(46)))
+                        .child(label(
+                            title,
+                            11.,
+                            if active { 0xffffff } else { 0x9e9e9e },
+                        )),
+                    );
+                }
+                picker = picker.child(filters);
+                let query = token
+                    .as_ref()
+                    .map(|token| token.query.as_str())
+                    .filter(|query| !query.is_empty())
+                    .unwrap_or("Type to search mentions");
+                picker = picker.child(label(query, menu_size, 0x9e9e9e).px(px(14.)).pb(px(8.)));
+            }
+            if count == 0 || waiting || !self.picker.problem.is_empty() {
+                let message = if waiting {
+                    "正在查找…"
+                } else if !self.picker.problem.is_empty() {
+                    self.picker.problem.as_str()
+                } else {
+                    "没有匹配结果"
+                };
+                picker = picker.child(
+                    label(message, menu_size, 0x9E9E9E)
+                        .px(px(10.))
+                        .h(px(line_height))
+                        .flex_none(),
+                );
+            }
+            if count > 0 {
+                picker = picker.child(list);
+            }
+            if is_mention {
+                picker = picker.child(
+                    label(
+                        "enter/tab insert · esc close · ↑/↓ select · ←/→ filter",
+                        menu_size,
+                        0x9e9e9e,
+                    )
+                    .px(px(14.))
+                    .py(px(3.)),
+                );
+            }
+            return col().flex_none().w_full().child(picker).child(frame);
+        }
         frame
     }
     fn work_row(&mut self, id: Uuid, index: usize, window: &mut Window, cx: &Context<Self>) -> Div {
@@ -565,7 +884,15 @@ impl NullwaveApp {
         let expanded = chat.expanded.contains(&index);
         let selection = chat.text_selection.message(index);
         let mut offset = 0;
-        let mut summary = row().flex_1().flex_wrap().gap_x(px(10.)).gap_y(px(4.));
+        // Keep the activity summary on one baseline.  Long tool sequences are
+        // clipped inside the row and remain available in the disclosure body.
+        let mut summary = row()
+            .flex_1()
+            .min_w_0()
+            .h(px((size * 1.45).ceil()))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .gap_x(px(10.));
         for &(symbol, ref text) in &group.segments {
             let ink = match symbol {
                 _ if group.running => theme_accent(),
@@ -591,6 +918,8 @@ impl NullwaveApp {
                     .child(
                         selection.plain(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(size))
                                 .line_height(px((size * 1.22).ceil()))
                                 .text_color(rgb(if group.running { ink } else { theme_muted() }))
@@ -627,6 +956,8 @@ impl NullwaveApp {
             .aria_expanded(expanded)
             .justify_start()
             .gap(px(8.))
+            .h(px((size * 1.55).ceil()))
+            .overflow_hidden()
             .child(summary)
             .when(group.failed, |d| {
                 d.child(self.art.element(
@@ -704,25 +1035,148 @@ impl NullwaveApp {
                 } else {
                     theme_muted()
                 };
-                for (k, (icon, title)) in op.labels().into_iter().enumerate() {
+                if op.change && !op.file_changes().is_empty() {
+                    let title = op
+                        .labels()
+                        .first()
+                        .map_or_else(String::new, |entry| entry.1.clone());
                     let target = op.preview(owner);
-                    let mut copy_labels = vec!["复制活动摘要".to_owned()];
-                    let mut copy_values = vec![title.clone()];
-                    if !op.input.is_empty() {
-                        copy_labels.push(if op.command {
-                            "复制命令".into()
-                        } else {
-                            "复制参数".into()
-                        });
-                        copy_values.push(op.input.clone());
-                    }
-                    if !op.detail.is_empty() {
-                        copy_labels.push("复制输出".into());
-                        copy_values.push(op.detail.clone());
-                    }
+                    let copy_target = target.clone();
                     let start = offset + 1;
                     offset = start + title.len();
-                    let copy_values = Arc::<[String]>::from(copy_values);
+                    let status = op.label();
+                    let mut cursor = start;
+                    let font_family = self.typography.family().to_owned();
+                    let part = |text: &str, position: usize, color: u32| {
+                        selection.plain(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_size(px(size * 0.9))
+                                .line_height(px((size * 0.9 * 1.22).ceil()))
+                                .text_color(rgb(color))
+                                .font_family(font_family.as_str()),
+                            position,
+                            text,
+                            cx,
+                        )
+                    };
+                    let mut line = row()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .gap_x(px(0.))
+                        .child(part(&status, cursor, ink));
+                    cursor += status.len();
+                    for (path, counts) in op.file_changes() {
+                        let separator = " · ";
+                        if cursor + separator.len() > start + title.len() {
+                            break;
+                        }
+                        line = line.child(part(separator, cursor, ink));
+                        cursor += separator.len();
+                        let name = headline_filename(path);
+                        if cursor + name.len() > start + title.len() {
+                            break;
+                        }
+                        line = line.child(part(&name, cursor, theme_muted()));
+                        cursor += name.len();
+                        if counts.added > 0 {
+                            let added = format!(" +{}", counts.added);
+                            if cursor + added.len() > start + title.len() {
+                                break;
+                            }
+                            line = line.child(part(&added, cursor, theme_success()));
+                            cursor += added.len();
+                        }
+                        if counts.removed > 0 {
+                            let removed = format!(
+                                "{}−{}",
+                                if counts.added > 0 { ", " } else { " " },
+                                counts.removed
+                            );
+                            if cursor + removed.len() > start + title.len() {
+                                break;
+                            }
+                            line = line.child(part(&removed, cursor, theme_palette().swatches[4]));
+                            cursor += removed.len();
+                        }
+                    }
+                    if let Some(rest) = title.get(cursor.saturating_sub(start)..)
+                        && !rest.is_empty()
+                    {
+                        line = line.child(part(rest, cursor, theme_muted()));
+                    }
+                    details = details.child(
+                        action(
+                            format!("preview-operation-{id}-{index}-{j}-files"),
+                            title.clone(),
+                            cx,
+                            move |app, _, _| {
+                                if app.active_owner() == Some(owner)
+                                    && !app.chat().is_some_and(|c| c.text_selection.active())
+                                {
+                                    app.activity_preview = Some(target.clone());
+                                }
+                            },
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |app, _, window, cx| {
+                                if let Some(current) =
+                                    app.chat().and_then(|chat| copy_target.resolve(owner, chat))
+                                {
+                                    let Some((_, summary)) = current.labels().into_iter().next()
+                                    else {
+                                        return;
+                                    };
+                                    let mut labels = vec!["复制活动摘要".to_owned()];
+                                    let mut values = vec![summary];
+                                    if !current.input.is_empty() {
+                                        labels.push("复制参数".into());
+                                        values.push(current.input.clone());
+                                    }
+                                    if !current.detail.is_empty() {
+                                        labels.push("复制输出".into());
+                                        values.push(current.detail.clone());
+                                    }
+                                    app.popup_options(
+                                        window,
+                                        cx,
+                                        usize::MAX,
+                                        labels,
+                                        move |_, i, cx| {
+                                            if let Some(value) = values.get(i) {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    value.clone(),
+                                                ));
+                                            }
+                                        },
+                                    );
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .w_full()
+                        .justify_start()
+                        .gap(px(8.))
+                        .child(self.art.element(
+                            Art::Symbol(op.symbol(), (size * 0.9).round() as u8, ink),
+                            size * 0.9,
+                            size * 0.9,
+                            window,
+                        ))
+                        .child(line),
+                    );
+                    continue;
+                }
+                for (k, (icon, title)) in op.labels().into_iter().enumerate() {
+                    let target = op.preview(owner);
+                    let lines = op.change_lines(k);
+                    let start = offset + 1;
+                    offset = start + title.len();
+                    let copy_target = target.clone();
                     details = details.child(
                         action(
                             format!("preview-operation-{id}-{index}-{j}-{k}"),
@@ -739,20 +1193,44 @@ impl NullwaveApp {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |app, _, window, cx| {
-                                let values = copy_values.clone();
-                                app.popup_options(
-                                    window,
-                                    cx,
-                                    usize::MAX,
-                                    copy_labels.clone(),
-                                    move |_, index, cx| {
-                                        if let Some(value) = values.get(index) {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                value.clone(),
-                                            ));
-                                        }
-                                    },
-                                );
+                                if let Some(current) =
+                                    app.chat().and_then(|chat| copy_target.resolve(owner, chat))
+                                {
+                                    let mut labels = vec!["复制活动摘要".to_owned()];
+                                    let Some((_, summary)) = current.labels().into_iter().nth(k)
+                                    else {
+                                        return;
+                                    };
+                                    let mut values = vec![summary];
+                                    if !current.input.is_empty() {
+                                        labels.push(
+                                            if current.command {
+                                                "复制命令"
+                                            } else {
+                                                "复制参数"
+                                            }
+                                            .into(),
+                                        );
+                                        values.push(current.input.clone());
+                                    }
+                                    if !current.detail.is_empty() {
+                                        labels.push("复制输出".into());
+                                        values.push(current.detail.clone());
+                                    }
+                                    app.popup_options(
+                                        window,
+                                        cx,
+                                        usize::MAX,
+                                        labels,
+                                        move |_, index, cx| {
+                                            if let Some(value) = values.get(index) {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    value.clone(),
+                                                ));
+                                            }
+                                        },
+                                    );
+                                }
                                 cx.stop_propagation();
                             }),
                         )
@@ -773,12 +1251,17 @@ impl NullwaveApp {
                                     .text_color(rgb(ink))
                                     .font_family(self.typography.family())
                                     .min_w_0()
-                                    .flex_1(),
+                                    .when(lines.is_none(), |d| d.flex_1())
+                                    .when(lines.is_some(), |d| d.max_w(relative(0.58)))
+                                    .truncate(),
                                 start,
                                 &title,
                                 cx,
                             ),
-                        ),
+                        )
+                        .when_some(lines, |d, n| {
+                            d.child(change_counts(n.added, n.removed, (size * 0.86).max(12.)))
+                        }),
                     );
                 }
             }
@@ -996,6 +1479,49 @@ impl NullwaveApp {
         } else {
             None
         };
+        let status_snapshot = self
+            .project()
+            .and_then(Project::active)
+            .and_then(|slot| match &slot.kind {
+                Kind::Chat(chat) => Some((
+                    chat.switching.is_some(),
+                    chat.connecting,
+                    chat.busy,
+                    chat.read_only,
+                    chat.pending.is_some(),
+                    !chat.questions.is_empty(),
+                    chat.failed,
+                    chat.interrupted,
+                    chat.completed,
+                    chat.id.is_some(),
+                )),
+                _ => None,
+            });
+        let status_tint = match status_snapshot {
+            Some((switching, connecting, busy, _, _, _, _, _, _, _))
+                if switching || connecting || busy =>
+            {
+                theme_accent()
+            }
+            Some((_, _, _, read_only, pending, questions, _, _, _, _))
+                if read_only || pending || questions =>
+            {
+                AMBER
+            }
+            Some((_, _, _, _, _, _, true, _, _, _)) => theme_palette().swatches[4],
+            Some((_, _, _, _, _, _, _, true, _, _)) => AMBER,
+            Some((_, _, false, _, _, _, false, false, _, false)) => theme_muted(),
+            _ => theme_success(),
+        };
+        let status_mark = if status_snapshot.is_some_and(|state| state.2) {
+            self.art.running_mark(status_tint, 12., window)
+        } else {
+            div()
+                .size(px(5.))
+                .rounded_full()
+                .bg(rgb(status_tint))
+                .into_any_element()
+        };
         let Some(Slot {
             id,
             kind: Kind::Chat(chat),
@@ -1211,135 +1737,6 @@ impl NullwaveApp {
                                     .child(label(format!("· {agent_name}"), 9., theme_muted())),
                             ),
                     ),
-            );
-        }
-        if self.field == Field::Composer
-            && self.picker.token.is_some()
-            && self.picker.owner == Some(id)
-        {
-            let rows = self.picker.rows.clone();
-            let selected = self.picker.selected;
-            let entity = cx.weak_entity();
-            let list = uniform_list("composer-suggestions", rows.len(), move |range, _, _| {
-                range
-                    .map(|index| {
-                        let item = &rows[index];
-                        let app = entity.clone();
-                        let name = item.name.clone();
-                        let detail = item.detail.clone();
-                        row()
-                            .id(("composer-row", index))
-                            .h(px(27.))
-                            .gap(px(7.))
-                            .px(px(7.))
-                            .cursor_pointer()
-                            .rounded(px(4.))
-                            .when(index == selected, |d| d.bg(theme_tint(theme_accent(), 40)))
-                            .on_click(move |_, window, cx| {
-                                let _ = app.update(cx, |app, cx| {
-                                    window.focus(&app.focus, cx);
-                                    app.accept_choice(index, cx);
-                                    cx.notify()
-                                });
-                            })
-                            .child(label(name, 11., theme_text()).flex_1())
-                            .child(label(detail, 10., theme_muted()))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .max_h(px(180.))
-            .track_scroll(&self.picker.scroll);
-            let mut picker = col()
-                .id("composer-suggestion-picker")
-                .flex_none()
-                .max_h(px(210.))
-                .rounded(px(9.))
-                .bg(rgb(theme_panel()))
-                .border_1()
-                .border_color(rgb(theme_edge()))
-                .overflow_hidden();
-            if self.picker.token.as_ref().is_some_and(|t| t.kind == '@') {
-                picker = picker.child(
-                    row()
-                        .gap(px(6.))
-                        .px(px(7.))
-                        .py(px(5.))
-                        .child(chip("全部", cx, |app, _, cx| {
-                            app.picker.filter = 0;
-                            app.refresh_picker();
-                            cx.notify()
-                        }))
-                        .child(chip("文件", cx, |app, _, cx| {
-                            app.picker.filter = 1;
-                            app.refresh_picker();
-                            cx.notify()
-                        }))
-                        .child(chip("技能", cx, |app, _, cx| {
-                            app.picker.filter = 2;
-                            app.refresh_picker();
-                            cx.notify()
-                        })),
-                );
-            }
-            if self.picker.loading {
-                picker = picker.child(label("正在查找…", 10., theme_muted()))
-            }
-            if self.picker.rows.is_empty() && !self.picker.loading {
-                picker = picker.child(label(
-                    if self.picker.problem.is_empty() {
-                        "没有匹配结果"
-                    } else {
-                        self.picker.problem.as_str()
-                    },
-                    11.,
-                    theme_muted(),
-                ));
-            }
-            view = view.child(picker.child(list));
-        }
-        if let Some(start) = chat
-            .started_at
-            .filter(|_| chat.busy && chat.pending.is_none() && chat.questions.is_empty())
-        {
-            let elapsed = start.elapsed().as_secs();
-            let operation = chat
-                .work
-                .values()
-                .rev()
-                .flat_map(|g| g.items.iter().rev())
-                .find(|op| op.running)
-                .map_or("Working", |op| op.title.as_str());
-            let size = self.font_size;
-            view = view.child(
-                col()
-                    .flex_none()
-                    .px(px(3.))
-                    .py(px(size * 0.75))
-                    .font_family(self.typography.family())
-                    .gap(px(3.))
-                    .child(
-                        row()
-                            .gap(px(size * 0.65))
-                            .child(label("◌", size, theme_accent()))
-                            .child(
-                                label(
-                                    format!("{operation} ({elapsed}s • esc to interrupt)"),
-                                    size,
-                                    theme_muted(),
-                                )
-                                .flex_1(),
-                            ),
-                    )
-                    .when(elapsed >= 30, |d| {
-                        d.child(
-                            label(
-                                "└ Tip: Type $ to mention a skill inline.",
-                                size,
-                                theme_muted(),
-                            )
-                            .pl(px(size)),
-                        )
-                    }),
             );
         }
         if let Some((request, message)) = &chat.pending {
@@ -1745,29 +2142,31 @@ impl NullwaveApp {
             .h(px(30.))
             .gap(px(8.))
             .px(px(20.))
-            .child(row().w(px(12.)).justify_center().child(
-                div().size(px(5.)).rounded_full().bg(rgb(if chat.busy {
-                    AMBER
-                } else {
-                    theme_accent()
-                })),
-            ))
+            .child(row().w(px(12.)).justify_center().child(status_mark))
             .child(label(
                 if chat.switching.is_some() || chat.connecting {
                     "连接中"
                 } else if chat.read_only {
                     "只读"
                 } else if chat.pending.is_some() {
-                    "等待审批"
+                    "等待批准"
+                } else if !chat.questions.is_empty() {
+                    "等待输入"
                 } else if chat.busy {
-                    "执行中"
+                    "运行中"
                 } else if chat.interrupted {
                     "已中断"
+                } else if chat.failed {
+                    "出错"
+                } else if chat.id.is_none() {
+                    "未启动"
+                } else if chat.completed {
+                    "已完成"
                 } else {
                     "就绪"
                 },
                 footer_size,
-                theme_accent(),
+                status_tint,
             ))
             .child(
                 label(

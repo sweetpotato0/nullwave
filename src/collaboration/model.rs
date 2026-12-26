@@ -205,6 +205,7 @@ pub struct AgentTemplate {
     pub role: String,
     pub name: String,
     pub capability: String,
+    pub model: Option<String>,
     pub is_builtin: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -219,6 +220,7 @@ pub struct TaskAgentProfile {
     pub role: String,
     pub name: String,
     pub capability: String,
+    pub model: Option<String>,
     pub template_id: Option<String>,
     pub updated_at: String,
 }

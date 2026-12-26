@@ -31,7 +31,7 @@ pub(super) fn utf16_column_range(text: &str, column: usize) -> Option<Range<usiz
     None
 }
 
-fn token_style(role: syntax::Role) -> HighlightStyle {
+pub(super) fn token_style(role: syntax::Role) -> HighlightStyle {
     use syntax::Role::*;
     let colors = theme_palette().swatches;
     let ink = match role {

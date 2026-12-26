@@ -115,7 +115,7 @@ impl Labels {
         };
         fields
             .hint
-            .setHidden(!hint || overlaps(38., if h < 550. { 261.5 } else { 304.5 }, w - 55.));
+            .setHidden(!hint || overlaps(38., if h < 550. { 237.5 } else { 280.5 }, w - 55.));
         fields.zoom.setHidden(overlaps(w - 61., h - 26.5, 50.));
     }
     pub fn clear(&mut self) {
@@ -166,7 +166,7 @@ impl Labels {
         fields.zoom.setAlphaValue(if disabled { 0.5 } else { 1. });
         fields.hint.setFrame(rect(
             38.,
-            h - if h < 550. { 230.5 } else { 273.5 },
+            h - if h < 550. { 206.5 } else { 249.5 },
             w - 55.,
             13.,
         ));

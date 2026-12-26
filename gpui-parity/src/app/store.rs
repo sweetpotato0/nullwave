@@ -16,8 +16,8 @@ use std::{
 use workbench_core::collaboration::model::Usage;
 use workbench_core::collaboration::{
     model::{MessageType, Policy, ReviewResult, RunStatus, TaskKind, TaskStatus},
-    plugin, policy,
-    store::{CollaborationStore, TaskCreateInput, TaskTransitionInput},
+    plugin, policy, protocol,
+    store::{CollaborationStore, RoomRun, RoomTaskCursor, TaskCreateInput, TaskTransitionInput},
 };
 
 // Round-trip metadata owned by other versions without attempting to interpret it.
@@ -310,6 +310,23 @@ pub fn rollout_usage(
     projects: &[(PathBuf, Vec<History>)],
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<RolloutUsageEntry>> {
+    rollout_usage_mode(projects, cancel, false)
+}
+
+/// Read the active conversation's latest usage while bounding work on large
+/// rollout files. The complete dashboard continues to use `rollout_usage`.
+pub fn rollout_usage_latest(
+    projects: &[(PathBuf, Vec<History>)],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<RolloutUsageEntry>> {
+    rollout_usage_mode(projects, cancel, true)
+}
+
+fn rollout_usage_mode(
+    projects: &[(PathBuf, Vec<History>)],
+    cancel: &dyn Fn() -> bool,
+    latest_only: bool,
+) -> Result<Vec<RolloutUsageEntry>> {
     let mut request = Vec::new();
     let mut count = 0usize;
     for (_, histories) in projects {
@@ -363,8 +380,12 @@ pub fn rollout_usage(
     if request.is_empty() {
         return Ok(Vec::new());
     }
-    let bytes = workbench_core::rollout::run_cancellable(&mut Cursor::new(request), cancel)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let bytes = if latest_only {
+        workbench_core::rollout::run_latest_cancellable(&mut Cursor::new(request), cancel)
+    } else {
+        workbench_core::rollout::run_cancellable(&mut Cursor::new(request), cancel)
+    }
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     ensure!(bytes.len() <= 8 * 1024 * 1024, "rollout 输出超出限制。");
     Ok(serde_json::from_slice(&bytes)?)
 }
@@ -586,6 +607,7 @@ pub fn persist(dir: &Path, shelf: Shelf) -> Result<()> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollaborationTaskRow {
     pub id: String,
+    pub parent_id: Option<String>,
     pub title: String,
     pub objective: String,
     pub status: String,
@@ -593,18 +615,28 @@ pub struct CollaborationTaskRow {
 }
 #[derive(Clone, Debug, Default)]
 pub struct CollaborationWorkspaceData {
+    pub task_cursor: Option<RoomTaskCursor>,
+    pub dock: Vec<RoomRun>,
     pub tasks: Vec<workbench_core::collaboration::model::Task>,
     pub agents: Vec<Value>,
     pub task_agent_profiles: Vec<Value>,
+    pub relations: Vec<Value>,
     pub messages: Vec<Value>,
+    /// Bounded metadata projection for requests that belong in the workspace
+    /// inbox.  Discussion messages remain full-fidelity in `messages`, while
+    /// this list can cover every task without decoding large message bodies.
+    pub inbox_messages: Vec<Value>,
+    pub inbox_artifacts: Vec<Value>,
     pub artifacts: Vec<Value>,
     pub approvals: Vec<Value>,
     pub memories: Vec<Value>,
     pub long_term_memories: Vec<Value>,
     pub events: Vec<Value>,
     pub runs: Vec<Value>,
+    pub history: Vec<Value>,
     pub plugins: Vec<Value>,
     pub templates: Vec<Value>,
+    pub usage: Vec<Value>,
 }
 
 /// Aggregated usage recorded by the collaboration worker for one project.
@@ -635,6 +667,7 @@ pub struct CollaborationRunStart {
     pub agent_name: String,
     pub agent_role: String,
     pub agent_capability: String,
+    pub model: Option<String>,
     pub recent_messages: Vec<Value>,
 }
 
@@ -653,6 +686,7 @@ pub(super) fn collaboration_project(project: &Path) -> Result<String> {
 pub fn task_row(task: &workbench_core::collaboration::model::Task) -> CollaborationTaskRow {
     CollaborationTaskRow {
         id: task.id.clone(),
+        parent_id: task.parent_id.clone(),
         title: task.title.clone(),
         objective: task.objective.clone(),
         status: task.status.to_string(),
@@ -663,16 +697,13 @@ pub fn task_row(task: &workbench_core::collaboration::model::Task) -> Collaborat
 pub fn collaboration_tasks(
     dir: &Path,
     project: &Path,
-    offset: usize,
-) -> Result<Vec<CollaborationTaskRow>> {
+    cursor: &RoomTaskCursor,
+) -> Result<(Vec<CollaborationTaskRow>, Option<RoomTaskCursor>)> {
     let project = collaboration_project(project)?;
     let mut store = collaboration_store(dir)?;
     let workspace = store.ensure_workspace(&project, None)?;
-    Ok(store
-        .list_tasks(&workspace, None, 1000, offset.min(1_000_000))?
-        .iter()
-        .map(task_row)
-        .collect())
+    let (tasks, next) = store.room_task_page(&workspace, Some(cursor), 250)?;
+    Ok((tasks.iter().map(task_row).collect(), next))
 }
 
 /// Build the user-wide collaboration policy using the same keys as the SwiftUI
@@ -753,12 +784,21 @@ pub fn collaboration_snapshot(
     let project = collaboration_project(project)?;
     let mut store = collaboration_store(dir)?;
     let workspace = store.ensure_workspace(&project, None)?;
-    let mut tasks = store.list_tasks(&workspace, None, 1000, 0)?;
+    let (mut tasks, task_cursor) = store.room_task_page(&workspace, None, 250)?;
     let selected = if let Some(id) = selected_task {
-        let task = store.task(id)?;
-        ensure!(task.workspace_id == workspace, "任务不属于当前项目");
-        if !tasks.iter().any(|t| t.id == id) {
-            tasks.push(task);
+        let mut current = Some(store.task(id)?);
+        let mut visited = std::collections::HashSet::new();
+        while let Some(task) = current {
+            ensure!(task.workspace_id == workspace, "任务不属于当前项目");
+            if visited.insert(task.id.clone()) && !tasks.iter().any(|row| row.id == task.id) {
+                tasks.push(task.clone());
+            }
+            current = task
+                .parent_id
+                .as_deref()
+                .filter(|parent| !visited.contains(*parent))
+                .map(|parent| store.task(parent))
+                .transpose()?;
         }
         Some(id.to_owned())
     } else {
@@ -770,7 +810,10 @@ pub fn collaboration_snapshot(
             .map(|item| Ok(serde_json::to_value(item)?))
             .collect()
     }
+    let inbox_messages = store.pending_message_previews(&workspace, 5000)?;
     Ok(CollaborationWorkspaceData {
+        task_cursor,
+        dock: store.room_runs(&workspace)?,
         tasks,
         agents: {
             let agents = if let Some(task_id) = selected.as_deref() {
@@ -798,19 +841,20 @@ pub fn collaboration_snapshot(
             };
             to_values(profiles)?
         },
+        relations: store.relations(&workspace, selected.as_deref())?,
         messages: store.list_messages(&workspace, selected.as_deref(), 50, 0)?,
+        inbox_messages,
+        inbox_artifacts: store.room_pending_artifacts(&workspace)?,
         artifacts: store.artifacts(&workspace, selected.as_deref())?,
         approvals: store.list_approvals(&workspace, Some("pending"))?,
         memories: store.list_memories(&workspace, None)?,
         long_term_memories: store.accepted_memories(&workspace, false)?,
-        events: store
-            .list_events(&workspace, 0, 200, None)?
-            .into_iter()
-            .map(serde_json::to_value)
-            .collect::<std::result::Result<Vec<_>, _>>()?,
-        runs: store.list_runs(&workspace, selected.as_deref(), None, 100, 0)?,
+        events: store.room_events(&workspace)?,
+        runs: store.room_history(&workspace, selected.as_deref())?,
+        history: store.room_history(&workspace, None)?,
         plugins: plugin::list(&store, &workspace, selected.as_deref())?,
         templates: to_values(store.list_agent_templates(&workspace)?)?,
+        usage: store.usage_summary(&workspace)?,
     })
 }
 
@@ -1131,27 +1175,30 @@ pub fn collaboration_invite(
     role: &str,
     name: &str,
     capability: &str,
+    model: Option<&str>,
     template_id: Option<&str>,
 ) -> Result<String> {
     let project = collaboration_project(project)?;
     let mut store = collaboration_store(dir)?;
     let workspace = store.ensure_workspace(&project, None)?;
-    if let Some(template_id) = template_id {
-        ensure!(
-            store
-                .list_agent_templates(&workspace)?
-                .iter()
-                .any(|template| template.id == template_id),
-            "Agent 模板不存在"
-        );
-    }
+    let template_model = if let Some(template_id) = template_id {
+        store
+            .list_agent_templates(&workspace)?
+            .into_iter()
+            .find(|template| template.id == template_id)
+            .ok_or_else(|| anyhow::anyhow!("Agent 模板不存在"))?
+            .model
+    } else {
+        None
+    };
+    let model = model.or(template_model.as_deref());
     let agent = if let Some(task_id) = task_id {
         store.create_task_agent(&workspace, task_id, role, name, capability, "user")?
     } else {
         store.create_agent(&workspace, role, name, capability, "user")?
     };
     if let Some(task_id) = task_id {
-        if template_id.is_some() {
+        if template_id.is_some() || model.is_some() {
             store.save_task_agent_profile(
                 &workspace,
                 task_id,
@@ -1159,6 +1206,7 @@ pub fn collaboration_invite(
                 role,
                 name,
                 capability,
+                model,
                 template_id,
                 "user",
             )?;
@@ -1175,12 +1223,20 @@ pub fn collaboration_save_agent_template(
     role: &str,
     name: &str,
     capability: &str,
+    model: Option<&str>,
 ) -> Result<String> {
     let project = collaboration_project(project)?;
     let mut store = collaboration_store(dir)?;
     let workspace = store.ensure_workspace(&project, None)?;
-    let template =
-        store.save_agent_template(&workspace, template_id, role, name, capability, "user")?;
+    let template = store.save_agent_template(
+        &workspace,
+        template_id,
+        role,
+        name,
+        capability,
+        model,
+        "user",
+    )?;
     store.checkpoint()?;
     Ok(template.id)
 }
@@ -1193,6 +1249,7 @@ pub fn collaboration_save_task_agent_profile(
     role: &str,
     name: &str,
     capability: &str,
+    model: Option<&str>,
     template_id: Option<&str>,
 ) -> Result<()> {
     let project = collaboration_project(project)?;
@@ -1205,6 +1262,7 @@ pub fn collaboration_save_task_agent_profile(
         role,
         name,
         capability,
+        model,
         template_id,
         "user",
     )?;
@@ -1277,6 +1335,11 @@ pub fn collaboration_start_run(
             .recommend_task_agent(&workspace_id, task_id)?
             .ok_or_else(|| anyhow::anyhow!("请先邀请至少一个 Agent"))?
     };
+    let agent_model = store
+        .list_task_agent_profiles(&workspace_id, task_id)?
+        .into_iter()
+        .find(|profile| profile.agent_id == agent.id)
+        .and_then(|profile| profile.model);
     let recent_messages = store
         .list_messages(&workspace_id, Some(task_id), 16, 0)?
         .into_iter()
@@ -1358,6 +1421,7 @@ pub fn collaboration_start_run(
         agent_name: agent.name,
         agent_role: agent.role,
         agent_capability: agent.capability,
+        model: agent_model,
         recent_messages,
     })
 }
@@ -1485,10 +1549,9 @@ pub fn collaboration_send_message(
     reply_to_id: Option<&str>,
     mentioned_agent_ids: &[String],
 ) -> Result<()> {
-    let content = content.trim();
     ensure!(
-        !content.is_empty() && content.len() <= 65_536,
-        "消息不能为空且最多 64 KiB"
+        !content.trim().is_empty() && content.len() <= protocol::MAX_CONTENT_BYTES,
+        "消息不能为空且最多 256 MiB"
     );
     let project = collaboration_project(project)?;
     let mut store = collaboration_store(dir)?;
@@ -1745,6 +1808,7 @@ fn collaboration_agent_run_keeps_task_scope_and_publishes_completion() -> Result
         "开发",
         "Parity Agent",
         "Rust UI implementation",
+        Some("gpt-5-codex"),
     )?;
     let agent_id = collaboration_invite(
         &home,
@@ -1753,6 +1817,7 @@ fn collaboration_agent_run_keeps_task_scope_and_publishes_completion() -> Result
         "开发",
         "Parity Agent",
         "Rust UI implementation",
+        None,
         Some(&template_id),
     )?;
     let second_agent_id = collaboration_invite(
@@ -1762,6 +1827,7 @@ fn collaboration_agent_run_keeps_task_scope_and_publishes_completion() -> Result
         "审查",
         "Parity Reviewer",
         "Review the Rust UI behavior",
+        None,
         Some(&template_id),
     )?;
     let mentioned_agent_ids = vec![agent_id.clone(), second_agent_id.clone()];
@@ -1775,6 +1841,7 @@ fn collaboration_agent_run_keeps_task_scope_and_publishes_completion() -> Result
     )?;
     let run = collaboration_start_run(&home, &project, &task_id, Some(&agent_id))?;
     assert_eq!(run.task_id, task_id);
+    assert_eq!(run.model.as_deref(), Some("gpt-5-codex"));
     assert_eq!(run.agent_id, agent_id);
     assert!(run.worktree_path.is_none());
     assert_eq!(run.agent_name, "Parity Agent");
@@ -1897,6 +1964,38 @@ fn collaboration_message_history_pages_back_without_gaps_or_duplicates() -> Resu
     assert_eq!(older[10]["content"], "message-00");
     Ok(())
 }
+
+#[test]
+fn collaboration_message_accepts_a_body_larger_than_64_mib() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let home = home.path().canonicalize()?;
+    let project = home.join("project");
+    std::fs::create_dir_all(&project)?;
+    let task_id = collaboration_create(
+        &home,
+        &project,
+        "Large message",
+        "Keep the full collaboration message available for rendering",
+        "exploration",
+        &[],
+        &[],
+        "normal",
+        false,
+        "shared_write",
+        false,
+    )?;
+    let content = format!("# header\n{}", "🙂table | value\n".repeat(4_000_000));
+    assert!(content.len() > 64 * 1024 * 1024);
+    collaboration_send_message(&home, &project, &task_id, &content, None, &[])?;
+    let snapshot = collaboration_snapshot(&home, &project, Some(&task_id))?;
+    assert_eq!(snapshot.messages.len(), 1);
+    assert_eq!(
+        snapshot.messages[0]["content"].as_str(),
+        Some(content.as_str())
+    );
+    Ok(())
+}
+
 #[test]
 fn history_filters_the_latest_database_by_exact_project() -> Result<()> {
     let home = tempfile::tempdir()?;

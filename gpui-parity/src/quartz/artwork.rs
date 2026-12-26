@@ -118,11 +118,6 @@ fn alerts_and_large_session_counts_reserve_their_actual_space() {
 
 /// Shared by the rasterized file row and the GPUI session rows and hit targets.
 pub const PROJECT_CHILD_INSET: f32 = 18.;
-pub const SIDEBAR_ARTWORK_TOP: f32 = 44.;
-
-pub const fn collaboration_navigation_top(compact: bool) -> f32 {
-    if compact { 107. } else { 127. }
-}
 
 #[derive(Clone, PartialEq)]
 pub struct ProjectRow {
@@ -133,6 +128,7 @@ pub struct ProjectRow {
     pub selected: bool,
     pub expanded: bool,
     pub files: bool,
+    pub room: bool,
 }
 #[derive(Clone, PartialEq)]
 pub enum Art {
@@ -147,7 +143,6 @@ pub enum Art {
         hint: bool,
         live_fields: bool,
         zoom: u16,
-        collaboration_active: bool,
     },
     Activity {
         running: usize,
@@ -446,7 +441,6 @@ pub(super) fn draw(ctx: &CGContext, art: Art, size: CGSize, modal: bool) {
             hint,
             live_fields,
             zoom,
-            collaboration_active,
         } => {
             fill(PANEL, 0., 0., w - 8., h);
             fill(BASE, w - 8., 0., 8., h);
@@ -463,7 +457,6 @@ pub(super) fn draw(ctx: &CGContext, art: Art, size: CGSize, modal: bool) {
                 zoom,
                 modal,
                 live_fields,
-                collaboration_active,
             );
             ctx.restore();
         }
@@ -486,6 +479,7 @@ pub(super) fn draw(ctx: &CGContext, art: Art, size: CGSize, modal: bool) {
                 row.selected,
                 row.expanded,
                 row.files,
+                row.room,
                 row.alert_width as f64 + if row.pinned { 14. } else { 0. },
                 zoom,
             );

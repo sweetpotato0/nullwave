@@ -2,9 +2,7 @@
 //! polled between reads, so cancellation and stdout/stderr keep flowing.
 use super::*;
 use std::sync::LazyLock;
-use workbench_core::collaboration::{
-    plugin, protocol::MAX_STRING_BYTES, store::CollaborationStore,
-};
+use workbench_core::collaboration::{plugin, protocol, store::CollaborationStore};
 
 static TOOLS: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("collaboration.json")).expect("invalid embedded tool schemas")
@@ -44,14 +42,23 @@ fn validated_args(tool: &str, args: &Value) -> Result<Value> {
         .find(|s| s["name"] == tool)
         .context("未知协作工具")?["inputSchema"];
     let args = if let Some(encoded) = args.as_str() {
-        ensure!(encoded.len() <= MAX_STRING_BYTES, "工具参数过大");
+        ensure!(encoded.len() <= protocol::MAX_CONTENT_BYTES, "工具参数过大");
         serde_json::from_str(encoded)?
     } else {
         args.clone()
     };
     let object = args.as_object().context("工具参数必须是对象")?;
     ensure!(
-        args.to_string().len() <= MAX_STRING_BYTES - 1024,
+        protocol::validate_payload(
+            &args,
+            matches!(
+                tool,
+                "send_collaboration_message"
+                    | "respond_collaboration_message"
+                    | "submit_collaboration_artifact"
+                    | "revise_collaboration_artifact"
+            )
+        ),
         "工具参数过大"
     );
     for key in schema["required"]
@@ -70,7 +77,8 @@ fn validated_args(tool: &str, args: &Value) -> Result<Value> {
                     && s.len()
                         <= field["maxLength"]
                             .as_u64()
-                            .unwrap_or(MAX_STRING_BYTES as u64) as usize
+                            .unwrap_or(protocol::MAX_STRING_BYTES as u64)
+                            as usize
             }),
             Some("array") => value.as_array().is_some_and(|a| {
                 a.len() <= field["maxItems"].as_u64().unwrap_or(256) as usize

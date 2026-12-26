@@ -9,6 +9,7 @@ pub mod artifact;
 pub mod budget;
 pub mod evaluation;
 pub mod event_log;
+pub mod lifecycle;
 pub mod memory;
 pub mod model;
 pub mod plugin;

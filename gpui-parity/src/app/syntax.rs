@@ -10,6 +10,9 @@ static LANGUAGES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_ne
 const MAX_LINE: usize = 8192;
 const MAX_SPANS: usize = 65536;
 pub(super) const MAX_INPUT: usize = 256 * 1024;
+pub(super) const MAX_DIFF_INPUT: usize = 8 * 1024;
+const MAX_DIFF_LINE: usize = 512;
+const MAX_DIFF_LINES: usize = 128;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -20,7 +23,7 @@ pub enum Role {
     Number,
     Meta,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Span {
     pub range: Range<usize>,
     pub role: Role,
@@ -67,22 +70,160 @@ fn classify(scope: Scope) -> Option<Role> {
     }
 }
 
-pub fn source(path: &Path, text: &str, cancelled: &dyn Fn() -> bool) -> Vec<Span> {
+fn token(path: &Path) -> String {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let token = match name.as_str() {
-        ".gitconfig" | ".editorconfig" | ".env" => "ini",
-        ".bashrc" | ".bash_profile" | ".zshrc" | ".profile" => "sh",
-        "gemfile" | "rakefile" | "podfile" => "rb",
-        "makefile" | "gnumakefile" | "bsdmakefile" => "make",
-        _ => name.rsplit('.').next().unwrap_or_default(),
-    };
+    match name.as_str() {
+        ".gitconfig" | ".editorconfig" | ".env" => "ini".into(),
+        ".bashrc" | ".bash_profile" | ".zshrc" | ".profile" => "sh".into(),
+        "gemfile" | "rakefile" | "podfile" => "rb".into(),
+        "makefile" | "gnumakefile" | "bsdmakefile" => "make".into(),
+        _ => name.rsplit('.').next().unwrap_or_default().to_owned(),
+    }
+}
+
+pub fn source(path: &Path, text: &str, cancelled: &dyn Fn() -> bool) -> Vec<Span> {
+    source_at(path, text, 0, cancelled)
+}
+
+pub fn source_at(
+    path: &Path,
+    text: &str,
+    offset: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<Span> {
+    let token = token(path);
     let mut spans = vec![];
-    append(&mut spans, text, token, 0, cancelled);
+    append(&mut spans, text, &token, offset, cancelled);
     spans
+}
+
+/// Highlight source code inside a unified diff. Added and context lines use
+/// the post-change parser, while removed lines use a separate pre-change parser.
+pub fn diff_source(
+    path: &Path,
+    text: &str,
+    offset: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<Span> {
+    if text.len() > MAX_DIFF_INPUT || cancelled() {
+        return Vec::new();
+    }
+    let token = token(path);
+    let token = match token.as_str() {
+        "py3" | "python3" => "py",
+        "shell" | "bash" | "zsh" => "sh",
+        "mjs" | "cjs" => "js",
+        "mts" | "cts" => "ts",
+        "ndjson" | "jsonl" | "geojson" => "json",
+        "mdown" => "md",
+        value => value,
+    };
+    let Some(grammar) = LANGUAGES.find_syntax_by_token(token) else {
+        return Vec::new();
+    };
+    let mut before = ParseState::new(grammar);
+    let mut after = ParseState::new(grammar);
+    let mut before_stack = ScopeStack::new();
+    let mut after_stack = ScopeStack::new();
+    let mut before_roles = HashMap::new();
+    let mut after_roles = HashMap::new();
+    let mut spans = Vec::new();
+    let mut absolute = offset;
+    let mut has_patch_lines = false;
+    let mut line_count = 0;
+
+    for line in text.split_inclusive('\n') {
+        if cancelled() {
+            break;
+        }
+        line_count += 1;
+        if line_count > MAX_DIFF_LINES {
+            has_patch_lines = true;
+            break;
+        }
+        if line.len() > MAX_DIFF_LINE {
+            has_patch_lines |= matches!(line.as_bytes().first(), Some(b'+' | b'-' | b' '));
+            break;
+        }
+        if line.starts_with("@@") {
+            before = ParseState::new(grammar);
+            after = ParseState::new(grammar);
+            before_stack = ScopeStack::new();
+            after_stack = ScopeStack::new();
+            before_roles.clear();
+            after_roles.clear();
+            has_patch_lines = true;
+            absolute += line.len();
+            continue;
+        }
+        if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("diff ") {
+            has_patch_lines = true;
+            absolute += line.len();
+            continue;
+        }
+
+        let Some((marker, code)) = line.split_at_checked(1) else {
+            absolute += line.len();
+            continue;
+        };
+        let code_offset = absolute + 1;
+        match marker {
+            " " => {
+                has_patch_lines = true;
+                let mut ignored = Vec::new();
+                append_line(
+                    &mut before,
+                    &mut before_stack,
+                    &mut before_roles,
+                    &mut ignored,
+                    code,
+                    code_offset,
+                );
+                append_line(
+                    &mut after,
+                    &mut after_stack,
+                    &mut after_roles,
+                    &mut spans,
+                    code,
+                    code_offset,
+                );
+            }
+            "+" => {
+                has_patch_lines = true;
+                append_line(
+                    &mut after,
+                    &mut after_stack,
+                    &mut after_roles,
+                    &mut spans,
+                    code,
+                    code_offset,
+                );
+            }
+            "-" => {
+                has_patch_lines = true;
+                append_line(
+                    &mut before,
+                    &mut before_stack,
+                    &mut before_roles,
+                    &mut spans,
+                    code,
+                    code_offset,
+                );
+            }
+            _ => {}
+        }
+        absolute += line.len();
+    }
+
+    if has_patch_lines {
+        spans
+    } else {
+        source_at(path, text, offset, cancelled)
+    }
 }
 
 pub fn append(
@@ -109,10 +250,10 @@ pub fn append(
         "mdown" => "md",
         s => s,
     };
-    let Some(syntax) = LANGUAGES.find_syntax_by_token(token) else {
+    let Some(grammar) = LANGUAGES.find_syntax_by_token(token) else {
         return;
     };
-    let mut state = ParseState::new(syntax);
+    let mut state = ParseState::new(grammar);
     let mut stack = ScopeStack::new();
     let mut roles = HashMap::new();
     let mut start = offset;
@@ -120,34 +261,51 @@ pub fn append(
         if cancelled() || line.len() > MAX_LINE {
             break;
         }
-        let Ok(ops) = state.parse_line(line, &LANGUAGES) else {
+        if !append_line(&mut state, &mut stack, &mut roles, spans, line, start) {
             break;
-        };
-        for (range, op) in ScopeRangeIterator::new(&ops, line) {
-            if stack.apply(op).is_err() || stack.len() > 128 || spans.len() >= MAX_SPANS {
-                return;
-            }
-            if range.is_empty() {
-                continue;
-            }
-            let role = stack
-                .as_slice()
-                .iter()
-                .rev()
-                .find_map(|s| *roles.entry(*s).or_insert_with(|| classify(*s)));
-            let Some(role) = role else { continue };
-            let range = start + range.start..start + range.end;
-            if let Some(last) = spans.last_mut()
-                && last.range.end == range.start
-                && last.role == role
-            {
-                last.range.end = range.end;
-            } else {
-                spans.push(Span { range, role });
-            }
         }
         start += line.len();
     }
+}
+
+fn append_line(
+    state: &mut ParseState,
+    stack: &mut ScopeStack,
+    roles: &mut HashMap<Scope, Option<Role>>,
+    spans: &mut Vec<Span>,
+    line: &str,
+    offset: usize,
+) -> bool {
+    if line.len() > MAX_LINE || spans.len() >= MAX_SPANS {
+        return false;
+    }
+    let Ok(ops) = state.parse_line(line, &LANGUAGES) else {
+        return false;
+    };
+    for (range, op) in ScopeRangeIterator::new(&ops, line) {
+        if stack.apply(op).is_err() || stack.len() > 128 || spans.len() >= MAX_SPANS {
+            return false;
+        }
+        if range.is_empty() {
+            continue;
+        }
+        let role = stack
+            .as_slice()
+            .iter()
+            .rev()
+            .find_map(|scope| *roles.entry(*scope).or_insert_with(|| classify(*scope)));
+        let Some(role) = role else { continue };
+        let range = offset + range.start..offset + range.end;
+        if let Some(last) = spans.last_mut()
+            && last.range.end == range.start
+            && last.role == role
+        {
+            last.range.end = range.end;
+        } else {
+            spans.push(Span { range, role });
+        }
+    }
+    true
 }
 
 pub fn within(
@@ -192,5 +350,45 @@ mod tests {
         assert!(source(path, code, &|| true).is_empty());
         assert!(source(path, &code.repeat(MAX_INPUT / code.len() + 1), &|| false).is_empty());
         assert!(source(path, &"a".repeat(MAX_LINE + 1), &|| false).is_empty());
+    }
+
+    #[test]
+    fn unified_diff_highlights_added_removed_and_context_code() {
+        let diff = "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,2 @@\n pub fn old() {\n-    let value = 1;\n+    let value = \"new\";\n";
+        let spans = diff_source(Path::new("src/main.rs"), diff, 23, &|| false);
+        let at = |needle: &str| {
+            let index = diff.find(needle).unwrap() + 23;
+            spans
+                .iter()
+                .find(|span| span.range.contains(&index))
+                .map(|span| span.role)
+        };
+        assert_eq!(at("fn "), Some(Role::Keyword));
+        assert_eq!(at("let "), Some(Role::Keyword));
+        assert_eq!(at("new"), Some(Role::String));
+        assert!(spans.iter().all(|span| span.range.end <= diff.len() + 23));
+    }
+
+    #[test]
+    fn diff_source_accepts_plain_file_contents_and_offsets() {
+        let text = "pub fn ready() -> bool { true }\n";
+        let spans = diff_source(Path::new("main.rs"), text, 41, &|| false);
+        let index = text.find("fn ").unwrap() + 41;
+        assert!(spans.iter().any(|span| span.range.contains(&index)));
+    }
+
+    #[test]
+    fn diff_highlighting_skips_oversized_payloads_and_lines() {
+        let oversized = format!(
+            "--- a/src/main.rs\n+++ b/src/main.rs\n{}",
+            "+x\n".repeat(MAX_DIFF_INPUT / 2)
+        );
+        assert!(diff_source(Path::new("main.rs"), &oversized, 0, &|| false).is_empty());
+
+        let long_line = format!(
+            "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n+{}\n",
+            "x".repeat(MAX_DIFF_LINE),
+        );
+        assert!(diff_source(Path::new("main.rs"), &long_line, 0, &|| false).is_empty());
     }
 }

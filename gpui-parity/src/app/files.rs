@@ -381,13 +381,14 @@ impl Document {
                 if counts.hunks == 1 { "" } else { "s" }
             )
         });
+        let syntax = if diff {
+            syntax::diff_source(&path, &text, 0, cancelled)
+        } else {
+            syntax::source(&path, &text, cancelled)
+        };
         Self {
             image: None,
-            syntax: if diff {
-                vec![]
-            } else {
-                syntax::source(&path, &text, cancelled)
-            },
+            syntax,
             diff_label,
             reading,
             path,

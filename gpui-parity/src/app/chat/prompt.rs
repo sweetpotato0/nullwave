@@ -71,10 +71,7 @@ impl Submission {
             !self.text.trim().is_empty() || !self.images.is_empty(),
             "消息不能为空"
         );
-        ensure!(
-            self.text.len() <= 65536 && self.skills.len() <= 32,
-            "消息超过 64 KiB 或技能过多"
-        );
+        ensure!(self.skills.len() <= 32, "每条消息最多 32 个技能");
         ensure!(
             self.images.len() <= 8
                 && self.images.iter().map(|i| i.bytes.len()).sum::<usize>() <= IMAGE_BYTES,

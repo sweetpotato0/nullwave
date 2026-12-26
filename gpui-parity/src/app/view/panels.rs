@@ -1,5 +1,9 @@
+mod workspace;
 use super::preferences::{caption, heading, picker_label, switch};
 use super::*;
+
+const ROOM_META_SIZE: f32 = 13.;
+const ROOM_TINY_SIZE: f32 = 12.;
 
 use crate::quartz::dial::{self, selection};
 fn wheel_position(w: f32, h: f32, point: Option<(f32, f32)>) -> (f32, f32) {
@@ -15,17 +19,6 @@ fn wheel_position(w: f32, h: f32, point: Option<(f32, f32)>) -> (f32, f32) {
         (y - 155.).clamp(10., h - 354.)
     };
     (left, top)
-}
-fn entry(name: impl Into<gpui::SharedString>, info: impl Into<gpui::SharedString>) -> Div {
-    col()
-        .flex_none()
-        .w_full()
-        .p(px(10.))
-        .gap(px(4.))
-        .rounded(px(6.))
-        .bg(rgb(theme_raised()))
-        .child(label(name, 13., theme_text()).font_weight(Weight::MEDIUM))
-        .child(label(info, 11., theme_muted()))
 }
 fn input_box(
     app: &NullwaveApp,
@@ -152,10 +145,7 @@ fn collaboration_message_type(value: String) -> String {
     .into()
 }
 fn collaboration_message_time(value: String) -> String {
-    value
-        .split_once('T')
-        .map(|(_, time)| time.chars().take(5).collect())
-        .unwrap_or(value)
+    room::local_date(&value, true)
 }
 impl NullwaveApp {
     pub(super) fn choose_data_directory(&mut self, cx: &mut Context<Self>) {
@@ -1985,1800 +1975,6 @@ impl NullwaveApp {
             )
             .child(list)
     }
-    fn room_page(&mut self, width: f32, window: &mut Window, cx: &Context<Self>) -> Div {
-        let discussion = self.room_section == RoomSection::Discussion;
-        if discussion && let Some(previous) = self.room_prepend_height.take() {
-            let handle = self.room_scroll.clone();
-            cx.on_next_frame(window, move |_, _, cx| {
-                let mut offset = handle.offset();
-                offset.y -= handle.max_offset().y - previous;
-                handle.set_offset(offset);
-                cx.notify();
-            });
-        }
-        // SwiftUI uses fixed columns and two half-point dividers. Preserve
-        // the minimum width of the channel header at compact window sizes.
-        let left_width = 230.5;
-        let right_width = 286.5;
-        let compact = width < left_width + right_width + 88.;
-        let min_width = left_width
-            + right_width
-            + if self.room_task_id.is_some() || !discussion {
-                270.
-            } else {
-                88.
-            };
-        let inbox = self
-            .collaboration_snapshot
-            .as_ref()
-            .map_or(0, |s| s.approvals.len());
-        let has_agents = self
-            .collaboration_snapshot
-            .as_ref()
-            .is_some_and(|s| !s.agents.is_empty());
-        let symbols = [
-            "square.stack.3d.up",
-            "person.3",
-            "doc.richtext",
-            "brain",
-            "clock.arrow.circlepath",
-            "shippingbox",
-        ];
-        let text = |value: &serde_json::Value, key: &str, fallback: &str| {
-            value[key].as_str().unwrap_or(fallback).to_owned()
-        };
-        let sections = [
-            (RoomSection::Tasks, "任务"),
-            (RoomSection::Agents, "Agent"),
-            (RoomSection::Artifacts, "产物"),
-            (RoomSection::Memory, "记忆"),
-            (RoomSection::Timeline, "时间线"),
-            (RoomSection::Capabilities, "能力包"),
-        ];
-        let mut left = col().w_full().flex_none().gap(px(12.)).p(px(17.)).child(
-            row()
-                .gap(px(7.))
-                .h(px(14.))
-                .child(self.symbol("number", 11, theme_muted(), 14., window))
-                .child(label("频道", 11., theme_muted()).font_weight(Weight::SEMIBOLD))
-                .child(div().flex_1())
-                .child(
-                    action(
-                        "room-new-channel",
-                        "新建协作任务频道",
-                        cx,
-                        |app, _, cx| app.act(Action::RoomNew, cx),
-                    )
-                    .child(self.symbol("plus", 11, theme_muted(), 14., window)),
-                ),
-        );
-        if self.collaboration.is_empty() {
-            left = left.child(label("还没有任务频道", 10., theme_muted()).py(px(5.)));
-        }
-        for (index, task) in self.collaboration.iter().enumerate().rev() {
-            let selected = self.room_task_id.as_deref() == Some(task.id.as_str())
-                || (self.room_task_id.is_none() && index + 1 == self.collaboration.len());
-            left = left.child(
-                action(
-                    ("room-task", index),
-                    task.title.clone(),
-                    cx,
-                    move |app, _, cx| {
-                        app.room_section = RoomSection::Discussion;
-                        app.room_select(index, cx);
-                    },
-                )
-                .justify_start()
-                .gap(px(7.))
-                .h(px(30.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .when(selected, |d| d.bg(rgba((theme_accent() << 8) | 0x1f)))
-                .child(label(
-                    if selected { "●" } else { "○" },
-                    10.,
-                    if selected {
-                        theme_accent()
-                    } else {
-                        theme_muted()
-                    },
-                ))
-                .child(label(
-                    task.title.clone(),
-                    10.,
-                    if selected {
-                        theme_text()
-                    } else {
-                        theme_muted()
-                    },
-                )),
-            );
-        }
-        if self.room_loading_more_tasks {
-            left = left.child(
-                label("正在加载频道…", 9., theme_muted())
-                    .px(px(9.))
-                    .py(px(5.)),
-            );
-        } else if self.room_has_more_tasks {
-            left = left.child(
-                action(
-                    "room-load-more-tasks",
-                    "加载更多频道",
-                    cx,
-                    |app, _, cx| app.act(Action::RoomLoadMoreTasks, cx),
-                )
-                .justify_start()
-                .h(px(26.))
-                .px(px(9.))
-                .child(label("加载更多频道", 9., theme_accent())),
-            );
-        }
-        left = left
-            .child(div().h(px(1.)).w_full().bg(rgb(theme_edge())))
-            .child(label("工作台", 11., theme_muted()).font_weight(Weight::SEMIBOLD));
-        for (index, (section, title)) in sections.into_iter().enumerate() {
-            let selected = self.room_section == section;
-            left = left.child(
-                action(("room-section", index), title, cx, move |app, _, cx| {
-                    app.room_section = section;
-                    cx.notify();
-                })
-                .justify_start()
-                .h(px(30.))
-                .px(px(9.))
-                .rounded(px(7.))
-                .when(selected, |d| d.bg(rgba((theme_accent() << 8) | 0x1f)))
-                .gap(px(8.))
-                .child(self.symbol(
-                    symbols[index],
-                    11,
-                    if selected {
-                        theme_accent()
-                    } else {
-                        theme_text()
-                    },
-                    14.,
-                    window,
-                ))
-                .child(label(
-                    title,
-                    11.,
-                    if selected {
-                        theme_accent()
-                    } else {
-                        theme_text()
-                    },
-                )),
-            );
-        }
-        let left = col()
-            .h_full()
-            .w(px(left_width))
-            .flex_none()
-            .border_r_1()
-            .border_color(rgb(theme_edge()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .id("room-channels")
-                    .overflow_y_scroll()
-                    .child(left),
-            )
-            .child(
-                row()
-                    .flex_none()
-                    .h(px(40.))
-                    .gap(px(7.))
-                    .px(px(17.))
-                    .border_t_1()
-                    .border_color(rgb(theme_edge()))
-                    .child(self.symbol("tray.full", 10, AMBER, 14., window))
-                    .child(label("待处理", 10., theme_muted()))
-                    .child(div().flex_1())
-                    .child(
-                        label(inbox.to_string(), 10., theme_text())
-                            .font_family(MONO)
-                            .font_weight(Weight::SEMIBOLD),
-                    ),
-            );
-        let project_name = self
-            .project()
-            .map(|project| project.name.clone())
-            .unwrap_or_else(|| "未选择项目".into());
-        let header = row()
-            .w_full()
-            .h(px(64.5))
-            .flex_none()
-            .items_center()
-            .gap(px(13.))
-            .px(px(18.))
-            .border_b_1()
-            .border_color(rgba((theme_edge() << 8) | 184))
-            .child(
-                div()
-                    .w(px(35.))
-                    .h(px(35.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(10.))
-                    .bg(rgba((theme_accent() << 8) | 0x29))
-                    .child(self.symbol(
-                        "point.3.connected.trianglepath.dotted",
-                        14,
-                        theme_accent(),
-                        22.,
-                        window,
-                    )),
-            )
-            .child(
-                col()
-                    .gap(px(3.))
-                    .child(label("任务协作室", 18., theme_text()).font_weight(Weight::SEMIBOLD))
-                    .child(label(project_name, 10., theme_muted()).font_family(MONO)),
-            )
-            .child(div().flex_1())
-            .when(has_agents, |d| {
-                d.child(
-                    action("room-run-agent-menu", "启动 Agent", cx, |a, _, cx| {
-                        a.act(Action::RoomToggleAgentMenu, cx)
-                    })
-                    .h(px(24.))
-                    .px(px(9.))
-                    .rounded(px(6.))
-                    .bg(theme_highlight(45))
-                    .child(label("▶  启动 Agent", 11., theme_text())),
-                )
-            })
-            .child(
-                action(
-                    "room-invite",
-                    "从角色模板添加 Agent",
-                    cx,
-                    |a, _, cx| a.act(Action::RoomInvite, cx),
-                )
-                .flex_none()
-                .w(px(46.))
-                .h(px(30.))
-                .rounded(px(6.))
-                .bg(theme_highlight(49))
-                .child(self.symbol("plus", 11, theme_text(), 16., window)),
-            )
-            .child(
-                action("room-create-header", "新建任务", cx, |a, _, cx| {
-                    a.act(Action::RoomNew, cx)
-                })
-                .flex_none()
-                .h(px(21.))
-                .px(px(10.))
-                .gap(px(7.))
-                .rounded(px(5.))
-                .bg(theme_highlight(49))
-                .child(self.symbol("plus", 11, theme_text(), 13., window))
-                .child(label("新建任务", 11., theme_text()).font_weight(Weight::MEDIUM)),
-            );
-        let mut center = col().w_full().flex_none().gap(px(10.)).p(px(18.));
-        let hash = self.symbol("number", 14, theme_muted(), 17., window);
-        let empty_icon = self.symbol(
-            if self.room_task_id.is_some() {
-                "bubble.left.and.bubble.right"
-            } else {
-                "number"
-            },
-            25,
-            theme_accent(),
-            31.,
-            window,
-        );
-        let snapshot = self.collaboration_snapshot.as_ref();
-        let task = snapshot.and_then(|s| {
-            s.tasks
-                .iter()
-                .find(|t| Some(t.id.as_str()) == self.room_task_id.as_deref())
-        });
-        let mut discussion_composer = None;
-        let mut channel_header = None;
-        match self.room_section {
-            RoomSection::Tasks => {
-                center = center.child(entry(
-                    "动态任务图",
-                    format!("任务 {}  ·  状态按项目隔离", self.collaboration.len()),
-                ));
-                for (index, task) in self.collaboration.iter().enumerate() {
-                    let status = task.status.clone();
-                    let tint = if status == "completed" {
-                        0x6ee7b7
-                    } else if status == "failed" {
-                        0xf87171
-                    } else {
-                        theme_accent()
-                    };
-                    let card = col()
-                        .gap(px(5.))
-                        .p(px(12.))
-                        .rounded(px(10.))
-                        .bg(rgb(theme_panel()))
-                        .border_1()
-                        .border_color(rgba((theme_edge() << 8) | 184))
-                        .child(
-                            row()
-                                .child(
-                                    label(task.title.clone(), 13., theme_text())
-                                        .font_weight(Weight::SEMIBOLD)
-                                        .flex_1(),
-                                )
-                                .child(label(status.clone(), 10., tint)),
-                        )
-                        .child(label(task.objective.clone(), 10., theme_muted()));
-                    let mut controls = row().gap(px(6.));
-                    if status == "planning" {
-                        controls = controls.child(
-                            action(
-                                ("room-start-page", index),
-                                "启动 Agent",
-                                cx,
-                                move |app, _, cx| app.act(Action::RoomStartTask(index), cx),
-                            )
-                            .px(px(7.))
-                            .child(label("开始", 10., theme_accent())),
-                        );
-                    }
-                    if matches!(
-                        status.as_str(),
-                        "planning" | "collaborating" | "waiting_user" | "blocked" | "converging"
-                    ) {
-                        controls = controls.child(
-                            action(
-                                ("room-pause-page", index),
-                                "暂停任务",
-                                cx,
-                                move |app, _, cx| {
-                                    app.act(
-                                        Action::RoomTransition(index, RoomTransition::Pause),
-                                        cx,
-                                    )
-                                },
-                            )
-                            .px(px(6.))
-                            .child(label("暂停", 10., theme_muted())),
-                        );
-                    }
-                    if matches!(status.as_str(), "paused" | "failed") {
-                        controls = controls.child(
-                            action(
-                                ("room-resume-page", index),
-                                "恢复任务",
-                                cx,
-                                move |app, _, cx| {
-                                    app.act(
-                                        Action::RoomTransition(index, RoomTransition::Resume),
-                                        cx,
-                                    )
-                                },
-                            )
-                            .px(px(6.))
-                            .child(label("恢复", 10., theme_accent())),
-                        );
-                    }
-                    if !matches!(status.as_str(), "completed" | "cancelled") {
-                        controls = controls.child(
-                            action(
-                                ("room-cancel-page", index),
-                                "取消任务",
-                                cx,
-                                move |app, _, cx| {
-                                    app.act(
-                                        Action::RoomTransition(index, RoomTransition::Cancel),
-                                        cx,
-                                    )
-                                },
-                            )
-                            .px(px(6.))
-                            .child(label("取消", 10., 0xf87171)),
-                        );
-                    }
-                    center = center.child(card.child(controls));
-                }
-            }
-            RoomSection::Discussion => {
-                let title = task.map_or("选择一个协作任务", |t| t.title.as_str());
-                let status = task.map(|t| match t.status.to_string().as_str() {
-                    "planning" => "待规划",
-                    "collaborating" => "协作中",
-                    "waiting_user" => "等待用户",
-                    "blocked" => "被阻塞",
-                    "converging" => "收敛中",
-                    "completed" => "已完成",
-                    "paused" => "已暂停",
-                    "failed" => "失败",
-                    _ => "已取消",
-                });
-                let detail = task.map_or_else(
-                    || "在项目频道里讨论目标，@Agent 参与工作".to_owned(),
-                    |t| {
-                        format!(
-                            "{} · {} · {}",
-                            status.unwrap_or_default(),
-                            if t.kind.to_string() == "formal" {
-                                "正式任务"
-                            } else {
-                                "探索任务"
-                            },
-                            if t.objective.is_empty() {
-                                "暂无任务说明"
-                            } else {
-                                &t.objective
-                            }
-                        )
-                    },
-                );
-                channel_header = Some(
-                    row()
-                        .flex_none()
-                        .w_full()
-                        .h(px(62.5))
-                        .gap(px(10.))
-                        .px(px(22.))
-                        .border_b_1()
-                        .border_color(rgb(theme_edge()))
-                        .child(hash)
-                        .when(!compact, |d| {
-                            d.child(
-                                col()
-                                    .flex_1()
-                                    .gap(px(3.))
-                                    .child(
-                                        label(title.to_owned(), 14., theme_text())
-                                            .font_weight(Weight::SEMIBOLD),
-                                    )
-                                    .child(label(detail, 10., theme_muted())),
-                            )
-                        })
-                        .when_some(status, |d, s| {
-                            d.child(
-                                label(s, 9., theme_accent())
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .rounded_full()
-                                    .bg(rgba((theme_accent() << 8) | 26)),
-                            )
-                        }),
-                );
-                center = col().w_full().gap(px(3.)).px(px(22.)).py(px(12.));
-                if self.room_loading_more_messages {
-                    center = center.child(
-                        label("正在加载更早的消息…", 10., theme_muted())
-                            .w_full()
-                            .text_center()
-                            .py(px(8.)),
-                    );
-                } else if self.room_has_more_messages {
-                    center = center.child(
-                        action(
-                            "room-load-earlier-messages",
-                            "加载更早的消息",
-                            cx,
-                            |app, _, cx| app.act(Action::RoomLoadEarlier, cx),
-                        )
-                        .w_full()
-                        .justify_center()
-                        .py(px(9.))
-                        .child(label(
-                            "加载更早的消息",
-                            10.,
-                            theme_accent(),
-                        )),
-                    );
-                }
-                if self.room_task_id.is_none() {
-                    center = col().w_full().h_full().justify_center().items_center().gap(px(9.)).child(empty_icon)
-                        .child(div().max_w_full().text_size(px(14.)).line_height(px(17.)).font_weight(Weight::SEMIBOLD).child("先创建一个协作任务频道"))
-                        .child(div().max_w_full().text_size(px(11.)).line_height(px(14.)).text_color(rgb(theme_muted())).child("每个任务有自己的消息时间线，Agent 的工作会话可以从消息中打开。"));
-                } else if let Some(messages) = snapshot.map(|s| &s.messages) {
-                    if messages.is_empty() {
-                        center = center.child(
-                            col()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(8.))
-                                .min_h(px(260.))
-                                .child(empty_icon)
-                                .child(
-                                    label(format!("这是 #{title} 的开始"), 14., theme_text())
-                                        .font_weight(Weight::SEMIBOLD),
-                                )
-                                .child(label(
-                                    "发消息、引用回复，或 @ 一位 Agent 让他加入协作。",
-                                    11.,
-                                    theme_muted(),
-                                )),
-                        );
-                    }
-                    let by_id = messages
-                        .iter()
-                        .filter_map(|m| Some((m["id"].as_str()?, m)))
-                        .collect::<std::collections::HashMap<_, _>>();
-                    for (index, value) in messages.iter().enumerate().rev() {
-                        let sender_id = text(value, "senderId", "system");
-                        let agent = snapshot.and_then(|snapshot| {
-                            snapshot
-                                .agents
-                                .iter()
-                                .find(|agent| agent["id"].as_str() == Some(sender_id.as_str()))
-                        });
-                        let sender_name = if sender_id == "user" {
-                            "你".to_owned()
-                        } else if sender_id == "system" {
-                            "系统".to_owned()
-                        } else {
-                            agent.map_or(sender_id.clone(), |agent| text(agent, "name", "Agent"))
-                        };
-                        let sender_role = agent.map(|agent| text(agent, "role", ""));
-                        let recipient_id = text(value, "recipientId", "");
-                        let recipient = snapshot
-                            .and_then(|snapshot| {
-                                snapshot.agents.iter().find(|agent| {
-                                    agent["id"].as_str() == Some(recipient_id.as_str())
-                                })
-                            })
-                            .map_or(recipient_id, |agent| text(agent, "name", "Agent"));
-                        let expected_action = text(value, "expectedAction", "");
-                        let reply_to = text(value, "replyToId", "");
-                        let parent = by_id.get(reply_to.as_str()).copied();
-                        let thread_id = value["sessionThreadId"].as_str().map(str::to_owned);
-                        let mut body = col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(5.))
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(px(7.))
-                                    .child(
-                                        label(sender_name.clone(), 11., theme_text())
-                                            .font_weight(Weight::SEMIBOLD),
-                                    )
-                                    .when_some(
-                                        sender_role.filter(|role| !role.is_empty()),
-                                        |d, role| d.child(label(role, 9., theme_muted())),
-                                    )
-                                    .child(
-                                        label(
-                                            collaboration_message_type(text(
-                                                value,
-                                                "messageType",
-                                                "progress",
-                                            )),
-                                            8.,
-                                            theme_accent(),
-                                        )
-                                        .px(px(5.))
-                                        .py(px(2.))
-                                        .rounded_full()
-                                        .bg(rgba((theme_accent() << 8) | 0x1a)),
-                                    )
-                                    .child(label(
-                                        collaboration_message_time(text(value, "createdAt", "")),
-                                        9.,
-                                        theme_muted(),
-                                    ))
-                                    .when(!recipient.is_empty(), |d| {
-                                        d.child(label(format!("发给 {recipient}"), 8., AMBER))
-                                    })
-                                    .child(div().flex_1())
-                                    .when(!thread_id.is_none(), |d| {
-                                        d.child(
-                                            action(
-                                                ("room-message-open-session", index),
-                                                "打开关联的 Agent 工作会话",
-                                                cx,
-                                                move |app, _, cx| {
-                                                    app.act(Action::RoomOpenSession(index), cx)
-                                                },
-                                            )
-                                            .child(label("↗", 11., theme_accent())),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
-                                    .child(text(value, "content", "")),
-                            );
-                        if let Some(parent) = parent {
-                            body = body.child(
-                                col()
-                                    .w_full()
-                                    .gap(px(2.))
-                                    .px(px(7.))
-                                    .py(px(5.))
-                                    .rounded(px(5.))
-                                    .bg(rgb(theme_raised()))
-                                    .child(label(
-                                        format!("回复 {}", text(parent, "senderId", "你")),
-                                        9.,
-                                        theme_accent(),
-                                    ))
-                                    .child(label(text(parent, "content", ""), 9., theme_muted())),
-                            );
-                        }
-                        let mentioned = value["mentionedAgentIds"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(serde_json::Value::as_str)
-                            .filter_map(|agent_id| {
-                                snapshot
-                                    .and_then(|snapshot| {
-                                        snapshot
-                                            .agents
-                                            .iter()
-                                            .find(|agent| agent["id"].as_str() == Some(agent_id))
-                                    })
-                                    .map(|agent| text(agent, "name", "Agent"))
-                            })
-                            .collect::<Vec<_>>();
-                        if !mentioned.is_empty() {
-                            body = body.child(label(
-                                mentioned
-                                    .iter()
-                                    .map(|name| format!("@{name}"))
-                                    .collect::<Vec<_>>()
-                                    .join("  "),
-                                9.,
-                                theme_accent(),
-                            ));
-                        }
-                        if !expected_action.is_empty() {
-                            body = body.child(label(format!("↳ {expected_action}"), 9., AMBER));
-                        }
-                        let mut actions = row().gap(px(12.));
-                        actions = actions.child(
-                            action(
-                                ("room-message-reply", index),
-                                "引用回复",
-                                cx,
-                                move |app, _, cx| app.act(Action::RoomReply(index), cx),
-                            )
-                            .child(label(
-                                "↩ 引用回复",
-                                9.,
-                                theme_muted(),
-                            )),
-                        );
-                        if thread_id.is_some() {
-                            actions = actions.child(
-                                action(
-                                    ("room-message-open-session-link", index),
-                                    format!("打开 {sender_name} 的工作会话"),
-                                    cx,
-                                    move |app, _, cx| app.act(Action::RoomOpenSession(index), cx),
-                                )
-                                .child(label(
-                                    "↗ 打开工作会话",
-                                    9.,
-                                    theme_accent(),
-                                )),
-                            );
-                        }
-                        body = body.child(actions);
-                        let avatar_color = if sender_id == "user" {
-                            0x6ee7b7
-                        } else {
-                            theme_accent()
-                        };
-                        let message = row()
-                            .flex_none()
-                            .w_full()
-                            .items_start()
-                            .gap(px(10.))
-                            .px(px(8.))
-                            .py(px(7.))
-                            .rounded(px(7.))
-                            .when(sender_id == "user", |d| {
-                                d.bg(rgba((theme_raised() << 8) | 0x40))
-                            })
-                            .child(
-                                div()
-                                    .size(px(30.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(rgba((avatar_color << 8) | 0x24))
-                                    .child(label(
-                                        sender_name.chars().next().unwrap_or('A').to_string(),
-                                        12.,
-                                        avatar_color,
-                                    )),
-                            )
-                            .child(body);
-                        center = center.child(message);
-                    }
-                }
-                if self.room_task_id.is_some() {
-                    let mut composer = col()
-                        .w_full()
-                        .flex_none()
-                        .gap(px(6.))
-                        .px(px(18.))
-                        .pt(px(9.))
-                        .pb(px(13.))
-                        .bg(rgb(theme_base()))
-                        .border_t_1()
-                        .border_color(rgba((theme_edge() << 8) | 184));
-                    if let Some(reply_id) = self.room_reply_to_id.as_deref()
-                        && let Some(reply) = snapshot.and_then(|snapshot| {
-                            snapshot
-                                .messages
-                                .iter()
-                                .find(|message| message["id"].as_str() == Some(reply_id))
-                        })
-                    {
-                        let sender_id = text(reply, "senderId", "user");
-                        let sender = if sender_id == "user" {
-                            "你".to_owned()
-                        } else {
-                            snapshot
-                                .and_then(|snapshot| {
-                                    snapshot.agents.iter().find(|agent| {
-                                        agent["id"].as_str() == Some(sender_id.as_str())
-                                    })
-                                })
-                                .map_or(sender_id, |agent| text(agent, "name", "Agent"))
-                        };
-                        composer = composer.child(
-                            row()
-                                .w_full()
-                                .items_center()
-                                .gap(px(8.))
-                                .px(px(11.))
-                                .py(px(7.))
-                                .rounded(px(8.))
-                                .bg(rgb(theme_raised()))
-                                .child(label("↩", 10., theme_accent()))
-                                .child(
-                                    col()
-                                        .flex_1()
-                                        .gap(px(2.))
-                                        .child(label(format!("回复 {sender}"), 9., theme_accent()))
-                                        .child(label(
-                                            text(reply, "content", ""),
-                                            10.,
-                                            theme_muted(),
-                                        )),
-                                )
-                                .child(chip("×", cx, |app, _, cx| {
-                                    app.room_reply_to_id = None;
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                    if self.room_mention_picker_open {
-                        let query = self.room_mention_query.to_lowercase();
-                        let matches = snapshot
-                            .map(|snapshot| {
-                                snapshot
-                                    .agents
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, agent)| {
-                                        query.is_empty()
-                                            || text(agent, "name", "")
-                                                .to_lowercase()
-                                                .contains(&query)
-                                            || text(agent, "role", "")
-                                                .to_lowercase()
-                                                .contains(&query)
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        let mut picker = col()
-                            .w_full()
-                            .flex_none()
-                            .id("room-mention-picker")
-                            .overflow_y_scroll()
-                            .max_h(px(180.))
-                            .gap(px(3.))
-                            .p(px(7.))
-                            .rounded(px(7.))
-                            .bg(rgb(theme_raised()))
-                            .child(label(
-                                if query.is_empty() {
-                                    "选择要通知的 Agent"
-                                } else {
-                                    "匹配的 Agent"
-                                },
-                                9.,
-                                theme_muted(),
-                            ));
-                        if matches.is_empty() {
-                            picker = picker
-                                .child(label("没有匹配的 Agent", 9., theme_muted()).p(px(7.)));
-                        }
-                        for (index, agent) in matches {
-                            let agent_id = text(agent, "id", "");
-                            let selected = self.room_mentions.contains(&agent_id);
-                            let name = text(agent, "name", "Agent");
-                            let role = text(agent, "role", "开发");
-                            picker = picker.child(
-                                action(
-                                    ("room-mention-agent", index),
-                                    format!("通知 {name}"),
-                                    cx,
-                                    move |app, _, cx| app.act(Action::RoomMention(index), cx),
-                                )
-                                .justify_start()
-                                .h(px(29.))
-                                .px(px(7.))
-                                .rounded(px(5.))
-                                .when(selected, |d| d.bg(rgba((theme_accent() << 8) | 0x1c)))
-                                .child(
-                                    div()
-                                        .size(px(21.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_full()
-                                        .bg(rgba((theme_accent() << 8) | 0x1f))
-                                        .child(label(
-                                            name.chars().next().unwrap_or('A').to_string(),
-                                            9.,
-                                            theme_accent(),
-                                        )),
-                                )
-                                .child(label(name, 9., theme_text()))
-                                .child(label(role, 8., theme_muted()).flex_1())
-                                .when(selected, |d| d.child(label("✓", 9., 0x6ee7b7))),
-                            );
-                        }
-                        composer = composer.child(picker);
-                    }
-                    let lines = self
-                        .room_message
-                        .lines()
-                        .count()
-                        .max(self.room_message.chars().count().div_ceil(68))
-                        .clamp(1, 5);
-                    let input_height = (34. + (lines.saturating_sub(1) as f32 * 16.)).min(98.);
-                    let mut editor = row()
-                        .items_end()
-                        .gap(px(8.))
-                        .px(px(10.))
-                        .py(px(7.))
-                        .rounded(px(10.))
-                        .bg(rgb(theme_panel()))
-                        .border_1()
-                        .border_color(rgb(theme_edge()))
-                        .child(
-                            div()
-                                .h(px(input_height))
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.input(
-                                    Field::RoomMessage,
-                                    "发送到任务频道，输入 @ 选择 Agent",
-                                    cx,
-                                )),
-                        );
-                    editor = editor.child(
-                        action("room-mention-toggle", "提及 Agent", cx, |app, _, cx| {
-                            app.act(Action::RoomToggleMention, cx)
-                        })
-                        .size(px(27.))
-                        .rounded(px(7.))
-                        .child(label("@", 14., theme_accent())),
-                    );
-                    editor = editor.child(
-                        action(
-                            "room-send-message",
-                            "发送讨论消息",
-                            cx,
-                            |app, _, cx| app.act(Action::RoomSend, cx),
-                        )
-                        .size(px(27.))
-                        .rounded(px(7.))
-                        .bg(rgb(theme_accent()))
-                        .child(label("↑", 13., theme_base()).font_weight(Weight::BOLD)),
-                    );
-                    composer = composer.child(editor).child(
-                        row()
-                            .gap(px(5.))
-                            .child(label("消息会按时间出现在协作频道", 9., theme_muted()))
-                            .when(!self.room_mentions.is_empty(), |d| {
-                                d.child(label(
-                                    format!("· 将通知 {} 位 Agent", self.room_mentions.len()),
-                                    9.,
-                                    theme_accent(),
-                                ))
-                            })
-                            .child(div().flex_1())
-                            .child(label("⌘ Return 发送", 9., theme_muted())),
-                    );
-                    discussion_composer = Some(composer);
-                }
-            }
-            RoomSection::Agents => {
-                center = center
-                    .child(label("Agent roster", 14., theme_text()).font_weight(Weight::SEMIBOLD))
-                    .child(label(
-                        "当前工作区中可参与任务的 Agent。",
-                        10.,
-                        theme_muted(),
-                    ));
-                if let Some(agents) = snapshot.map(|snapshot| &snapshot.agents) {
-                    if agents.is_empty() {
-                        center = center.child(
-                            label("还没有加入 Agent。点击右上角邀请角色。", 10., theme_muted())
-                                .py(px(16.)),
-                        );
-                    }
-                    for (index, value) in agents.iter().enumerate() {
-                        center = center.child(
-                            row()
-                                .w_full()
-                                .items_center()
-                                .gap(px(11.))
-                                .p(px(12.))
-                                .rounded(px(10.))
-                                .bg(rgb(theme_panel()))
-                                .border_1()
-                                .border_color(rgba((theme_edge() << 8) | 184))
-                                .child(
-                                    div()
-                                        .w(px(32.))
-                                        .h(px(32.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_full()
-                                        .bg(rgba((theme_accent() << 8) | 0x29))
-                                        .child(
-                                            label(
-                                                text(value, "name", "Agent")
-                                                    .chars()
-                                                    .take(1)
-                                                    .collect::<String>(),
-                                                13.,
-                                                theme_accent(),
-                                            )
-                                            .font_weight(Weight::SEMIBOLD),
-                                        ),
-                                )
-                                .child(
-                                    col()
-                                        .flex_1()
-                                        .gap(px(3.))
-                                        .child(
-                                            label(text(value, "name", "Agent"), 11., theme_text())
-                                                .font_weight(Weight::SEMIBOLD),
-                                        )
-                                        .child(label(
-                                            format!(
-                                                "{} · {}",
-                                                text(value, "role", "开发"),
-                                                text(value, "capability", "")
-                                            ),
-                                            9.,
-                                            theme_muted(),
-                                        )),
-                                )
-                                .child(label(text(value, "status", "空闲"), 9., theme_muted()))
-                                .when(self.room_task_id.is_some(), |d| {
-                                    d.child(
-                                        action(
-                                            ("room-agent-edit", index),
-                                            "仅编辑当前频道角色",
-                                            cx,
-                                            move |app, _, cx| {
-                                                app.act(Action::RoomProfileEdit(index), cx)
-                                            },
-                                        )
-                                        .px(px(7.))
-                                        .child(label(
-                                            "编辑",
-                                            9.,
-                                            theme_accent(),
-                                        )),
-                                    )
-                                }),
-                        );
-                    }
-                }
-            }
-            RoomSection::Artifacts => {
-                center = center
-                    .child(label("共享产物", 14., theme_text()).font_weight(Weight::SEMIBOLD))
-                    .child(label("正式任务提交的需求、架构、代码、测试和发布产物会出现在这里。就绪前版本保持不可变。", 10., theme_muted()))
-                    .child(input_box(self, Field::RoomReviewComment, "填写返修意见", 35., cx));
-                if let Some(items) = snapshot.map(|snapshot| &snapshot.artifacts) {
-                    if items.is_empty() {
-                        center = center
-                            .child(label("当前没有共享产物。", 10., theme_muted()).py(px(16.)));
-                    }
-                    for (index, value) in items.iter().enumerate() {
-                        let id = text(value, "id", "");
-                        let detail = self.room_artifact_details.get(&id);
-                        let expanded = detail.is_some();
-                        let mut card = col()
-                            .w_full()
-                            .gap(px(6.))
-                            .p(px(11.))
-                            .rounded(px(9.))
-                            .bg(rgb(theme_panel()))
-                            .border_1()
-                            .border_color(rgba((theme_edge() << 8) | 184))
-                            .child(
-                                row()
-                                    .child(
-                                        label(
-                                            text(value, "title", "未命名产物"),
-                                            11.,
-                                            theme_text(),
-                                        )
-                                        .font_weight(Weight::SEMIBOLD)
-                                        .flex_1(),
-                                    )
-                                    .child(label(text(value, "status", "草稿"), 9., theme_muted())),
-                            )
-                            .child(
-                                label(
-                                    format!(
-                                        "{} · v{}",
-                                        text(value, "artifactType", "generic"),
-                                        value["latestVersion"].as_i64().unwrap_or(1)
-                                    ),
-                                    9.,
-                                    theme_muted(),
-                                )
-                                .font_family(MONO),
-                            )
-                            .child(
-                                action(
-                                    ("room-artifact-load", index),
-                                    if expanded {
-                                        "收起产物内容"
-                                    } else {
-                                        "查看产物内容"
-                                    },
-                                    cx,
-                                    move |app, _, cx| app.act(Action::RoomArtifactLoad(index), cx),
-                                )
-                                .justify_start()
-                                .child(label(
-                                    if expanded {
-                                        "收起产物内容⌃"
-                                    } else {
-                                        "查看产物内容⌄"
-                                    },
-                                    9.,
-                                    theme_accent(),
-                                )),
-                            );
-                        if let Some(content) = detail
-                            .and_then(|detail| detail["versions"].as_array())
-                            .and_then(|versions| versions.last())
-                            .and_then(|version| version["content"].as_str())
-                        {
-                            card = card.child(
-                                div()
-                                    .w_full()
-                                    .max_h(px(280.))
-                                    .id(("room-artifact-content", index))
-                                    .overflow_y_scroll()
-                                    .p(px(9.))
-                                    .rounded(px(7.))
-                                    .bg(rgb(theme_base()))
-                                    .child(
-                                        label(content.to_owned(), 9., theme_text())
-                                            .font_family(MONO),
-                                    ),
-                            );
-                        }
-                        if text(value, "status", "") == "pending_review" {
-                            card =
-                                card.child(
-                                    row()
-                                        .gap(px(6.))
-                                        .child(
-                                            action(
-                                                ("room-artifact-accept", index),
-                                                "接受产物",
-                                                cx,
-                                                move |app, _, cx| {
-                                                    app.act(
-                                                        Action::RoomArtifactReview(
-                                                            index, "accepted",
-                                                        ),
-                                                        cx,
-                                                    )
-                                                },
-                                            )
-                                            .px(px(7.))
-                                            .child(label("接受", 9., 0x6ee7b7)),
-                                        )
-                                        .child(
-                                            action(
-                                                ("room-artifact-request-changes", index),
-                                                "要求修改产物",
-                                                cx,
-                                                move |app, _, cx| {
-                                                    app.act(
-                                                        Action::RoomArtifactReview(
-                                                            index,
-                                                            "changes_requested",
-                                                        ),
-                                                        cx,
-                                                    )
-                                                },
-                                            )
-                                            .px(px(7.))
-                                            .child(label("要求修改", 9., AMBER)),
-                                        ),
-                                );
-                        }
-                        center = center.child(card);
-                    }
-                }
-            }
-            RoomSection::Memory => {
-                center = center
-                    .child(label("项目记忆", 14., theme_text()).font_weight(Weight::SEMIBOLD))
-                    .child(label(
-                        "Agent 提议的项目约定会先等待用户或授权评审 Agent 确认。",
-                        10.,
-                        theme_muted(),
-                    ));
-                if let Some(items) = snapshot.map(|snapshot| &snapshot.memories) {
-                    for (index, value) in items.iter().enumerate() {
-                        let mut card = col()
-                            .w_full()
-                            .gap(px(7.))
-                            .p(px(11.))
-                            .rounded(px(9.))
-                            .bg(rgb(theme_panel()))
-                            .child(label(text(value, "content", "记忆提议"), 10., theme_text()))
-                            .child(
-                                row()
-                                    .child(
-                                        label(
-                                            format!(
-                                                "{} · {}",
-                                                text(value, "scope", "project"),
-                                                text(value, "status", "proposed")
-                                            ),
-                                            9.,
-                                            theme_muted(),
-                                        )
-                                        .font_family(MONO),
-                                    )
-                                    .child(div().flex_1()),
-                            );
-                        if text(value, "status", "") == "proposed" {
-                            card = card.child(
-                                row()
-                                    .gap(px(6.))
-                                    .child(
-                                        action(
-                                            ("room-memory-accept", index),
-                                            "接受项目记忆",
-                                            cx,
-                                            move |app, _, cx| {
-                                                app.act(
-                                                    Action::RoomMemoryResolve(index, "accepted"),
-                                                    cx,
-                                                )
-                                            },
-                                        )
-                                        .px(px(7.))
-                                        .child(label("接受", 9., 0x6ee7b7)),
-                                    )
-                                    .child(
-                                        action(
-                                            ("room-memory-reject", index),
-                                            "拒绝项目记忆",
-                                            cx,
-                                            move |app, _, cx| {
-                                                app.act(
-                                                    Action::RoomMemoryResolve(index, "rejected"),
-                                                    cx,
-                                                )
-                                            },
-                                        )
-                                        .px(px(7.))
-                                        .child(label("拒绝", 9., 0xf87171)),
-                                    ),
-                            );
-                        }
-                        center = center.child(card);
-                    }
-                }
-                if let Some(items) = snapshot.map(|snapshot| &snapshot.long_term_memories) {
-                    for (index, value) in items.iter().enumerate() {
-                        center = center.child(
-                            col()
-                                .w_full()
-                                .gap(px(7.))
-                                .p(px(11.))
-                                .rounded(px(9.))
-                                .bg(rgba((theme_accent() << 8) | 0x10))
-                                .child(label(text(value, "content", "长期记忆"), 10., theme_text()))
-                                .child(
-                                    row()
-                                        .child(
-                                            label(
-                                                text(value, "scope", "project"),
-                                                9.,
-                                                theme_muted(),
-                                            )
-                                            .font_family(MONO),
-                                        )
-                                        .child(div().flex_1())
-                                        .child(
-                                            action(
-                                                ("room-memory-revoke", index),
-                                                "撤销项目记忆",
-                                                cx,
-                                                move |app, _, cx| {
-                                                    app.act(Action::RoomMemoryRevoke(index), cx)
-                                                },
-                                            )
-                                            .px(px(7.))
-                                            .child(label("撤销", 9., AMBER)),
-                                        ),
-                                ),
-                        );
-                    }
-                }
-            }
-            RoomSection::Timeline => {
-                center = center
-                    .child(label("协作时间线", 14., theme_text()).font_weight(Weight::SEMIBOLD))
-                    .child(label(
-                        "任务事件与 Agent 运行记录按时间排列。",
-                        10.,
-                        theme_muted(),
-                    ));
-                if let Some(items) = snapshot.map(|snapshot| &snapshot.events) {
-                    for value in items.iter().rev().take(80) {
-                        center = center.child(entry(
-                            text(value, "eventType", "活动"),
-                            format!(
-                                "r{} · {}",
-                                value["revision"].as_i64().unwrap_or_default(),
-                                text(value, "reason", "系统记录")
-                            ),
-                        ));
-                    }
-                }
-                center = center.child(
-                    label("运行记录", 12., theme_text())
-                        .font_weight(Weight::SEMIBOLD)
-                        .mt(px(8.)),
-                );
-                if let Some(items) = snapshot.map(|snapshot| &snapshot.runs) {
-                    for value in items.iter().rev().take(100) {
-                        let status = text(value, "status", "未知");
-                        center = center.child(
-                            row()
-                                .w_full()
-                                .items_center()
-                                .gap(px(8.))
-                                .p(px(10.))
-                                .rounded(px(8.))
-                                .bg(rgb(theme_panel()))
-                                .child(label(
-                                    status.clone(),
-                                    10.,
-                                    if status == "completed" {
-                                        0x6ee7b7
-                                    } else if status == "failed" {
-                                        0xf87171
-                                    } else {
-                                        theme_text()
-                                    },
-                                ))
-                                .child(
-                                    label(text(value, "taskId", "未关联任务"), 9., theme_muted())
-                                        .font_family(MONO)
-                                        .truncate(),
-                                )
-                                .child(div().flex_1())
-                                .child(label(
-                                    format!("尝试 {}", value["attempt"].as_i64().unwrap_or(1)),
-                                    9.,
-                                    theme_muted(),
-                                )),
-                        );
-                    }
-                }
-            }
-            RoomSection::Capabilities => {
-                center = center
-                    .child(label("内部能力包", 14., theme_text()).font_weight(Weight::SEMIBOLD))
-                    .child(label(
-                        "登记 Agent、工具和策略能力，保留不可变版本并检查依赖。",
-                        10.,
-                        theme_muted(),
-                    ));
-                if let Some(items) = snapshot.map(|snapshot| &snapshot.plugins) {
-                    if items.is_empty() {
-                        center = center.child(
-                            label("当前项目没有内部能力包。", 10., theme_muted()).py(px(16.)),
-                        );
-                    }
-                    for (index, value) in items.iter().enumerate() {
-                        let id = text(value, "id", "未知能力包");
-                        let manifest = &value["manifest"];
-                        let enabled = value["enabled"].as_bool().unwrap_or(false);
-                        let capabilities = manifest["capabilities"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default();
-                        let task_capabilities = value["taskCapabilities"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default();
-                        let versions = value["versions"].as_array().cloned().unwrap_or_default();
-                        let mut card = col()
-                            .w_full()
-                            .gap(px(7.))
-                            .p(px(12.))
-                            .rounded(px(10.))
-                            .bg(rgb(theme_panel()))
-                            .border_1()
-                            .border_color(rgba((theme_edge() << 8) | 184))
-                            .child(
-                                row()
-                                    .child(
-                                        col()
-                                            .flex_1()
-                                            .gap(px(2.))
-                                            .child(
-                                                label(
-                                                    text(manifest, "name", &id),
-                                                    11.,
-                                                    theme_text(),
-                                                )
-                                                .font_weight(Weight::SEMIBOLD),
-                                            )
-                                            .child(
-                                                label(
-                                                    format!(
-                                                        "{id} · v{}",
-                                                        text(manifest, "version", "未知")
-                                                    ),
-                                                    9.,
-                                                    theme_muted(),
-                                                )
-                                                .font_family(MONO),
-                                            ),
-                                    )
-                                    .child(
-                                        action(
-                                            ("room-plugin-enabled", index),
-                                            if enabled {
-                                                "停用能力包"
-                                            } else {
-                                                "启用能力包"
-                                            },
-                                            cx,
-                                            move |app, _, cx| {
-                                                app.act(
-                                                    Action::RoomPluginEnabled(index, !enabled),
-                                                    cx,
-                                                )
-                                            },
-                                        )
-                                        .px(px(8.))
-                                        .child(label(
-                                            if enabled { "已启用" } else { "启用" },
-                                            9.,
-                                            if enabled {
-                                                theme_accent()
-                                            } else {
-                                                theme_muted()
-                                            },
-                                        )),
-                                    ),
-                            );
-                        if !capabilities.is_empty() {
-                            let names = capabilities
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join("、");
-                            card = card.child(label(format!("能力  {names}"), 9., theme_muted()));
-                        }
-                        let dependencies = manifest["dependencies"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default();
-                        if !dependencies.is_empty() {
-                            let names = dependencies
-                                .iter()
-                                .map(|value| text(value, "id", "未知"))
-                                .collect::<Vec<_>>()
-                                .join("、");
-                            card = card.child(label(format!("依赖  {names}"), 9., theme_muted()));
-                        }
-                        if self.room_task_id.is_some() {
-                            let task_enabled = value["taskEnabled"].as_bool().unwrap_or(false);
-                            card = card.child(
-                                action(
-                                    ("room-plugin-task-enabled", index),
-                                    "在当前任务启用能力包",
-                                    cx,
-                                    move |app, _, cx| {
-                                        app.act(
-                                            Action::RoomPluginTaskEnabled(index, !task_enabled),
-                                            cx,
-                                        )
-                                    },
-                                )
-                                .justify_start()
-                                .child(label(
-                                    format!(
-                                        "{}  当前任务范围",
-                                        if task_enabled { "☑" } else { "□" }
-                                    ),
-                                    9.,
-                                    if enabled { theme_text() } else { theme_muted() },
-                                )),
-                            );
-                            if task_enabled {
-                                for (capability_index, capability) in
-                                    capabilities.iter().enumerate()
-                                {
-                                    let name = capability.as_str().unwrap_or("未知能力").to_owned();
-                                    let selected = task_capabilities
-                                        .iter()
-                                        .any(|value| value.as_str() == Some(name.as_str()));
-                                    card = card.child(
-                                        action(
-                                            (
-                                                "room-plugin-capability",
-                                                index * 1000 + capability_index,
-                                            ),
-                                            format!("切换 {name}"),
-                                            cx,
-                                            move |app, _, cx| {
-                                                app.act(
-                                                    Action::RoomPluginCapability(
-                                                        index,
-                                                        capability_index,
-                                                        !selected,
-                                                    ),
-                                                    cx,
-                                                )
-                                            },
-                                        )
-                                        .justify_start()
-                                        .child(label(
-                                            format!("{}  {name}", if selected { "☑" } else { "□" }),
-                                            9.,
-                                            theme_muted(),
-                                        )),
-                                    );
-                                }
-                            }
-                        } else {
-                            card = card.child(label(
-                                "选择任务后，可以收窄该任务可用的能力。",
-                                9.,
-                                theme_muted(),
-                            ));
-                        }
-                        let version_names = versions
-                            .iter()
-                            .map(|value| text(value, "version", "未知"))
-                            .collect::<Vec<_>>()
-                            .join("、");
-                        card = card.child(
-                            row()
-                                .child(
-                                    label(format!("历史版本  {version_names}"), 9., theme_muted())
-                                        .font_family(MONO)
-                                        .flex_1(),
-                                )
-                                .child(
-                                    action(
-                                        ("room-plugin-rollback", index),
-                                        "回滚到上一版本",
-                                        cx,
-                                        move |app, _, cx| {
-                                            app.act(Action::RoomPluginRollback(index), cx)
-                                        },
-                                    )
-                                    .px(px(7.))
-                                    .child(label(
-                                        "回滚",
-                                        9.,
-                                        theme_accent(),
-                                    )),
-                                ),
-                        );
-                        center = center.child(card);
-                    }
-                }
-            }
-        }
-        let mut right = col().w_full().gap(px(13.)).p(px(14.));
-        let heading = |title: &'static str, count: usize, ink: u32| {
-            row()
-                .justify_between()
-                .child(label(title, 11., theme_text()).font_weight(Weight::SEMIBOLD))
-                .child(label(count.to_string(), 9., ink).font_family(MONO))
-        };
-        let rule = || div().h(px(1.)).w_full().bg(rgb(theme_edge()));
-        if discussion {
-            let agents = snapshot.map_or(&[][..], |s| s.agents.as_slice());
-            right = right.child(heading("成员", agents.len(), theme_muted()));
-            for (index, agent) in agents.iter().enumerate() {
-                let name = text(agent, "name", "Agent");
-                let agent_id = text(agent, "id", "");
-                let run = snapshot.and_then(|s| {
-                    s.runs
-                        .iter()
-                        .filter(|r| {
-                            r["taskId"].as_str() == self.room_task_id.as_deref()
-                                && r["agentId"] == agent_id
-                        })
-                        .max_by_key(|r| r["createdAt"].as_str().unwrap_or_default())
-                });
-                let mut member = row()
-                    .gap(px(8.))
-                    .child(
-                        row()
-                            .size(px(27.))
-                            .flex_none()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(rgba((theme_accent() << 8) | 36))
-                            .child(label(
-                                name.chars().take(1).collect::<String>(),
-                                11.,
-                                theme_accent(),
-                            )),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .gap(px(2.))
-                            .child(label(name, 10., theme_text()).font_weight(Weight::MEDIUM))
-                            .child(label(text(agent, "role", ""), 8., theme_muted())),
-                    );
-                if task.is_some() {
-                    member = member.child(
-                        action(
-                            ("edit-channel-agent", index),
-                            "仅编辑当前频道角色",
-                            cx,
-                            move |a, _, cx| a.act(Action::RoomProfileEdit(index), cx),
-                        )
-                        .size(px(18.))
-                        .child(self.art.element(
-                            Art::Symbol("pencil", 9, theme_muted()),
-                            14.,
-                            14.,
-                            window,
-                        )),
-                    );
-                }
-                if let Some(run) = run {
-                    member = member.child(div().size(px(5.)).rounded_full().bg(rgb(
-                        if run["status"] == "running" {
-                            0x4ade80
-                        } else {
-                            theme_muted()
-                        },
-                    )));
-                    if let Some(id) = run["input"]["sessionThreadId"].as_str().map(str::to_owned) {
-                        member = member.child(
-                            action(
-                                ("agent-thread", index),
-                                "打开工作会话",
-                                cx,
-                                move |a, _, cx| {
-                                    a.room_open_thread(agent_id.clone(), id.clone(), cx)
-                                },
-                            )
-                            .child(self.art.element(
-                                Art::Symbol("arrow.up.right.square", 10, theme_accent()),
-                                16.,
-                                16.,
-                                window,
-                            )),
-                        );
-                    }
-                }
-                right = right.child(member);
-            }
-            right = right.child(rule());
-            if let Some(t) = task {
-                right = right
-                    .child(label("频道详情", 11., theme_text()).font_weight(Weight::SEMIBOLD))
-                    .child(
-                        div()
-                            .text_color(rgb(theme_muted()))
-                            .text_size(px(9.))
-                            .child(if t.objective.is_empty() {
-                                "还没有任务说明".to_string()
-                            } else {
-                                t.objective.clone()
-                            }),
-                    );
-                for (count, description) in [
-                    (t.success_conditions.len(), "项成功条件"),
-                    (t.required_artifacts.len(), "种必需产物"),
-                ] {
-                    if count > 0 {
-                        right =
-                            right.child(label(format!("{count} {description}"), 9., theme_muted()));
-                    }
-                }
-            }
-            right = right
-                .child(rule())
-                .child(heading("待处理事项", inbox, AMBER));
-        } else {
-            right =
-                right.child(label("人工收件箱", 12., theme_text()).font_weight(Weight::SEMIBOLD));
-        }
-        if inbox == 0 {
-            right = right.child(label(
-                if discussion {
-                    "暂无人工审批"
-                } else {
-                    "没有待处理事项"
-                },
-                9.,
-                theme_muted(),
-            ));
-        }
-        if let Some(snapshot) = snapshot {
-            for (index, value) in snapshot.approvals.iter().take(8).enumerate() {
-                right = right.child(
-                    col()
-                        .gap(px(5.))
-                        .p(px(9.))
-                        .rounded(px(7.))
-                        .bg(rgb(theme_raised()))
-                        .child(label(
-                            text(value, "title", "需要确认的操作"),
-                            11.,
-                            theme_text(),
-                        ))
-                        .child(label(text(value, "detail", ""), 10., theme_muted()))
-                        .child(
-                            row()
-                                .gap(px(6.))
-                                .child(
-                                    action(
-                                        ("room-approve", index),
-                                        "批准",
-                                        cx,
-                                        move |app, _, cx| {
-                                            app.act(Action::RoomApproval(index, true), cx);
-                                        },
-                                    )
-                                    .px(px(7.))
-                                    .child(label("批准", 10., 0x6ee7b7)),
-                                )
-                                .child(
-                                    action(
-                                        ("room-reject", index),
-                                        "拒绝",
-                                        cx,
-                                        move |app, _, cx| {
-                                            app.act(Action::RoomApproval(index, false), cx);
-                                        },
-                                    )
-                                    .px(px(7.))
-                                    .child(label("拒绝", 10., 0xf87171)),
-                                ),
-                        ),
-                );
-            }
-            if !discussion {
-                right = right
-                    .child(
-                        div()
-                            .h(px(1.))
-                            .w_full()
-                            .bg(rgba((theme_edge() << 8) | 0xd9)),
-                    )
-                    .child(label("最近活动", 12., theme_text()).font_weight(Weight::SEMIBOLD));
-                for value in snapshot.events.iter().rev().take(10) {
-                    right = right.child(entry(
-                        text(value, "eventType", "活动"),
-                        text(value, "reason", "系统记录"),
-                    ));
-                }
-            }
-        }
-        let center = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .id(("room-main-scroll", self.room_section as usize))
-            .overflow_y_scroll()
-            .when(discussion, |d| d.track_scroll(&self.room_scroll))
-            .child(center);
-        let main = col()
-            .flex_1()
-            .h_full()
-            .overflow_hidden()
-            .when_some(channel_header, |d, header| d.child(header))
-            .child(center)
-            .when_some(discussion_composer, |d, composer| d.child(composer));
-        let right = div()
-            .w(px(right_width))
-            .flex_none()
-            .h_full()
-            .border_l_1()
-            .border_color(rgb(theme_edge()))
-            .id("room-inbox-scroll")
-            .overflow_y_scroll()
-            .child(right);
-        let mut page = col().min_w(px(min_width)).w_full().h_full().child(header);
-        if self.room_agent_menu {
-            let mut menu = row()
-                .w_full()
-                .flex_none()
-                .items_center()
-                .gap(px(7.))
-                .px(px(17.))
-                .py(px(7.))
-                .bg(rgb(theme_raised()))
-                .border_b_1()
-                .border_color(rgb(theme_edge()))
-                .child(label("选择 Agent", 10., theme_muted()));
-            if let Some(agents) = snapshot.map(|snapshot| &snapshot.agents) {
-                for (index, agent) in agents.iter().enumerate() {
-                    let name = text(agent, "name", "Agent");
-                    let role = text(agent, "role", "开发");
-                    menu = menu.child(
-                        action(
-                            ("room-run-agent", index),
-                            format!("以 {name} 启动任务"),
-                            cx,
-                            move |app, _, cx| app.act(Action::RoomStartAgent(index), cx),
-                        )
-                        .h(px(26.))
-                        .px(px(8.))
-                        .rounded(px(7.))
-                        .bg(rgb(theme_panel()))
-                        .child(label(
-                            format!("{name} · {role}"),
-                            9.,
-                            theme_text(),
-                        )),
-                    );
-                }
-            }
-            page = page.child(menu);
-        }
-        let columns = row()
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .child(left)
-            .child(main)
-            .child(right);
-        div().size_full().child(
-            div()
-                .id("room-width")
-                .size_full()
-                .overflow_x_scroll()
-                .child(page.child(columns)),
-        )
-    }
     pub(super) fn overlay(
         &mut self,
         panel: Panel,
@@ -3787,46 +1983,58 @@ impl NullwaveApp {
         window: &mut Window,
         cx: &Context<Self>,
     ) -> Div {
+        let room_panel = panel == Panel::Room;
         let mut shade = div()
             .absolute()
             .inset_0()
             .occlude()
             // Match the sRGB bytes used by Core Animation after premultiplication.
-            .bg(if self.art.popup.active() || panel == Panel::Resources {
-                rgba(0)
-            } else if panel == Panel::Scheduled {
-                rgba(0x0000001f)
-            } else if matches!(panel, Panel::Overview | Panel::Usage | Panel::Room) {
-                rgba(0x00000038)
-            } else if panel == Panel::Tools {
-                rgba(0x00000069)
-            } else if matches!(
-                panel,
-                Panel::Prompts
-                    | Panel::NewProject
-                    | Panel::Summary
-                    | Panel::SessionUsage
-                    | Panel::SessionMenu
-                    | Panel::ProjectMenu
-            ) {
-                rgba(0)
-            } else {
-                if theme_palette().light {
-                    rgba(0x0000002e)
+            .bg(
+                if room_panel || self.art.popup.active() || panel == Panel::Resources {
+                    rgba(0)
+                } else if panel == Panel::Scheduled {
+                    rgba(0x0000001f)
+                } else if matches!(panel, Panel::Overview | Panel::Usage | Panel::Room) {
+                    rgba(0x00000038)
+                } else if panel == Panel::Tools {
+                    rgba(0x00000069)
+                } else if matches!(
+                    panel,
+                    Panel::Prompts
+                        | Panel::NewProject
+                        | Panel::Summary
+                        | Panel::SessionUsage
+                        | Panel::SessionMenu
+                        | Panel::ProjectMenu
+                ) {
+                    rgba(0)
                 } else {
-                    gpui::Rgba {
-                        r: 5. / 140.,
-                        g: 6. / 140.,
-                        b: 8. / 140.,
-                        a: 140. / 255.,
+                    if theme_palette().light {
+                        rgba(0x0000002e)
+                    } else {
+                        gpui::Rgba {
+                            r: 5. / 140.,
+                            g: 6. / 140.,
+                            b: 8. / 140.,
+                            a: 140. / 255.,
+                        }
                     }
-                }
-            })
+                },
+            )
             .child(div().absolute().inset_0().on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |a, _, _, cx| {
-                    a.act(Action::Panel(panel), cx);
+                    if room_panel {
+                        a.room_form = false;
+                        a.room_invite_form = false;
+                        a.room_template_editing = false;
+                        a.room_model_picker_open = false;
+                        a.focus(Field::None);
+                    } else {
+                        a.act(Action::Panel(panel), cx);
+                    }
                     cx.stop_propagation();
+                    cx.notify();
                 }),
             ));
         shade = self.mask_panels(shade, 1, cx);
@@ -3869,6 +2077,19 @@ impl NullwaveApp {
         if panel == Panel::Commands {
             return shade.child(self.command_panel(w, h, window, cx));
         }
+        if panel == Panel::Room && !self.room_form && !self.room_invite_form {
+            let layout = Layout::new(self, w, h);
+            return col()
+                .absolute()
+                .occlude()
+                .top(px(44.))
+                .right(px(6.))
+                .w(px(layout.width))
+                .h(px((h - 78.).max(1.)))
+                .overflow_hidden()
+                .bg(rgb(theme_base()))
+                .child(self.room_workspace(layout.width, window, cx));
+        }
         let layout = Layout::new(self, w, h);
         let frame = col()
             .absolute()
@@ -3877,19 +2098,19 @@ impl NullwaveApp {
             .right(px(6.))
             .w(px(layout.width))
             .h(px((h - 78.).max(1.)))
-            .rounded(px(16.))
+            .when(!room_panel, |d| d.rounded(px(16.)))
             .overflow_hidden()
             .bg(rgb(if panel == Panel::Room {
                 theme_base()
             } else {
                 theme_panel()
             }))
-            .border_1()
-            .border_color(rgb(theme_edge()))
-            .shadow(vec![
-                gpui::BoxShadow::new(px(0.), px(-12.), rgba(0x00000061).into())
-                    .blur_radius(px(24.)),
-            ]);
+            .when(!room_panel, |d| {
+                d.border_1().border_color(rgb(theme_edge())).shadow(vec![
+                    gpui::BoxShadow::new(px(0.), px(-12.), rgba(0x00000061).into())
+                        .blur_radius(px(24.)),
+                ])
+            });
         let mut list = col()
             .id("panel-rows")
             .overflow_y_scroll()
@@ -3908,7 +2129,7 @@ impl NullwaveApp {
             _ => unreachable!(),
         }
         shade = shade.child(if panel == Panel::Room {
-            frame.child(self.room_page(layout.width, window, cx))
+            frame.child(self.room_workspace(layout.width, window, cx))
         } else {
             frame.child(list)
         });
@@ -4077,55 +2298,15 @@ impl NullwaveApp {
                 );
             }
             form = form.child(workspace);
-            form = form
-                .child(
-                    action(
-                        "room-form-worktree",
-                        "为代码 Agent 开启独立 Worktree",
-                        cx,
-                        |app, _, cx| {
-                            app.room_worktree_enabled = !app.room_worktree_enabled;
-                            app.room_workspace_mode = if app.room_worktree_enabled {
-                                "worktree".into()
-                            } else if app.room_workspace_mode == "worktree" {
-                                "shared_write".into()
-                            } else {
-                                app.room_workspace_mode.clone()
-                            };
-                            cx.notify();
-                        },
-                    )
-                    .justify_start()
-                    .gap(px(8.))
-                    .h(px(26.))
-                    .child(label(
-                        if self.room_worktree_enabled {
-                            "☑"
-                        } else {
-                            "□"
-                        },
-                        13.,
-                        if self.room_worktree_enabled {
-                            theme_accent()
-                        } else {
-                            theme_muted()
-                        },
-                    ))
-                    .child(label(
-                        "为代码 Agent 开启独立 Worktree",
-                        11.,
-                        theme_text(),
-                    )),
-                )
-                .child(label(
-                    if self.room_worktree_enabled {
-                        "任务创建者显式开启后，Agent 需要把创建的 Worktree 绑定到此任务。"
-                    } else {
-                        "默认使用项目目录策略，不自动创建 Worktree。"
-                    },
-                    11.,
-                    theme_muted(),
-                ));
+            form = form.child(label(
+                if self.room_worktree_enabled {
+                    "首次运行时自动创建并绑定独立工作树，后续运行沿用该目录。"
+                } else {
+                    "使用项目目录，按所选模式控制文件写入。"
+                },
+                13.,
+                theme_muted(),
+            ));
             if self.room_formal {
                 form = form
                     .child(input_box(
@@ -4274,14 +2455,18 @@ impl NullwaveApp {
         }
         if panel == Panel::Room && self.room_invite_form {
             let editing = self.room_agent_edit_id.is_some();
+            let template_editing = self.room_template_editing;
             let templates = self
                 .collaboration_snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.templates.clone())
                 .unwrap_or_default();
             let mut form = col()
-                .w(px(440.))
-                .gap(px(14.))
+                .id("room-agent-template-form")
+                .w(px(650.))
+                .h(px((h - 90.).clamp(420., 760.)))
+                .overflow_y_scroll()
+                .gap(px(12.))
                 .p(px(22.))
                 .rounded(px(16.))
                 .bg(rgb(theme_panel()))
@@ -4293,7 +2478,13 @@ impl NullwaveApp {
                     row()
                         .child(
                             label(
-                                if editing {
+                                if template_editing {
+                                    if self.room_agent_template_id.is_some() {
+                                        "编辑 Agent 模板"
+                                    } else {
+                                        "新建 Agent 模板"
+                                    }
+                                } else if editing {
                                     "编辑当前频道角色"
                                 } else {
                                     "邀请 Agent"
@@ -4306,11 +2497,14 @@ impl NullwaveApp {
                         .child(div().flex_1())
                         .child(chip("取消", cx, |app, _, cx| {
                             app.room_invite_form = false;
+                            app.room_template_editing = false;
+                            app.room_model_picker_open = false;
+                            app.room_agent_template_id = None;
                             app.focus(Field::None);
                             cx.notify();
                         })),
                 );
-            if !editing && !templates.is_empty() {
+            if !editing {
                 let mut template_row = row().gap(px(5.)).flex_wrap();
                 for (index, template) in templates.iter().enumerate() {
                     let name = template["name"].as_str().unwrap_or("Agent");
@@ -4331,9 +2525,15 @@ impl NullwaveApp {
                         } else {
                             rgb(theme_raised())
                         })
+                        .border_1()
+                        .border_color(if selected {
+                            theme_tint(theme_accent(), 90)
+                        } else {
+                            rgb(theme_edge())
+                        })
                         .child(label(
                             name,
-                            9.,
+                            ROOM_META_SIZE,
                             if selected {
                                 theme_accent()
                             } else {
@@ -4342,9 +2542,73 @@ impl NullwaveApp {
                         )),
                     );
                 }
-                form = form
-                    .child(label("角色模板", 10., theme_muted()))
-                    .child(template_row);
+                if !templates.is_empty() {
+                    form = form
+                        .child(label("角色模板", ROOM_META_SIZE, theme_muted()))
+                        .child(template_row);
+                }
+                let mut template_actions = row().gap(px(7.)).flex_wrap();
+                template_actions = template_actions.child(
+                    action(
+                        "room-agent-template-new",
+                        "新建 Agent 模板",
+                        cx,
+                        |app, _, cx| {
+                            app.room_agent_role.clear();
+                            app.room_agent_name.clear();
+                            app.room_agent_capability.clear();
+                            app.room_agent_model.clear();
+                            app.room_model_picker_open = false;
+                            app.room_agent_template_id = None;
+                            app.room_agent_edit_id = None;
+                            app.room_agent_has_profile = false;
+                            app.room_template_editing = true;
+                            app.focus(Field::RoomAgentRole);
+                            cx.notify();
+                        },
+                    )
+                    .h(px(27.))
+                    .px(px(9.))
+                    .rounded(px(7.))
+                    .bg(rgb(theme_raised()))
+                    .border_1()
+                    .border_color(rgb(theme_edge()))
+                    .child(label(
+                        "＋ 新建模板",
+                        ROOM_META_SIZE,
+                        theme_accent(),
+                    )),
+                );
+                if let Some(index) = templates.iter().position(|template| {
+                    self.room_agent_template_id.as_deref() == template["id"].as_str()
+                }) {
+                    template_actions = template_actions.child(
+                        action(
+                            "room-agent-template-edit",
+                            "编辑所选 Agent 模板",
+                            cx,
+                            move |app, _, cx| {
+                                app.room_choose_agent_template(index, cx);
+                                app.room_template_editing = true;
+                                app.room_invite_form = true;
+                                app.focus(Field::RoomAgentRole);
+                                cx.notify();
+                            },
+                        )
+                        .h(px(27.))
+                        .px(px(9.))
+                        .rounded(px(7.))
+                        .bg(rgb(theme_raised()))
+                        .border_1()
+                        .border_color(rgb(theme_edge()))
+                        .child(label(
+                            "编辑所选模板",
+                            ROOM_META_SIZE,
+                            theme_text(),
+                        )),
+                    );
+                }
+                form = form.child(template_actions);
             }
             form = form
                 .child(input_box(self, Field::RoomAgentRole, "角色名称", 34., cx))
@@ -4352,19 +2616,195 @@ impl NullwaveApp {
                 .child(input_box(
                     self,
                     Field::RoomAgentCapability,
-                    "能力说明",
-                    62.,
+                    "能力说明 · 多行角色提示词",
+                    184.,
                     cx,
                 ))
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(ROOM_META_SIZE))
+                        .line_height(px(16.))
+                        .text_color(rgb(theme_muted()))
+                        .whitespace_normal()
+                        .child("这段内容会作为 Agent 角色提示词提供给模型。建议写清角色目标、负责与不负责的范围、执行步骤、检查与验证方式、失败时的处理、交付物格式和禁止事项。可粘贴较长内容，按 Shift+Return 换行。"),
+                );
+            let current_model = self
+                .project()
+                .and_then(Project::chat)
+                .and_then(|chat| chat.model.clone());
+            form =
+                form.child(label("模型", ROOM_META_SIZE, theme_text()).font_weight(Weight::MEDIUM));
+            let mut model_choices = row().gap(px(6.)).flex_wrap();
+            model_choices = model_choices.child(
+                action(
+                    "room-agent-model-default",
+                    "跟随默认模型",
+                    cx,
+                    |app, _, cx| {
+                        app.room_agent_model.clear();
+                        app.focus(Field::RoomAgentModel);
+                        cx.notify();
+                    },
+                )
+                .h(px(26.))
+                .px(px(9.))
+                .rounded_full()
+                .bg(if self.room_agent_model.is_empty() {
+                    rgba((theme_accent() << 8) | 0x29)
+                } else {
+                    rgb(theme_raised())
+                })
+                .border_1()
+                .border_color(rgb(theme_edge()))
+                .child(label("跟随默认模型", ROOM_META_SIZE, theme_text())),
+            );
+            if let Some(current_model) = current_model {
+                let model_id = current_model.clone();
+                model_choices = model_choices.child(
+                    action(
+                        "room-agent-model-current",
+                        format!("选择当前模型 {current_model}"),
+                        cx,
+                        move |app, _, cx| {
+                            app.room_agent_model = model_id.clone();
+                            app.focus(Field::RoomAgentModel);
+                            cx.notify();
+                        },
+                    )
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded_full()
+                    .bg(if self.room_agent_model == current_model {
+                        rgba((theme_accent() << 8) | 0x29)
+                    } else {
+                        rgb(theme_raised())
+                    })
+                    .border_1()
+                    .border_color(rgb(theme_edge()))
+                    .child(label(
+                        format!("当前 · {current_model}"),
+                        ROOM_META_SIZE,
+                        theme_accent(),
+                    )),
+                );
+            }
+            form = form
+                .child(model_choices)
+                .child(input_box(
+                    self,
+                    Field::RoomAgentModel,
+                    "输入 app-server 支持的模型 ID，留空则跟随默认模型",
+                    34.,
+                    cx,
+                ))
+                .child(
+                    action(
+                        "room-agent-model-list-toggle",
+                        "浏览 app-server 可用模型",
+                        cx,
+                        |app, _, cx| {
+                            app.room_model_picker_open = !app.room_model_picker_open;
+                            if app.room_model_picker_open {
+                                app.room_load_models(cx);
+                            }
+                            cx.notify();
+                        },
+                    )
+                    .justify_start()
+                    .h(px(27.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .bg(rgb(theme_raised()))
+                    .border_1()
+                    .border_color(rgb(theme_edge()))
+                    .child(label(
+                        if self.room_model_picker_open {
+                            "收起可用模型"
+                        } else {
+                            "浏览 app-server 可用模型"
+                        },
+                        ROOM_META_SIZE,
+                        theme_accent(),
+                    )),
+                )
                 .child(label(
-                    if editing {
+                    if template_editing {
+                        "保存后模板可在邀请 Agent 时直接复用。"
+                    } else if editing {
                         "角色修改仅在当前任务频道生效。"
                     } else {
-                        "邀请后会加入当前项目协作工作区，并保留角色能力说明。"
+                        "邀请后会加入当前项目协作工作区，并保留角色能力说明和模型设置。"
                     },
-                    10.,
+                    ROOM_META_SIZE,
                     theme_muted(),
                 ));
+            if self.room_model_loading {
+                form = form.child(label(
+                    "正在读取 app-server 可用模型…",
+                    ROOM_META_SIZE,
+                    theme_muted(),
+                ));
+            }
+            if let Some(error) = self.room_model_error.as_ref() {
+                form = form.child(label(error.clone(), ROOM_META_SIZE, AMBER));
+            }
+            if self.room_model_picker_open && !self.room_model_options.is_empty() {
+                let mut options = col()
+                    .id("room-agent-model-options")
+                    .w_full()
+                    .max_h(px(190.))
+                    .overflow_y_scroll()
+                    .gap(px(3.))
+                    .p(px(5.))
+                    .rounded(px(9.))
+                    .bg(rgb(theme_base()))
+                    .border_1()
+                    .border_color(rgb(theme_edge()));
+                for (index, option) in self.room_model_options.iter().enumerate() {
+                    let model_id = option["model"]
+                        .as_str()
+                        .or(option["id"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let name = option["displayName"]
+                        .as_str()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(&model_id)
+                        .to_owned();
+                    let description = option["description"].as_str().unwrap_or_default();
+                    let selected = self.room_agent_model == model_id;
+                    let selected_id = model_id.clone();
+                    options = options.child(
+                        action(
+                            ("room-agent-model-option", index),
+                            format!("选择模型 {name}"),
+                            cx,
+                            move |app, _, cx| {
+                                app.room_agent_model = selected_id.clone();
+                                app.room_model_picker_open = false;
+                                app.room_model_error = None;
+                                app.focus(Field::RoomAgentModel);
+                                cx.notify();
+                            },
+                        )
+                        .justify_start()
+                        .w_full()
+                        .h(px(34.))
+                        .gap(px(9.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .when(selected, |d| d.bg(rgba((theme_accent() << 8) | 0x25)))
+                        .child(label(name, ROOM_META_SIZE, theme_text()))
+                        .child(div().flex_1())
+                        .child(label(model_id, ROOM_META_SIZE, theme_muted()).font_family(MONO))
+                        .when(!description.is_empty(), |d| {
+                            d.child(label(description.to_owned(), ROOM_TINY_SIZE, theme_muted()))
+                        }),
+                    );
+                }
+                form = form.child(options);
+            }
             let mut actions =
                 row()
                     .justify_end()
@@ -4374,6 +2814,9 @@ impl NullwaveApp {
                         app.room_agent_edit_id = None;
                         app.room_agent_has_profile = false;
                         app.room_agent_template_id = None;
+                        app.room_template_editing = false;
+                        app.room_agent_model.clear();
+                        app.room_model_picker_open = false;
                         app.focus(Field::None);
                         cx.notify();
                     }));
@@ -4381,7 +2824,7 @@ impl NullwaveApp {
                 actions = actions.child(chip("恢复全局角色", cx, |app, _, cx| {
                     app.act(Action::RoomProfileReset, cx)
                 }));
-            } else if !editing {
+            } else if !editing && !template_editing {
                 actions = actions.child(chip("保存为新模板", cx, |app, _, cx| {
                     app.act(Action::RoomSaveAgentTemplate, cx)
                 }));
@@ -4389,7 +2832,9 @@ impl NullwaveApp {
             actions = actions.child(
                 action(
                     "room-agent-submit",
-                    if editing {
+                    if template_editing {
+                        "保存 Agent 模板"
+                    } else if editing {
                         "保存角色"
                     } else {
                         "邀请 Agent"
@@ -4397,7 +2842,9 @@ impl NullwaveApp {
                     cx,
                     move |app, _, cx| {
                         app.act(
-                            if editing {
+                            if template_editing {
+                                Action::RoomSaveAgentTemplate
+                            } else if editing {
                                 Action::RoomProfileSubmit
                             } else {
                                 Action::RoomInviteSubmit
@@ -4411,9 +2858,15 @@ impl NullwaveApp {
                 .rounded(px(8.))
                 .bg(rgb(theme_accent()))
                 .child(label(
-                    if editing { "保存" } else { "邀请" },
-                    10.,
-                    theme_base(),
+                    if template_editing {
+                        "保存模板"
+                    } else if editing {
+                        "保存角色"
+                    } else {
+                        "邀请 Agent"
+                    },
+                    ROOM_META_SIZE,
+                    0xffffff,
                 )),
             );
             form = form.child(actions);

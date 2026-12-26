@@ -9,7 +9,7 @@ mod session_tools;
 mod sidebar_row;
 mod wechat_card;
 use super::*;
-use crate::quartz::artwork::{PROJECT_CHILD_INSET, PopupKind, SIDEBAR_ARTWORK_TOP};
+use crate::quartz::artwork::{PROJECT_CHILD_INSET, PopupKind};
 use gpui::{CursorStyle, Div, FontWeight as Weight, Role, Stateful, uniform_list};
 
 fn blend(base: u32, tint: u32, amount: f32) -> u32 {
@@ -500,7 +500,7 @@ impl NullwaveApp {
         let off = ((w - 20.).min(280.) + 8.) / 4.;
         let hint = self.filter.is_empty() && self.field != Field::Filter;
 
-        let mut top = 294. - dy + f32::from(self.index_scroll.offset().y);
+        let mut top = 270. - dy + f32::from(self.index_scroll.offset().y);
         let s = self.scale as f32 / 100.;
         let filter = self.filter.to_lowercase();
         let mut list = col()
@@ -508,13 +508,28 @@ impl NullwaveApp {
             .absolute()
             .left(px(8.))
             .right(px(8.))
-            .top(px(291. - dy))
+            .top(px(267. - dy))
             .bottom(px(80.))
             .overflow_y_scroll()
             .track_scroll(&self.index_scroll)
             .gap(px(8.));
 
         let mut ordered: Vec<_> = self.projects.iter().enumerate().collect();
+        let scheduled_threads: std::collections::HashSet<String> = self
+            .schedule
+            .data
+            .tasks
+            .iter()
+            .filter_map(|task| task.conversation_id.as_deref())
+            .chain(
+                self.schedule
+                    .data
+                    .runs
+                    .iter()
+                    .filter_map(|run| run.conversation_id.as_deref()),
+            )
+            .map(str::to_ascii_lowercase)
+            .collect();
         if !self.pinned_projects.is_empty() {
             ordered.sort_by_cached_key(|(_, p)| {
                 self.pinned_projects
@@ -526,6 +541,8 @@ impl NullwaveApp {
         for (i, p) in ordered {
             let owner = p.instance;
             let selected = self.current == Some(i);
+            let active_room_project =
+                self.panel == Some(Panel::Room) && self.room_project.as_ref() == Some(&p.root);
             let show = filter.is_empty() || p.name.to_lowercase().contains(&filter);
             if !show
                 && !p
@@ -533,14 +550,19 @@ impl NullwaveApp {
                     .gpui_session_groups
                     .iter()
                     .any(|g| g.name.to_lowercase().contains(&filter))
-                && !p
-                    .slots
-                    .iter()
-                    .any(|s| s.label().to_lowercase().contains(&filter))
-                && !p
-                    .history
-                    .iter()
-                    .any(|r| r.title.to_lowercase().contains(&filter))
+                && !p.slots.iter().any(|s| {
+                    s.collaboration_run.is_none()
+                        && !matches!(&s.kind, Kind::Chat(chat) if chat.title.starts_with("定时 · "))
+                        && !s
+                            .conversation_id()
+                            .is_some_and(|id| scheduled_threads.contains(&id.to_ascii_lowercase()))
+                        && s.label().to_lowercase().contains(&filter)
+                })
+                && !p.history.iter().any(|r| {
+                    !scheduled_threads.contains(&r.id.to_ascii_lowercase())
+                        && !r.title.starts_with("定时 · ")
+                        && r.title.to_lowercase().contains(&filter)
+                })
             {
                 continue;
             }
@@ -566,7 +588,7 @@ impl NullwaveApp {
                     gpui::linear_color_stop(theme_highlight(if selected { 13 } else { 7 }), 1.),
                 ));
             let expanded = !p.folded || !filter.is_empty();
-            let mut alerts = row().absolute().right(px(37.)).h(px(34. * s)).gap(px(5.));
+            let mut alerts = row().absolute().right(px(92.)).h(px(34. * s)).gap(px(5.));
             let mut alert_width = 0.;
             for alert in activity::Alert::ALL {
                 let count = alert.count(p.counts());
@@ -599,9 +621,10 @@ impl NullwaveApp {
                 selected,
                 expanded,
                 files: selected && p.files,
+                room: active_room_project,
             };
-            let height = 34. * s + if expanded { 2. + 27. * s } else { 0. };
-            let header_visible = top < h - 16. && top + height > 291. - dy - 64.;
+            let height = 34. * s;
+            let header_visible = top < h - 16. && top + height > 267. - dy - 64.;
             top += height + 14.;
             let header = col()
                 .relative()
@@ -632,11 +655,34 @@ impl NullwaveApp {
                             }),
                         )
                         .child(
+                            action(
+                                format!("project-fold-{owner}"),
+                                if expanded {
+                                    "折叠项目"
+                                } else {
+                                    "展开项目"
+                                },
+                                cx,
+                                move |app, _, _| {
+                                    if let Some(project) = app
+                                        .projects
+                                        .iter_mut()
+                                        .find(|project| project.instance == owner)
+                                    {
+                                        project.folded = !project.folded;
+                                    }
+                                },
+                            )
+                            .w(px(24. * s))
+                            .h(px(28.))
+                            .flex_none()
+                            .rounded(px(5.))
+                            .hover(|d| d.bg(theme_tint(theme_text(), 17))),
+                        )
+                        .child(
                             sidebar_row::drop_target(
                                 action(("project", i), p.name.clone(), cx, move |a, _, cx| {
-                                    if a.current == Some(i) {
-                                        a.projects[i].folded = !a.projects[i].folded
-                                    } else {
+                                    if a.current != Some(i) {
                                         a.select(i, cx);
                                         a.resume_selected(cx);
                                     }
@@ -649,6 +695,48 @@ impl NullwaveApp {
                             .h_full(),
                         )
                         .child(
+                            action(("files", i), "打开项目文件", cx, move |a, w, cx| {
+                                if a.current == Some(i) {
+                                    a.toggle_files(w, cx);
+                                } else {
+                                    a.select(i, cx);
+                                    if !a.projects[i].files {
+                                        a.act(Action::Files, cx);
+                                    }
+                                }
+                            })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |app, e, _, cx| {
+                                    app.project_menu_at(
+                                        owner,
+                                        file_actions::MenuTarget::Files,
+                                        e,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .w(px(23. * s))
+                            .h(px(28.))
+                            .rounded(px(6.))
+                            .hover(|d| d.bg(theme_tint(theme_text(), 17))),
+                        )
+                        .child(
+                            action(
+                                format!("project-room-{owner}"),
+                                "打开此项目的协作室",
+                                cx,
+                                move |a, _, cx| a.room_open_project(owner, cx),
+                            )
+                            .w(px(23. * s))
+                            .h(px(28.))
+                            .rounded(px(6.))
+                            .when(active_room_project, |d| {
+                                d.bg(theme_tint(theme_accent(), 24))
+                            })
+                            .hover(|d| d.bg(theme_tint(theme_text(), 17))),
+                        )
+                        .child(
                             action(("plus", i), "启动工具", cx, move |a, window, cx| {
                                 a.select(i, cx);
                                 a.act(Action::Panel(Panel::Tools), cx);
@@ -658,30 +746,7 @@ impl NullwaveApp {
                             .w(px(29.))
                             .h(px(28.)),
                         ),
-                )
-                .when(expanded, |d| {
-                    d.child(
-                        action(("files", i), "文件", cx, move |a, w, cx| {
-                            if a.current == Some(i) {
-                                a.toggle_files(w, cx);
-                            } else {
-                                a.select(i, cx);
-                                if !a.projects[i].files {
-                                    a.act(Action::Files, cx);
-                                }
-                            }
-                        })
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |app, e, _, cx| {
-                                app.project_menu_at(owner, file_actions::MenuTarget::Files, e, cx);
-                            }),
-                        )
-                        .mt(px(2.))
-                        .ml(px(PROJECT_CHILD_INSET))
-                        .h(px(27. * s)),
-                    )
-                });
+                );
             section = section.child(header);
             if expanded {
                 use sidebar::Row;
@@ -718,7 +783,7 @@ impl NullwaveApp {
                 }
                 let mut unnamed = 0;
                 let mut skipped = 0.;
-                for block in p.sidebar_blocks() {
+                for block in p.sidebar_blocks_excluding(&scheduled_threads) {
                     let (group, entries) = match block {
                         sidebar::Block::Session(entry) => (None, vec![entry]),
                         sidebar::Block::Group(i, entries) => {
@@ -741,17 +806,17 @@ impl NullwaveApp {
                                     .conversation_id()
                                     .and_then(|id| summaries.get(id).copied());
                                 let n = if let Some(row) = summary.filter(|row| {
-                                !row.title.trim().is_empty() && (matches!(slot.kind, Kind::Cli(0, _)) ||
-                                    matches!(&slot.kind,Kind::Chat(c) if c.title.trim().is_empty()))
-                            }) {
-                                std::borrow::Cow::Borrowed(row.title.as_str())
-                            } else if matches!(&slot.kind, Kind::Chat(c) if c.title.trim().is_empty())
-                            {
-                                unnamed += 1;
-                                std::borrow::Cow::Owned(format!("新会话 {unnamed}"))
-                            } else {
-                                std::borrow::Cow::Borrowed(slot.label())
-                            };
+                                    !row.title.trim().is_empty()
+                                        && (matches!(slot.kind, Kind::Cli(0, _))
+                                            || matches!(&slot.kind, Kind::Chat(c) if c.title.trim().is_empty()))
+                                }) {
+                                    std::borrow::Cow::Borrowed(row.title.as_str())
+                                } else if matches!(&slot.kind, Kind::Chat(c) if c.title.trim().is_empty()) {
+                                    unnamed += 1;
+                                    std::borrow::Cow::Owned(format!("新会话 {unnamed}"))
+                                } else {
+                                    std::borrow::Cow::Borrowed(slot.label())
+                                };
                                 (
                                     selected && !p.files && p.selected == Some(slot.id),
                                     n,
@@ -883,7 +948,6 @@ impl NullwaveApp {
             projects: self.projects.len(),
             hint: !live_fields && hint,
             zoom: if live_fields { 100 } else { self.scale },
-            collaboration_active: self.panel == Some(Panel::Room),
         };
         let mut side = col().relative().w(px(w)).flex_none().h_full().child(
             at(0., 0.).child(
@@ -891,7 +955,8 @@ impl NullwaveApp {
                     .region(art, w + 8., h, (0., 44.), self.aurora, window),
             ),
         );
-        side = side.child(at(0., 161. - dy).child(self.art.region(
+        let activity_top = 113. - dy;
+        side = side.child(at(0., activity_top).child(self.art.region(
             Art::Activity {
                 running: running.min(99),
                 animating,
@@ -899,7 +964,7 @@ impl NullwaveApp {
             },
             w,
             50.,
-            (0., 205. - dy),
+            (0., activity_top + 44.),
             self.aurora,
             window,
         )));
@@ -917,69 +982,13 @@ impl NullwaveApp {
                 ),
             );
         }
-        let room_active = self.panel == Some(Panel::Room);
-        let collaboration_top =
-            crate::quartz::artwork::collaboration_navigation_top(compact) - SIDEBAR_ARTWORK_TOP;
-        side = side.child(
-            at(10., collaboration_top).child(
-                action(
-                    "sidebar-collaboration",
-                    "任务协作室  ⇧⌘W",
-                    cx,
-                    |app, _, cx| app.act(Action::Panel(Panel::Room), cx),
-                )
-                .justify_start()
-                .w(px(w - 20.))
-                .h(px(24.))
-                .px(px(8.))
-                .gap(px(7.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(if room_active {
-                    theme_tint(theme_accent(), 92)
-                } else {
-                    theme_highlight(12)
-                })
-                .bg(if room_active {
-                    theme_tint(theme_accent(), 45)
-                } else {
-                    theme_highlight(7)
-                })
-                .child(self.symbol(
-                    "point.3.connected.trianglepath.dotted",
-                    11,
-                    if room_active {
-                        theme_accent()
-                    } else {
-                        theme_muted()
-                    },
-                    14.,
-                    window,
-                ))
-                .child(
-                    label(
-                        "任务协作室",
-                        10.5,
-                        if room_active {
-                            theme_accent()
-                        } else {
-                            theme_text()
-                        },
-                    )
-                    .font_weight(Weight::SEMIBOLD),
-                )
-                .child(div().flex_1())
-                .child(label("⇧⌘W", 8.5, theme_muted()).font_family(MONO))
-                .child(self.symbol("chevron.right", 8, theme_muted(), 10., window)),
-            ),
-        );
         side = side
             .child(
-                at(w - 39., 219. - dy)
+                at(w - 39., 195. - dy)
                     .child(button("新建项目", Action::Create, cx).w(px(29.)).h(px(28.))),
             )
             .child(
-                at(10., 253. - dy)
+                at(10., 229. - dy)
                     .right(px(10.))
                     .h(px(28.))
                     .rounded(px(5.))
@@ -1171,6 +1180,7 @@ impl NullwaveApp {
 impl Render for NullwaveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.appearance.render(window);
+        self.update_input_caret(window, cx);
         if self.settings_window == Some(window.window_handle()) {
             return col()
                 .relative()
@@ -1350,7 +1360,7 @@ impl Render for NullwaveApp {
             .on_action(
                 cx.listener(|a, _: &FindReferences, w, cx| a.find_references_at_cursor(w, cx)),
             )
-            .on_action(cx.listener(|a, _: &CloseTab, w, cx| {
+            .capture_action(cx.listener(|a, _: &CloseTab, w, cx| {
                 if a.lens_open() {
                     a.dismiss_lens();
                     cx.notify();
@@ -1361,11 +1371,13 @@ impl Render for NullwaveApp {
                 } else if a.current.is_some() {
                     a.act(Action::CloseTab, cx);
                 }
+                cx.stop_propagation();
             }))
             .on_key_down(cx.listener(Self::key))
             .on_mouse_up(MouseButton::Left, cx.listener(|a, _, _, _| a.finish_drag()))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|a, _, _, _| a.finish_drag()))
-            .on_mouse_move(cx.listener(move |a, e: &gpui::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(move |a, e: &gpui::MouseMoveEvent, window, cx| {
+                a.drag_composer(e, window, cx);
                 let x = f32::from(e.position.x);
                 let y = f32::from(e.position.y);
                 match a.drag {
@@ -1453,7 +1465,15 @@ impl Render for NullwaveApp {
             self.visible_chat = Some(chat.visible.clone());
         }
         let mut middle = row().w_full().h(px((h - 78.).max(1.))).flex_none();
-        let running = self.status_counts().running;
+        // Read the live slot state for the compositor animation. The overview
+        // index remains the source for badges and filters, while this signal
+        // must react immediately to app-server turn transitions.
+        let running = self
+            .projects
+            .iter()
+            .flat_map(|project| &project.slots)
+            .filter(|slot| slot.activity() == activity::Activity::Running)
+            .count();
         let animating = self.sidebar && running > 0 && self.art.animate_status;
         self.art.update_beam(window, l.side, animating);
         if self.sidebar {
@@ -1587,6 +1607,29 @@ impl Render for NullwaveApp {
         if let Some(panel) = self.panel {
             root = root.child(self.overlay(panel, w, h, window, cx));
         }
+        root = root
+            .drag_over::<session_tools::InspectorTabDrag>(|style, _, window, _| {
+                let viewport = f32::from(window.viewport_size().width);
+                let pointer = f32::from(window.mouse_position().x);
+                if pointer >= viewport * 0.55 {
+                    style.border_r_2().border_color(rgb(theme_accent()))
+                } else {
+                    style
+                }
+            })
+            .on_drop(
+                cx.listener(|app, _: &session_tools::InspectorTabDrag, window, cx| {
+                    let viewport = f32::from(window.viewport_size().width);
+                    let pointer = f32::from(window.mouse_position().x);
+                    if app.inspector_stacked && pointer >= viewport * 0.55 {
+                        app.inspector_stacked = false;
+                        if !app.isolated {
+                            store::set_string("nullwave.conversationSplitAxis", "sideBySide");
+                        }
+                        cx.notify();
+                    }
+                }),
+            );
         self.gallery_overlay(root, w, h, cx)
     }
 }

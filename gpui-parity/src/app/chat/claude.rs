@@ -151,8 +151,8 @@ impl Claude {
             | Request::QueueStart(_)
             | Request::QueueList
             | Request::Review
-            | Request::Models
             | Request::Skills(_)
+            | Request::ComposerRpc { .. }
             | Request::Answer(..) => {
                 anyhow::bail!("请求仅支持 Codex")
             }

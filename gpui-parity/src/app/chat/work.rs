@@ -1,6 +1,8 @@
 //! A completion or output chunk can arrive after another item. The identity
 //! is the pair (turn, item), including when replaying a read-only snapshot.
+use super::super::syntax;
 use super::*;
+use std::path::Path;
 use workbench_core::work_summary::{Kind, Work, agent_active};
 
 fn clipped(text: &str, n: usize) -> String {
@@ -106,7 +108,65 @@ fn display_command<'a>(raw: &'a str, parsed: Option<&'a str>) -> &'a str {
     raw
 }
 
+// Explicit creates and deletes contain file contents, updates carry a patch.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) struct ChangeLines {
+    pub added: usize,
+    pub removed: usize,
+}
+impl ChangeLines {
+    fn parse(kind: Kind, explicit: bool, diff: &str) -> Self {
+        if explicit && matches!(kind, Kind::Added | Kind::Deleted) {
+            let n = diff.lines().count();
+            return if kind == Kind::Added {
+                Self {
+                    added: n,
+                    removed: 0,
+                }
+            } else {
+                Self {
+                    added: 0,
+                    removed: n,
+                }
+            };
+        }
+        let counts = workbench_core::git::diff_counts(diff.as_bytes());
+        if counts.hunks > 0 {
+            return Self {
+                added: counts.added,
+                removed: counts.removed,
+            };
+        }
+        // Some patchUpdated notifications have no hunk header.
+        let mut result = Self::default();
+        for line in diff.lines() {
+            if line.starts_with('+') && !line.starts_with("+++ ") {
+                result.added += 1;
+            }
+            if line.starts_with('-') && !line.starts_with("--- ") {
+                result.removed += 1;
+            }
+        }
+        result
+    }
+    fn merge(&mut self, other: Self) {
+        self.added += other.added;
+        self.removed += other.removed;
+    }
+}
+
+fn headline(text: &str) -> String {
+    clipped(
+        text.split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
+            .next()
+            .unwrap_or_default()
+            .trim(),
+        512,
+    )
+}
+
 pub(in crate::app) struct Operation {
+    files: Vec<(String, ChangeLines)>,
     id: String,
     turn: String,
     actions: Vec<(Kind, String)>,
@@ -117,6 +177,7 @@ pub(in crate::app) struct Operation {
     pub change: bool,
     pub exit_code: Option<i64>,
     pub duration_ms: Option<u64>,
+    pub syntax: Vec<syntax::Span>,
     pub input: String,
     pub title: String,
     pub detail: String,
@@ -156,6 +217,24 @@ impl Operation {
     }
 
     pub fn labels(&self) -> Vec<(&'static str, String)> {
+        if !self.files.is_empty() {
+            let mut title = self.label();
+            for (path, lines) in &self.files {
+                title.push_str(" · ");
+                title.push_str(&headline(path.rsplit('/').next().unwrap_or(path)));
+                if lines.added > 0 {
+                    title.push_str(&format!(" +{}", lines.added));
+                }
+                if lines.removed > 0 {
+                    title.push_str(&format!(
+                        "{}−{}",
+                        if lines.added > 0 { ", " } else { " " },
+                        lines.removed
+                    ));
+                }
+            }
+            return vec![(self.symbol(), clipped(&title, 16 * 1024))];
+        }
         if self.commands.is_empty() {
             return vec![(self.symbol(), self.label())];
         }
@@ -171,6 +250,12 @@ impl Operation {
             .collect::<Vec<_>>()
             .join(" · ");
         vec![(icon, self.status_label(&clipped(&phrase, 4096)))]
+    }
+    pub fn change_lines(&self, index: usize) -> Option<ChangeLines> {
+        self.files.get(index).map(|(_, lines)| *lines)
+    }
+    pub fn file_changes(&self) -> &[(String, ChangeLines)] {
+        &self.files
     }
     pub fn subtitle(&self) -> &'static str {
         if self.command {
@@ -199,7 +284,7 @@ impl Operation {
         } else {
             "已"
         };
-        format!("{prefix}{phrase}")
+        format!("{prefix}{}", headline(phrase))
     }
     pub(in crate::app) fn parse(item: &Value, turn: &str, started: bool) -> Option<Self> {
         let id = item["id"].as_str().unwrap_or_default();
@@ -255,10 +340,13 @@ impl Operation {
                 images.push(Arc::from(format!("data:{mime};base64,{data}")));
             }
         }
+        let mut files = Vec::<(String, ChangeLines)>::new();
         let mut actions = Vec::new();
         let mut commands = Vec::new();
         let mut input = String::new();
         let mut detail = String::new();
+        let mut syntax_spans = Vec::new();
+        let mut syntax_budget = syntax::MAX_DIFF_INPUT;
         let mut phrase = String::new();
         let title = match ty {
             "commandExecution" | "command_execution" => {
@@ -312,7 +400,7 @@ impl Operation {
                         _ => {
                             phrase = format!(
                                 "运行 {}",
-                                clipped(action["command"].as_str().unwrap_or(&display), 320)
+                                headline(action["command"].as_str().unwrap_or(&display))
                             );
                             Kind::Run
                         }
@@ -329,7 +417,7 @@ impl Operation {
             }
             "fileChange" | "file_change" => {
                 let mut combined = None;
-                let mut names = std::collections::HashSet::new();
+                let mut names = std::collections::HashMap::new();
                 for change in item["changes"].as_array().into_iter().flatten().take(512) {
                     let k = &change["kind"];
                     let Some(path) = change["path"]
@@ -342,7 +430,13 @@ impl Operation {
                     };
                     let diff = change["diff"].as_str().or(k["diff"].as_str()).unwrap_or("");
                     let kind = change_kind(change, diff);
-                    names.insert(path);
+                    let i = *names.entry(path).or_insert_with(|| {
+                        files.push((path.to_owned(), ChangeLines::default()));
+                        files.len() - 1
+                    });
+                    let explicit =
+                        k.is_string() || k["type"].is_string() || change["changeType"].is_string();
+                    files[i].1.merge(ChangeLines::parse(kind, explicit, diff));
                     actions.push((kind, path.to_owned()));
                     combined = Some(if combined.is_some_and(|old| old != kind) {
                         Kind::Mixed
@@ -350,6 +444,18 @@ impl Operation {
                         kind
                     });
                     detail.push_str(&format!("{} {path}\n", verb(kind)));
+                    // App-server updates replay the whole growing patch many
+                    // times while an edit is running. Highlight once the
+                    // operation is settled, so transcript replay stays cheap.
+                    if !running && diff.len() <= syntax_budget {
+                        syntax_spans.extend(syntax::diff_source(
+                            Path::new(path),
+                            diff,
+                            detail.len(),
+                            &|| false,
+                        ));
+                        syntax_budget -= diff.len();
+                    }
                     detail.push_str(diff);
                     detail.push('\n');
                 }
@@ -450,7 +556,12 @@ impl Operation {
             }
             "contextCompaction" => {
                 actions.push((Kind::Compact, String::new()));
-                phrase = "压缩会话上下文".into();
+                phrase = item["title"]
+                    .as_str()
+                    .or(item["message"].as_str())
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| clipped(text, 512))
+                    .unwrap_or_else(|| "压缩会话上下文".into());
                 phrase.clone()
             }
             "imageView"
@@ -507,11 +618,13 @@ impl Operation {
             },
             turn: turn.to_owned(),
             commands,
+            files,
             images,
             command: matches!(ty, "commandExecution" | "command_execution"),
             change: matches!(ty, "fileChange" | "file_change"),
             exit_code: item["exitCode"].as_i64(),
             duration_ms: item["durationMs"].as_u64(),
+            syntax: syntax_spans,
             input,
             actions,
             title,
@@ -574,6 +687,9 @@ impl WorkGroup {
             }
             self.failed |= op.failed;
             interrupted |= op.interrupted;
+            if op.change && op.actions.is_empty() {
+                continue;
+            }
             if op.actions.is_empty() {
                 counts.add(Kind::Run, b"", 1);
             }
@@ -683,7 +799,11 @@ impl Chat {
             if op.detail.is_empty() {
                 op.detail = std::mem::take(&mut prev.detail)
             }
+            if op.syntax.is_empty() {
+                op.syntax = std::mem::take(&mut prev.syntax);
+            }
             if op.actions.is_empty() && !prev.actions.is_empty() {
+                op.files = std::mem::take(&mut prev.files);
                 op.actions = std::mem::take(&mut prev.actions);
                 op.commands = std::mem::take(&mut prev.commands);
                 op.phrase = std::mem::take(&mut prev.phrase);
@@ -726,6 +846,99 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multiline_commands_have_one_baseline_and_keep_full_input() {
+        let item = json!({"type":"commandExecution","id":"c","command":"cat <<EOF\nabc\nEOF","commandActions":[{"type":"unknown","command":"cat <<EOF\r\nabc\nEOF"}]});
+        let op = Operation::parse(&item, "turn", false).unwrap();
+        assert_eq!(op.labels()[0].1, "已运行 cat <<EOF");
+        assert_eq!(op.input, "cat <<EOF\nabc\nEOF");
+    }
+
+    #[test]
+    fn totals_group_paths_and_ignore_rejected_or_pending_edits() {
+        let mut chat = Chat::default();
+        let patch = json!({"turnId":"a","itemId":"x","changes":[
+            {"path":"src/界面.rs","kind":"update","diff":"--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new"},
+            {"path":"src/界面.rs","kind":"update","diff":"+more"},
+            {"path":"docs.md","kind":"add","diff":"one\ntwo\n"},
+            {"path":"old.md","kind":"delete","diff":"old"}]});
+        chat.record_operation(Operation::patch(&patch).unwrap());
+        chat.record_operation(
+            Operation::parse(
+                &json!({"type":"fileChange","id":"x","status":"completed"}),
+                "a",
+                false,
+            )
+            .unwrap(),
+        );
+        chat.record_operation(Operation::parse(&json!({"type":"fileChange","id":"y","status":"declined","changes":[{"path":"skip","kind":"add","diff":"text"}]}), "a", false).unwrap());
+        assert_eq!(chat.work[&0].items[0].labels().len(), 1);
+        assert_eq!(
+            chat.work[&0].items[0].change_lines(0),
+            Some(ChangeLines {
+                added: 2,
+                removed: 1
+            })
+        );
+        assert_eq!(
+            chat.work[&0].items[0].labels()[0].1,
+            "已变更 3 个文件 · 界面.rs +2, −1 · docs.md +2 · old.md −1"
+        );
+    }
+
+    #[test]
+    fn file_change_preview_keeps_source_syntax_ranges() {
+        let diff = "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-pub fn old() {}\n+pub fn ready() -> bool { true }\n";
+        let running = Operation::parse(
+            &json!({
+                "type":"fileChange",
+                "id":"syntax-preview-running",
+                "status":"inProgress",
+                "changes":[{"path":"src/main.rs","kind":"update","diff":diff}]
+            }),
+            "turn",
+            true,
+        )
+        .unwrap();
+        assert!(running.syntax.is_empty());
+
+        let item = json!({
+            "type":"fileChange",
+            "id":"syntax-preview",
+            "status":"completed",
+            "changes":[{
+                "path":"src/main.rs",
+                "kind":"update",
+                "diff":diff
+            }]
+        });
+        let op = Operation::parse(&item, "turn", false).unwrap();
+        let word = op.detail.find("fn ").unwrap();
+        assert!(
+            op.syntax
+                .iter()
+                .any(|span| { span.range.contains(&word) && span.role == syntax::Role::Keyword })
+        );
+        let string = op.detail.find("ready").unwrap();
+        assert!(op.syntax.iter().any(|span| span.range.contains(&string)));
+    }
+
+    #[test]
+    fn compaction_uses_server_title_when_present() {
+        let op = Operation::parse(
+            &json!({
+                "type":"contextCompaction",
+                "id":"compact",
+                "status":"inProgress",
+                "title":"服务端提供的状态标题"
+            }),
+            "turn",
+            false,
+        )
+        .unwrap();
+        assert_eq!(op.label(), "正在服务端提供的状态标题");
+    }
+
     #[test]
     fn late_completion_updates_the_original_row_and_does_not_join_turns() {
         let mut chat = Chat::default();

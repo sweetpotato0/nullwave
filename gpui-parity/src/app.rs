@@ -19,6 +19,7 @@ pub(crate) mod meter;
 mod new_project;
 pub(crate) mod palette;
 mod restore;
+mod room;
 mod schedule;
 mod scheduling;
 mod session_actions;
@@ -358,6 +359,10 @@ pub(crate) fn theme_index() -> usize {
     THEME_INDEX.load(Ordering::Acquire)
 }
 
+pub(crate) fn theme_is_light() -> bool {
+    theme_palette().light
+}
+
 fn theme_palette() -> ThemePalette {
     THEMES[theme_index()]
 }
@@ -581,9 +586,11 @@ struct GitCommit {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum RoomSection {
-    Tasks,
     #[default]
+    Tasks,
+    Inbox,
     Discussion,
+    TaskGraph,
     Agents,
     Artifacts,
     Memory,
@@ -609,12 +616,14 @@ enum Field {
     ScheduleName,
     SchedulePrompt,
     ScheduleModel,
+    RoomSearch,
     RoomTitle,
     RoomObjective,
     RoomSuccess,
     RoomAgentRole,
     RoomAgentName,
     RoomAgentCapability,
+    RoomAgentModel,
     RoomMessage,
     RoomReviewComment,
     GitLensQuery,
@@ -649,7 +658,6 @@ enum Action {
     CloseTab,
     RoomNew,
     RoomCreate,
-    RoomStartTask(usize),
     RoomToggleAgentMenu,
     RoomStartAgent(usize),
     RoomInvite,
@@ -659,8 +667,6 @@ enum Action {
     RoomProfileSubmit,
     RoomProfileReset,
     RoomSaveAgentTemplate,
-    RoomApproval(usize, bool),
-    RoomTransition(usize, RoomTransition),
     RoomSend,
     RoomLoadEarlier,
     RoomLoadMoreTasks,
@@ -1187,6 +1193,7 @@ pub(crate) struct NullwaveApp {
     decoding_image: bool,
     selection: std::ops::Range<usize>,
     marked: String,
+    input_state: input::InputState,
     projects: Vec<Project>,
     current: Option<usize>,
     archives: Vec<SavedProject>,
@@ -1248,7 +1255,6 @@ pub(crate) struct NullwaveApp {
     room_starting_agent_tasks: std::collections::HashSet<(PathBuf, String, Option<String>)>,
     room_has_more_messages: bool,
     room_loading_more_messages: bool,
-    room_has_more_tasks: bool,
     room_loading_more_tasks: bool,
     room_form: bool,
     room_invite_form: bool,
@@ -1264,13 +1270,21 @@ pub(crate) struct NullwaveApp {
     room_agent_role: String,
     room_agent_name: String,
     room_agent_capability: String,
+    room_agent_model: String,
+    room_model_options: Vec<Value>,
+    room_model_loading: bool,
+    room_model_error: Option<String>,
+    room_model_picker_open: bool,
+    room_model_request: Option<(Uuid, String)>,
     room_agent_template_id: Option<String>,
     room_agent_edit_id: Option<String>,
     room_agent_has_profile: bool,
+    room_template_editing: bool,
     room_agent_menu: bool,
     room_task_id: Option<String>,
     room_breadcrumb: Option<RoomBreadcrumb>,
     room_project: Option<PathBuf>,
+    room: room::State,
     room_drafts: std::collections::HashMap<(PathBuf, String), RoomDraft>,
     picker: composer::Picker,
     room_scroll: gpui::ScrollHandle,
@@ -1353,6 +1367,7 @@ impl NullwaveApp {
             decoding_image: false,
             selection: usize::MAX..usize::MAX,
             marked: String::new(),
+            input_state: Default::default(),
             projects: vec![],
             current: None,
             archives: vec![],
@@ -1419,7 +1434,6 @@ impl NullwaveApp {
             room_starting_agent_tasks: Default::default(),
             room_has_more_messages: false,
             room_loading_more_messages: false,
-            room_has_more_tasks: false,
             room_loading_more_tasks: false,
             room_form: false,
             room_invite_form: false,
@@ -1435,13 +1449,21 @@ impl NullwaveApp {
             room_agent_role: String::new(),
             room_agent_name: String::new(),
             room_agent_capability: String::new(),
+            room_agent_model: String::new(),
+            room_model_options: Vec::new(),
+            room_model_loading: false,
+            room_model_error: None,
+            room_model_picker_open: false,
+            room_model_request: None,
             room_agent_template_id: None,
             room_agent_edit_id: None,
             room_agent_has_profile: false,
+            room_template_editing: false,
             room_agent_menu: false,
             room_task_id: None,
             room_breadcrumb: None,
             room_project: None,
+            room: Default::default(),
             room_drafts: Default::default(),
             picker: Default::default(),
             room_scroll: Default::default(),
@@ -1822,8 +1844,12 @@ impl NullwaveApp {
     fn focus(&mut self, field: Field) {
         if self.field != field {
             self.marked.clear();
+            self.input_state = Default::default();
             self.selection = usize::MAX..usize::MAX;
             self.field = field;
+            if field != Field::RoomSearch {
+                self.room.quick_open_candidates = None;
+            }
             if field != Field::Composer {
                 self.composer_image_menu = false;
                 self.picker = Default::default();
@@ -1831,35 +1857,6 @@ impl NullwaveApp {
         }
     }
 
-    /// Insert one of the composer prefixes while preserving the draft owned by
-    /// the current project or the active Codex slot.
-    pub(super) fn append_composer_hint(&mut self, token: &'static str, cx: &mut Context<Self>) {
-        let Some(project) = self.project_mut() else {
-            return;
-        };
-        let draft = if project.selected.is_none() {
-            &mut project.draft
-        } else {
-            let Some(Kind::Chat(chat)) = project
-                .selected
-                .and_then(|id| project.slot_mut(id))
-                .map(|slot| &mut slot.kind)
-            else {
-                return;
-            };
-            &mut chat.draft
-        };
-        if draft.len() + 2 > 65536 {
-            return;
-        }
-        if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
-            draft.push(' ');
-        }
-        draft.push_str(token);
-        self.focus(Field::Composer);
-        self.selection = usize::MAX..usize::MAX;
-        self.complete(cx);
-    }
     fn open_slot(&mut self, i: usize, id: Uuid, cx: &mut Context<Self>) {
         if self.projects.get(i).and_then(|p| p.slot(id)).is_none() {
             return;
@@ -2082,7 +2079,6 @@ impl NullwaveApp {
             Action::Panel(_)
                 | Action::RoomNew
                 | Action::RoomCreate
-                | Action::RoomStartTask(_)
                 | Action::RoomToggleAgentMenu
                 | Action::RoomStartAgent(_)
                 | Action::RoomInvite
@@ -2092,8 +2088,6 @@ impl NullwaveApp {
                 | Action::RoomProfileSubmit
                 | Action::RoomProfileReset
                 | Action::RoomSaveAgentTemplate
-                | Action::RoomApproval(_, _)
-                | Action::RoomTransition(_, _)
                 | Action::RoomSend
                 | Action::RoomLoadEarlier
                 | Action::RoomLoadMoreTasks
@@ -2137,7 +2131,6 @@ impl NullwaveApp {
             Action::Panel(panel) => self.toggle(panel, cx),
             Action::RoomNew => self.room_new(),
             Action::RoomCreate => self.room_create(cx),
-            Action::RoomStartTask(index) => self.room_start_task(index, cx),
             Action::RoomToggleAgentMenu => {
                 self.room_agent_menu = !self.room_agent_menu;
                 cx.notify();
@@ -2149,10 +2142,6 @@ impl NullwaveApp {
             Action::RoomProfileEdit(index) => self.room_edit_agent_profile(index, cx),
             Action::RoomProfileReset => self.room_reset_agent_profile(cx),
             Action::RoomSaveAgentTemplate => self.room_save_agent_template(cx),
-            Action::RoomApproval(index, approved) => self.room_approval(index, approved, cx),
-            Action::RoomTransition(index, transition) => {
-                self.room_transition(index, transition, cx)
-            }
             Action::RoomSend => self.room_send(cx),
             Action::RoomLoadEarlier => self.room_load_earlier_messages(cx),
             Action::RoomLoadMoreTasks => self.room_load_more_tasks(cx),
@@ -2407,6 +2396,12 @@ impl NullwaveApp {
             self.show_settings(cx);
             return;
         }
+        if self.panel == Some(Panel::SessionUsage)
+            && panel != Panel::SessionUsage
+            && let Some(project) = self.project_mut()
+        {
+            project.inspector.cancel_usage();
+        }
         self.archive_delete = None;
         self.panel_revision.cancel();
         self.room_message_revision.cancel();
@@ -2414,9 +2409,17 @@ impl NullwaveApp {
         self.room_loading_more_messages = false;
         self.room_loading_more_tasks = false;
         self.room_refresh.cancel();
+        self.room.opening = None;
+        self.room.loading = false;
+        self.room.pending.clear();
         self.collaboration_usage.clear();
         self.usage = Default::default();
         if self.panel == Some(panel) {
+            if panel == Panel::SessionUsage
+                && let Some(project) = self.project_mut()
+            {
+                project.inspector.cancel_usage();
+            }
             self.panel = None;
             self.schedule.close();
             self.room_form = false;
@@ -2772,6 +2775,7 @@ impl NullwaveApp {
         {
             return;
         }
+        let project_changed = self.room_project.as_ref() != project.as_ref();
         if let (Some(root), Some(id)) = (self.room_project.take(), self.room_task_id.take()) {
             let draft = RoomDraft {
                 message: std::mem::take(&mut self.room_message),
@@ -2782,10 +2786,10 @@ impl NullwaveApp {
                 self.room_drafts.insert((root, id), draft);
             }
         }
-        if self.room_project != project {
+        if project_changed {
             self.collaboration.clear();
+            self.room = Default::default();
             self.room_task_revision.cancel();
-            self.room_has_more_tasks = false;
             self.room_loading_more_tasks = false;
         }
         self.room_refresh.cancel();
@@ -2794,6 +2798,29 @@ impl NullwaveApp {
         self.room_has_more_messages = false;
         self.room_loading_more_messages = false;
         self.collaboration_snapshot = None;
+        self.room.inbox = Default::default();
+        self.room.timeline_page = 0;
+        self.room.relation_page = 0;
+        self.room.member_page = 0;
+        self.room.artifact_page = 0;
+        self.room.memory_pending_page = 0;
+        self.room.memory_active_page = 0;
+        self.room.package_page = 0;
+        self.room.open_artifact = None;
+        self.room.docs.clear();
+        self.room.page_docs.clear();
+        self.room.pages.clear();
+        self.room.page_loading.clear();
+        self.room.pending.clear();
+        self.room.opening = None;
+        self.room.error = None;
+        self.room.loading = false;
+        if project_changed {
+            self.room_form = false;
+        }
+        if task.is_some() {
+            self.room_section = RoomSection::Discussion;
+        }
         self.room_project = project;
         self.room_task_id = task;
         let draft = self
@@ -2818,7 +2845,7 @@ impl NullwaveApp {
         let project = self.project().map(|p| p.root.clone());
         if self.room_project != project {
             self.change_channel(project, None);
-            self.room_section = RoomSection::Discussion;
+            self.room_section = RoomSection::Tasks;
         }
         let Some(dir) = self.data.clone() else { return };
         let Some(root) = self.project().map(|p| p.root.clone()) else {
@@ -2826,72 +2853,146 @@ impl NullwaveApp {
         };
         let selected_task = self.room_task_id.clone();
         // A refresh must not invalidate a send or an outstanding history page.
+        self.room.loading = true;
+        self.room.error = None;
         let token = self.room_refresh.next();
+        let cancelled = token.clone();
+        let expected_task = selected_task.clone();
         let expected = root.clone();
         let task = cx.background_spawn(async move {
-            store::collaboration_snapshot(&dir, &root, selected_task.as_deref())
+            if cancelled.load(Ordering::Acquire) {
+                anyhow::bail!("已取消");
+            }
+            store::collaboration_snapshot(&dir, &root, selected_task.as_deref()).map(|snapshot| {
+                let docs = room::preview(&snapshot.messages, &cancelled);
+                let rows: Vec<_> = snapshot.tasks.iter().map(store::task_row).collect();
+                let inbox = room::Inbox::new(&snapshot, &rows);
+                (snapshot, docs, rows, inbox)
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |app, cx| {
-                if app.panel == Some(Panel::Room)
-                    && app.room_refresh.accepts(&token)
-                    && app
-                        .project()
-                        .is_some_and(|project| project.root == expected)
-                {
-                    match result {
-                        Ok(mut snapshot) => {
-                            let mut rows: Vec<_> =
-                                snapshot.tasks.iter().map(store::task_row).collect();
-                            if rows.len() >= 1000 && app.collaboration.len() > 1000 {
-                                let known = rows
-                                    .iter()
-                                    .map(|t| t.id.clone())
-                                    .collect::<std::collections::HashSet<_>>();
-                                rows.extend(
-                                    app.collaboration
-                                        .drain(..)
-                                        .filter(|t| !known.contains(&t.id)),
+            let _ =
+                this.update(cx, |app, cx| {
+                    if app.panel == Some(Panel::Room)
+                        && app.room_refresh.accepts(&token)
+                        && app.room_task_id == expected_task
+                        && app
+                            .project()
+                            .is_some_and(|project| project.root == expected)
+                    {
+                        app.room.loading = false;
+                        match result {
+                            Ok((mut snapshot, docs, mut rows, inbox)) => {
+                                let selected = app
+                                    .room_task_id
+                                    .clone()
+                                    .or_else(|| rows.first().map(|r| r.id.clone()));
+                                let section = app.room_section;
+                                app.change_channel(Some(expected), selected);
+                                app.room_section = section;
+                                if app.room.paged {
+                                    let ids = rows
+                                        .iter()
+                                        .map(|r| r.id.clone())
+                                        .collect::<std::collections::HashSet<_>>();
+                                    rows.extend(
+                                        app.collaboration
+                                            .drain(..)
+                                            .filter(|row| !ids.contains(&row.id)),
+                                    );
+                                } else {
+                                    app.room.cursor = snapshot.task_cursor.take();
+                                }
+                                app.collaboration = rows;
+                                if app.room.task_cursor.as_ref().is_none_or(|id| {
+                                    !app.collaboration.iter().any(|row| &row.id == id)
+                                }) {
+                                    app.room.task_cursor = app.room_task_id.clone().or_else(|| {
+                                        app.collaboration.first().map(|row| row.id.clone())
+                                    });
+                                }
+                                app.room.docs.extend(docs);
+                                let follow = app.collaboration_snapshot.is_none()
+                                    || near_bottom(&app.room_scroll);
+                                let previous = app
+                                    .collaboration_snapshot
+                                    .take()
+                                    .map(|s| s.messages)
+                                    .unwrap_or_default();
+                                app.room_has_more_messages = merge_messages(
+                                    &mut snapshot.messages,
+                                    previous,
+                                    app.room_has_more_messages,
                                 );
-                            } else {
-                                app.room_has_more_tasks = rows.len() >= 1000;
+                                let keep = snapshot
+                                    .messages
+                                    .iter()
+                                    .filter_map(|m| m["id"].as_str())
+                                    .collect::<std::collections::HashSet<_>>();
+                                app.room.docs.retain(|id, _| keep.contains(id.as_str()));
+                                app.room
+                                    .page_docs
+                                    .retain(|(id, _), _| keep.contains(id.as_str()));
+                                app.room.pages.retain(|id, _| keep.contains(id.as_str()));
+                                app.room
+                                    .page_loading
+                                    .retain(|(id, _)| keep.contains(id.as_str()));
+                                app.room.inbox = inbox;
+                                app.collaboration_snapshot = Some(snapshot);
+                                if let Some(id) = app.room.open_artifact.take()
+                                    && app.room_section == RoomSection::Artifacts
+                                    && let Some(i) =
+                                        app.collaboration_snapshot.as_ref().and_then(|s| {
+                                            s.artifacts.iter().position(|v| v["id"] == id)
+                                        })
+                                {
+                                    app.room_load_artifact(i, cx);
+                                }
+                                app.room_finish_open(cx);
+                                if follow
+                                    && !app.room_loading_more_messages
+                                    && app.room_prepend_height.is_none()
+                                {
+                                    app.room_scroll.scroll_to_bottom();
+                                }
                             }
-                            app.collaboration = rows;
-                            let selected = app
-                                .room_task_id
-                                .clone()
-                                .or_else(|| app.collaboration.first().map(|row| row.id.clone()));
-                            app.change_channel(Some(expected), selected);
-                            let follow = app.collaboration_snapshot.is_none()
-                                || near_bottom(&app.room_scroll);
-                            let previous = app
-                                .collaboration_snapshot
-                                .take()
-                                .map(|s| s.messages)
-                                .unwrap_or_default();
-                            app.room_has_more_messages = merge_messages(
-                                &mut snapshot.messages,
-                                previous,
-                                app.room_has_more_messages,
-                            );
-                            app.collaboration_snapshot = Some(snapshot);
-                            if follow
-                                && !app.room_loading_more_messages
-                                && app.room_prepend_height.is_none()
-                            {
-                                app.room_scroll.scroll_to_bottom();
+                            Err(error) => {
+                                app.room.opening = None;
+                                app.room.error = Some(format!("读取协作工作区失败 · {error}"));
                             }
                         }
-                        Err(error) => app.notice = format!("读取协作工作区失败 · {error}"),
+                        cx.notify();
                     }
-                    cx.notify();
-                }
-            });
+                });
         })
         .detach();
     }
 
+    fn room_navigate(&mut self, section: RoomSection, cx: &mut Context<Self>) {
+        self.room.opening = None;
+        self.focus(Field::None);
+        self.room.quick_open_candidates = None;
+        self.room_section = section;
+        self.room_agent_menu = false;
+        self.room_mention_picker_open = false;
+        cx.notify();
+    }
+    pub(super) fn room_open_project(&mut self, instance: Uuid, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .projects
+            .iter()
+            .position(|project| project.instance == instance)
+        else {
+            return;
+        };
+        self.select(index, cx);
+        self.panel = Some(Panel::Room);
+        self.room_section = RoomSection::Tasks;
+        self.focus(Field::None);
+        self.refresh_room(cx);
+        cx.notify();
+    }
     fn room_new(&mut self) {
         if self.project().is_none() {
             self.notice = "请先打开项目再创建协作任务".into();
@@ -2911,19 +3012,11 @@ impl NullwaveApp {
         self.focus(Field::RoomTitle);
     }
 
-    fn room_select(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(task) = self.collaboration.get(index) else {
+    fn room_load_more_tasks(&mut self, cx: &mut Context<Self>) {
+        let Some(cursor) = self.room.cursor.clone() else {
             return;
         };
-        if self.room_task_id.as_deref() == Some(task.id.as_str()) {
-            return;
-        }
-        self.change_channel(self.room_project.clone(), Some(task.id.clone()));
-        self.refresh_room(cx);
-    }
-
-    fn room_load_more_tasks(&mut self, cx: &mut Context<Self>) {
-        if self.room_loading_more_tasks || !self.room_has_more_tasks {
+        if self.room_loading_more_tasks {
             return;
         }
         let Some(dir) = self.data.clone() else {
@@ -2934,11 +3027,11 @@ impl NullwaveApp {
             return;
         };
         let expected_root = root.clone();
-        let offset = self.collaboration.len();
+        let expected_cursor = cursor.clone();
         let token = self.room_task_revision.next();
         self.room_loading_more_tasks = true;
         let task =
-            cx.background_spawn(async move { store::collaboration_tasks(&dir, &root, offset) });
+            cx.background_spawn(async move { store::collaboration_tasks(&dir, &root, &cursor) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
@@ -2952,8 +3045,13 @@ impl NullwaveApp {
                 }
                 app.room_loading_more_tasks = false;
                 match result {
-                    Ok(rows) => {
-                        app.room_has_more_tasks = rows.len() == 1000;
+                    Ok((rows, next)) => {
+                        if app.room.cursor.as_ref() != Some(&expected_cursor) {
+                            cx.notify();
+                            return;
+                        }
+                        app.room.paged = true;
+                        app.room.cursor = next;
                         let known = app
                             .collaboration
                             .iter()
@@ -3240,7 +3338,11 @@ impl NullwaveApp {
                 if app.current == Some(project_index) {
                     app.activate(slot_id, cx);
                 }
-                if let Err(error) = app.request_slot(slot_id, Some(Request::Send(prompt)), cx) {
+                if let Err(error) = app.request_slot(
+                    slot_id,
+                    Some(Request::Scheduled(prompt, run.model.clone(), None)),
+                    cx,
+                ) {
                     app.notice = format!("Agent 会话启动失败 · {error}");
                     app.finish_collaboration_run(
                         expected_root.clone(),
@@ -3341,7 +3443,7 @@ impl NullwaveApp {
         }
         let success_conditions = self
             .room_success
-            .split(',')
+            .split([',', '，', '\n'])
             .map(str::trim)
             .filter(|condition| !condition.is_empty())
             .map(str::to_owned)
@@ -3429,9 +3531,13 @@ impl NullwaveApp {
         self.room_agent_role = "开发".into();
         self.room_agent_name = "新 Agent".into();
         self.room_agent_capability.clear();
+        self.room_agent_model.clear();
+        self.room_model_picker_open = false;
+        self.room_model_error = None;
         self.room_agent_template_id = None;
         self.room_agent_edit_id = None;
         self.room_agent_has_profile = false;
+        self.room_template_editing = false;
         self.focus(Field::RoomAgentRole);
         self.selection = usize::MAX..usize::MAX;
         cx.notify();
@@ -3451,9 +3557,55 @@ impl NullwaveApp {
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        self.room_agent_model = template["model"].as_str().unwrap_or_default().to_owned();
         self.room_agent_template_id = template["id"].as_str().map(str::to_owned);
         self.focus(Field::RoomAgentName);
         self.selection = usize::MAX..usize::MAX;
+        cx.notify();
+    }
+
+    fn room_load_models(&mut self, cx: &mut Context<Self>) {
+        if self.room_model_loading {
+            return;
+        }
+        let Some(project) = self.project() else {
+            self.room_model_error = Some("请先打开项目和一个会话".into());
+            cx.notify();
+            return;
+        };
+        let Some(owner) = project.selected else {
+            self.room_model_error = Some("请先打开一个会话以读取可用模型".into());
+            cx.notify();
+            return;
+        };
+        let Some(chat) = project.chat() else {
+            self.room_model_error = Some("当前会话不支持 app-server 模型列表".into());
+            cx.notify();
+            return;
+        };
+        let provider = chat.model_provider.clone();
+        let mut params = json!({"limit":100});
+        if let Some(provider) = provider {
+            params["modelProvider"] = json!(provider);
+        }
+        let token = Uuid::new_v4().to_string();
+        self.room_model_request = Some((owner, token.clone()));
+        self.room_model_loading = true;
+        self.room_model_error = None;
+        self.room_model_options.clear();
+        if let Err(error) = self.request_slot(
+            owner,
+            Some(Request::ComposerRpc {
+                token,
+                method: "model/list".into(),
+                params,
+            }),
+            cx,
+        ) {
+            self.room_model_request = None;
+            self.room_model_loading = false;
+            self.room_model_error = Some(error.to_string());
+        }
         cx.notify();
     }
 
@@ -3487,10 +3639,16 @@ impl NullwaveApp {
             .or_else(|| agent["capability"].as_str())
             .unwrap_or_default()
             .to_owned();
+        self.room_agent_model = profile
+            .and_then(|value| value["model"].as_str())
+            .unwrap_or_default()
+            .to_owned();
         self.room_agent_template_id = profile
             .and_then(|value| value["templateId"].as_str())
             .map(str::to_owned);
         self.room_agent_has_profile = profile.is_some();
+        self.room_template_editing = false;
+        self.room_model_picker_open = false;
         self.room_invite_form = true;
         self.focus(Field::RoomAgentRole);
         self.selection = usize::MAX..usize::MAX;
@@ -3509,6 +3667,8 @@ impl NullwaveApp {
         let role = self.room_agent_role.trim().to_owned();
         let name = self.room_agent_name.trim().to_owned();
         let capability = self.room_agent_capability.trim().to_owned();
+        let model = self.room_agent_model.trim().to_owned();
+        let model = (!model.is_empty()).then_some(model);
         if role.is_empty() || name.is_empty() {
             self.notice = "请填写角色和 Agent 名称".into();
             return;
@@ -3529,6 +3689,7 @@ impl NullwaveApp {
                     &role,
                     &name,
                     &capability,
+                    model.as_deref(),
                     template_id.as_deref(),
                 )?;
                 Ok(agent_id)
@@ -3540,6 +3701,7 @@ impl NullwaveApp {
                     &role,
                     &name,
                     &capability,
+                    model.as_deref(),
                     template_id.as_deref(),
                 )
             }
@@ -3561,6 +3723,9 @@ impl NullwaveApp {
                         app.room_agent_edit_id = None;
                         app.room_agent_template_id = None;
                         app.room_agent_has_profile = false;
+                        app.room_template_editing = false;
+                        app.room_agent_model.clear();
+                        app.room_model_picker_open = false;
                         app.focus(Field::None);
                         app.refresh_room(cx);
                     }
@@ -3601,6 +3766,7 @@ impl NullwaveApp {
                         app.room_agent_edit_id = None;
                         app.room_agent_has_profile = false;
                         app.room_agent_template_id = None;
+                        app.room_agent_model.clear();
                         app.focus(Field::None);
                         app.refresh_room(cx);
                     }
@@ -3623,13 +3789,28 @@ impl NullwaveApp {
         let role = self.room_agent_role.trim().to_owned();
         let name = self.room_agent_name.trim().to_owned();
         let capability = self.room_agent_capability.trim().to_owned();
+        let model = self.room_agent_model.trim().to_owned();
+        let model = (!model.is_empty()).then_some(model);
+        let template_id = self
+            .room_template_editing
+            .then(|| self.room_agent_template_id.clone())
+            .flatten();
+        let editing_template = self.room_template_editing;
         if role.is_empty() || name.is_empty() {
             self.notice = "请填写角色和 Agent 名称后保存模板".into();
             return;
         }
         let token = self.panel_revision.next();
         let task = cx.background_spawn(async move {
-            store::collaboration_save_agent_template(&dir, &root, None, &role, &name, &capability)
+            store::collaboration_save_agent_template(
+                &dir,
+                &root,
+                template_id.as_deref(),
+                &role,
+                &name,
+                &capability,
+                model.as_deref(),
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -3640,7 +3821,18 @@ impl NullwaveApp {
                 match result {
                     Ok(id) => {
                         app.room_agent_template_id = Some(id);
-                        app.notice = "Agent 模板已保存".into();
+                        app.room_template_editing = false;
+                        if editing_template {
+                            app.room_invite_form = false;
+                            app.room_agent_model.clear();
+                            app.room_model_picker_open = false;
+                            app.focus(Field::None);
+                        }
+                        app.notice = if editing_template {
+                            "Agent 模板已更新".into()
+                        } else {
+                            "Agent 模板已保存".into()
+                        };
                         app.refresh_room(cx);
                     }
                     Err(error) => app.notice = format!("保存 Agent 模板失败 · {error}"),
@@ -3651,39 +3843,90 @@ impl NullwaveApp {
         .detach();
     }
 
-    fn room_approval(&mut self, index: usize, approved: bool, cx: &mut Context<Self>) {
+    fn room_approval_by_id(&mut self, id: &str, approved: bool, cx: &mut Context<Self>) {
         let Some(dir) = self.data.clone() else { return };
         let Some(root) = self.project().map(|project| project.root.clone()) else {
             return;
         };
-        let Some(id) = self
-            .collaboration_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.approvals.get(index))
-            .and_then(|value| value["id"].as_str())
-            .map(str::to_owned)
-        else {
+        let pending_key = format!("approval:{id}");
+        if !self.room.pending.insert(pending_key.clone()) {
+            self.notice = "审批正在处理中".into();
+            return;
+        }
+        // Resolve by the stable approval identity at execution time. The
+        // inbox can be refreshed or reordered while a click is pending.
+        let Some(current) = self.collaboration_snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .approvals
+                .iter()
+                .find(|approval| approval["id"].as_str() == Some(id))
+        }) else {
+            self.room.pending.remove(&pending_key);
+            self.notice = "审批事项已被其他客户端处理".into();
             return;
         };
+        if current["status"]
+            .as_str()
+            .is_some_and(|status| status != "pending")
+        {
+            self.room.pending.remove(&pending_key);
+            self.notice = "审批事项已不再等待处理".into();
+            return;
+        }
         let status = if approved { "approved" } else { "rejected" };
         let token = self.panel_revision.next();
+        let id = id.to_owned();
         let task = cx.background_spawn(async move {
             store::collaboration_resolve_approval(&dir, &root, &id, status, None)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
+                app.room.pending.remove(&pending_key);
                 if app.panel != Some(Panel::Room) || !app.panel_revision.accepts(&token) {
                     return;
                 }
                 match result {
-                    Ok(()) => app.refresh_room(cx),
+                    Ok(()) => {
+                        app.notice = if approved {
+                            "审批已批准".into()
+                        } else {
+                            "审批已拒绝".into()
+                        };
+                        app.refresh_room(cx);
+                    }
                     Err(error) => app.notice = format!("处理审批失败 · {error}"),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn room_transition_by_id(
+        &mut self,
+        task_id: &str,
+        transition: RoomTransition,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .collaboration
+            .iter()
+            .position(|task| task.id == task_id)
+        else {
+            self.notice = "任务已从当前项目移除".into();
+            return;
+        };
+        if self.data.is_none() || self.project().is_none() {
+            self.notice = "当前项目无法执行任务操作".into();
+            return;
+        }
+        let pending_key = format!("task:{task_id}");
+        if !self.room.pending.insert(pending_key) {
+            self.notice = "任务操作正在处理中".into();
+            return;
+        }
+        self.room_transition(index, transition, cx);
     }
 
     fn room_transition(
@@ -3729,12 +3972,18 @@ impl NullwaveApp {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
+                app.room.pending.remove(&format!("task:{task_id}"));
                 if app.panel != Some(Panel::Room) || !app.panel_revision.accepts(&token) {
                     return;
                 }
                 if let Err(error) = result {
                     app.notice = format!("更新协作任务失败 · {error}");
                 } else {
+                    app.notice = match transition {
+                        RoomTransition::Pause => "任务已暂停".into(),
+                        RoomTransition::Resume => "任务已恢复，正在启动 Agent".into(),
+                        RoomTransition::Cancel => "任务已取消".into(),
+                    };
                     app.refresh_room(cx);
                     if transition == RoomTransition::Resume
                         && let Some(index) =
@@ -3752,6 +4001,7 @@ impl NullwaveApp {
     fn room_operation(
         &mut self,
         description: &'static str,
+        success: &'static str,
         operation: impl FnOnce(PathBuf, PathBuf) -> Result<()> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -3778,7 +4028,10 @@ impl NullwaveApp {
                     return;
                 }
                 match result {
-                    Ok(()) => app.refresh_room(cx),
+                    Ok(()) => {
+                        app.notice = success.into();
+                        app.refresh_room(cx);
+                    }
                     Err(error) => app.notice = format!("{description} · {error}"),
                 }
                 cx.notify();
@@ -3792,8 +4045,8 @@ impl NullwaveApp {
             self.notice = "请先选择任务频道".into();
             return;
         };
-        let content = self.room_message.trim().to_owned();
-        if content.is_empty() {
+        let content = self.room_message.clone();
+        if content.trim().is_empty() {
             self.notice = "请输入讨论内容".into();
             return;
         }
@@ -3841,7 +4094,7 @@ impl NullwaveApp {
                 }
                 match result {
                     Ok(()) => {
-                        if app.room_message.trim() == sent {
+                        if app.room_message == sent {
                             app.room_message.clear();
                             app.room_reply_to_id = None;
                             app.room_mentions.clear();
@@ -3894,6 +4147,7 @@ impl NullwaveApp {
         let expected_task = task_id.clone();
         let cursor = before_id.clone();
         let token = self.room_message_revision.next();
+        let cancelled = token.clone();
         self.room_loading_more_messages = true;
         let task = cx.background_spawn(async move {
             store::collaboration_messages_before(
@@ -3903,6 +4157,10 @@ impl NullwaveApp {
                 &before_created_at,
                 &before_id,
             )
+            .map(|messages| {
+                let docs = room::preview(&messages, &cancelled);
+                (messages, docs)
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -3918,12 +4176,13 @@ impl NullwaveApp {
                 }
                 app.room_loading_more_messages = false;
                 match result {
-                    Ok(messages) => {
+                    Ok((messages, docs)) => {
                         if let Some(snapshot) = app.collaboration_snapshot.as_mut()
                             && snapshot.messages.last().is_some_and(|m| m["id"] == cursor)
                         {
                             app.room_has_more_messages = messages.len() == 50;
                             app.room_prepend_height = Some(app.room_scroll.max_offset().y);
+                            app.room.docs.extend(docs);
                             snapshot.messages.extend(messages);
                         }
                     }
@@ -4033,6 +4292,13 @@ impl NullwaveApp {
                 slot_id,
             });
         }
+        self.panel = None;
+        self.room_refresh.cancel();
+        self.panel_revision.cancel();
+        self.room_task_revision.cancel();
+        self.room_message_revision.cancel();
+        self.room_loading_more_tasks = false;
+        self.room_loading_more_messages = false;
         self.activate(slot_id, cx);
     }
 
@@ -4115,6 +4381,7 @@ impl NullwaveApp {
         };
         let expected = root.clone();
         let artifact_id = id.clone();
+        let expected_task = self.room_task_id.clone();
         let token = self.panel_revision.next();
         let task = cx.background_spawn(async move {
             store::collaboration_artifact_detail(&dir, &root, &artifact_id)
@@ -4131,9 +4398,10 @@ impl NullwaveApp {
                     return;
                 }
                 match result {
-                    Ok(detail) => {
+                    Ok(detail) if app.room_task_id == expected_task => {
                         app.room_artifact_details.insert(id, detail);
                     }
+                    Ok(_) => return,
                     Err(error) => app.notice = format!("读取产物失败 · {error}"),
                 }
                 cx.notify();
@@ -4160,6 +4428,7 @@ impl NullwaveApp {
         let operation_comment = comment.clone();
         self.room_operation(
             "评审产物失败",
+            "产物评审已提交",
             move |dir, root| {
                 store::collaboration_review_artifact(
                     &dir,
@@ -4187,6 +4456,7 @@ impl NullwaveApp {
         };
         self.room_operation(
             "处理项目记忆失败",
+            "项目记忆已更新",
             move |dir, root| store::collaboration_resolve_memory(&dir, &root, &id, status),
             cx,
         );
@@ -4204,6 +4474,7 @@ impl NullwaveApp {
         };
         self.room_operation(
             "撤销项目记忆失败",
+            "项目记忆已撤销",
             move |dir, root| store::collaboration_revoke_memory(&dir, &root, &id),
             cx,
         );
@@ -4221,6 +4492,7 @@ impl NullwaveApp {
         };
         self.room_operation(
             "更新能力包状态失败",
+            "能力包状态已更新",
             move |dir, root| store::collaboration_set_plugin_enabled(&dir, &root, &id, enabled),
             cx,
         );
@@ -4250,6 +4522,7 @@ impl NullwaveApp {
             .collect::<Vec<_>>();
         self.room_operation(
             "设置任务能力范围失败",
+            "任务能力范围已更新",
             move |dir, root| {
                 store::collaboration_configure_task_plugin(
                     &dir,
@@ -4307,6 +4580,7 @@ impl NullwaveApp {
         let task_enabled = plugin_value["taskEnabled"].as_bool().unwrap_or(false);
         self.room_operation(
             "更新任务能力失败",
+            "任务能力已更新",
             move |dir, root| {
                 store::collaboration_configure_task_plugin(
                     &dir,
@@ -4333,6 +4607,7 @@ impl NullwaveApp {
         };
         self.room_operation(
             "回滚能力包失败",
+            "能力包已回滚",
             move |dir, root| store::collaboration_rollback_plugin(&dir, &root, &id),
             cx,
         );
@@ -5016,10 +5291,13 @@ impl NullwaveApp {
     }
     fn activate(&mut self, id: Uuid, cx: &mut Context<Self>) {
         let Some(i) = self.current else { return };
-        let p = &mut self.projects[i];
-        if p.slot(id).is_none() {
+        if self.projects[i].slot(id).is_none() {
             return;
         }
+        if self.projects[i].selected != Some(id) && self.field == Field::Composer {
+            self.focus(Field::None);
+        }
+        let p = &mut self.projects[i];
         if self
             .room_breadcrumb
             .as_ref()
@@ -5204,10 +5482,15 @@ impl NullwaveApp {
                                     chat::Event::Error(_) | chat::Event::Closed => Some("failed"),
                                     _ => None,
                                 };
-                                let refresh_picker =
-                                    matches!(item, chat::Event::Models(_) | chat::Event::Skills(_));
+                                let refresh_picker = matches!(
+                                    item,
+                                    chat::Event::Skills(_) | chat::Event::ComposerRpc(..)
+                                );
+                                let composer_token = match &item {
+                                    chat::Event::ComposerRpc(token, _) => Some(token.clone()),
+                                    _ => None,
+                                };
                                 let room_changed = matches!(item, chat::Event::RoomChanged);
-                                let usage_changed = matches!(item, chat::Event::Usage(..));
                                 let source_changed = matches!(
                                     &item,
                                     chat::Event::Started(_)
@@ -5260,7 +5543,11 @@ impl NullwaveApp {
                                     app.schedule_command(cmd);
                                 }
                                 if refresh_picker && app.picker.owner == Some(id) {
-                                    app.refresh_picker();
+                                    if let Some(token) = composer_token {
+                                        app.resolve_composer_response(id, token, cx);
+                                    } else {
+                                        app.refresh_picker();
+                                    }
                                 }
                                 if source_changed
                                     && repaint
@@ -5269,9 +5556,6 @@ impl NullwaveApp {
                                         || app.projects[index].inspector.sources_open)
                                 {
                                     app.refresh_sources(cx);
-                                }
-                                if usage_changed && app.panel == Some(Panel::Usage) {
-                                    app.calculate_usage(cx);
                                 }
                                 if room_changed && repaint && app.panel == Some(Panel::Room) {
                                     app.refresh_room(cx);

@@ -217,11 +217,12 @@ impl NullwaveApp {
                             .right(px(61.))
                             .h(px(69.))
                             .flex()
+                            .items_center()
                             .text_size(px(self.font_size))
                             .line_height(px(self.typography.line(self.font_size)))
                             .font_family(self.typography.family())
                             .font_weight(self.typography.font_weight())
-                            .child(self.input(Field::Composer, "输入第一条消息…", cx)),
+                            .child(self.composer_input("输入第一条消息…", cx)),
                     )
                     .child(div().absolute().top(px(49.)).right(px(18.)).child(send)),
             );

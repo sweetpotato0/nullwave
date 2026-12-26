@@ -26,12 +26,24 @@ impl Project {
     // Keep placeholders for late history and unsupported tabs in the saved
     // sequence. Only materialized entries participate in display/navigation.
     fn visit_sidebar(&self, mut visit: impl FnMut(Option<Row>, &str)) {
+        self.visit_sidebar_excluding(&HashSet::new(), &mut visit);
+    }
+
+    fn visit_sidebar_excluding(
+        &self,
+        hidden_threads: &HashSet<String>,
+        mut visit: impl FnMut(Option<Row>, &str),
+    ) {
+        let is_hidden_thread = |id: &str| hidden_threads.contains(&id.to_ascii_lowercase());
         let retained = self.retained.sidebar_order.as_deref().unwrap_or_default();
         let mut keys = HashMap::with_capacity(self.slots.len() * 2 + self.history.len());
         let mut rows = Vec::with_capacity(self.slots.len() + self.history.len());
         let mut aliases = Vec::new();
         for (i, slot) in self.slots.iter().enumerate() {
-            if slot.collaboration_run.is_some() {
+            if slot.collaboration_run.is_some()
+                || is_hidden_thread(&slot.key())
+                || matches!(&slot.kind, Kind::Chat(chat) if chat.title.starts_with("定时 · "))
+            {
                 continue;
             }
             let local = slot.id.to_string();
@@ -43,6 +55,10 @@ impl Project {
             }
         }
         for i in self.saved_indices() {
+            if is_hidden_thread(&self.history[i].id) || self.history[i].title.starts_with("定时 · ")
+            {
+                continue;
+            }
             keys.entry(self.history[i].id.to_ascii_lowercase())
                 .or_insert(rows.len());
             rows.push((Row::Saved(i), self.history[i].id.clone()));
@@ -65,6 +81,9 @@ impl Project {
         let mut missing = HashSet::new();
         for old in retained {
             let folded = old.to_ascii_lowercase();
+            if is_hidden_thread(old) {
+                continue;
+            }
             match keys.get(&folded).copied() {
                 Some(usize::MAX) => continue,
                 Some(index) if !emitted[index] => {
@@ -99,6 +118,14 @@ impl Project {
     // Emit a group at the position of its first visible member. Keep the
     // underlying order intact, including placeholders for late history.
     pub(super) fn sidebar_blocks(&self) -> Vec<Block> {
+        self.sidebar_blocks_filtered(&HashSet::new())
+    }
+
+    pub(super) fn sidebar_blocks_excluding(&self, hidden_threads: &HashSet<String>) -> Vec<Block> {
+        self.sidebar_blocks_filtered(hidden_threads)
+    }
+
+    fn sidebar_blocks_filtered(&self, hidden_threads: &HashSet<String>) -> Vec<Block> {
         let groups = &self.retained.gpui_session_groups;
         let mut by_key = HashMap::new();
         for (i, group) in groups.iter().enumerate() {
@@ -108,7 +135,7 @@ impl Project {
         }
         let mut positions = vec![None; groups.len()];
         let mut blocks = Vec::new();
-        self.visit_sidebar(|row, key| {
+        self.visit_sidebar_excluding(hidden_threads, |row, key| {
             let Some(row) = row else { return };
             let group = (!by_key.is_empty())
                 .then(|| {
@@ -454,6 +481,66 @@ pub(super) fn drop_into_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_and_collaboration_sessions_are_omitted_from_project_sidebar() {
+        let mut project = Project::new(PathBuf::from("/project"));
+        let visible = Slot::new(Kind::Chat(Chat {
+            id: Some("visible-thread".into()),
+            title: "普通会话".into(),
+            ..Default::default()
+        }));
+        let scheduled = Slot::new(Kind::Chat(Chat {
+            id: Some("scheduled-thread".into()),
+            title: "自动任务".into(),
+            ..Default::default()
+        }));
+        let titled_schedule = Slot::new(Kind::Chat(Chat {
+            id: Some("titled-schedule".into()),
+            title: "定时 · 每日整理".into(),
+            ..Default::default()
+        }));
+        let mut collaboration = Slot::new(Kind::Chat(Chat {
+            id: Some("room-thread".into()),
+            title: "协作 Agent".into(),
+            ..Default::default()
+        }));
+        collaboration.collaboration_run = Some(CollaborationRunLink {
+            run_id: "run".into(),
+            task_id: "task".into(),
+            agent_id: "agent".into(),
+            workspace_mode: "shared_write".into(),
+            file_write_mode: "approval".into(),
+            finished: false,
+        });
+        project
+            .slots
+            .extend([visible, scheduled, titled_schedule, collaboration]);
+        project.history = vec![
+            History {
+                id: "saved-schedule".into(),
+                title: "定时任务历史".into(),
+                ..Default::default()
+            },
+            History {
+                id: "saved-visible".into(),
+                title: "可见历史".into(),
+                ..Default::default()
+            },
+        ];
+        let hidden = HashSet::from(["scheduled-thread".to_owned(), "saved-schedule".to_owned()]);
+        let visible = project
+            .sidebar_blocks_excluding(&hidden)
+            .into_iter()
+            .flat_map(|block| match block {
+                Block::Session(row) => vec![row],
+                Block::Group(_, rows) => rows,
+            })
+            .map(|row| project.sidebar_key(row))
+            .collect::<Vec<_>>();
+        assert_eq!(visible, ["visible-thread", "saved-visible"]);
+    }
+
     #[test]
     fn group_survives_thread_start_resume_move_and_rename() -> Result<()> {
         let local = Uuid::new_v4();

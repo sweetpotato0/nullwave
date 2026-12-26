@@ -2,9 +2,30 @@ use super::model::SCHEMA_VERSION;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Only in-process content can use the larger budget. The line worker still
+/// bounds every frame, including escaped strings and control metadata.
+pub const MAX_CONTENT_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 pub const MAX_STRING_BYTES: usize = 256 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn validate_payload(payload: &Value, body: bool) -> bool {
+    if body {
+        if let Some(object) = payload.as_object() {
+            if let Some(content) = object.get("content").and_then(Value::as_str) {
+                if content.len() > MAX_CONTENT_BYTES {
+                    return false;
+                }
+                let metadata = object
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "content")
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                return serde_json::to_vec(&metadata).is_ok_and(|v| v.len() <= MAX_STRING_BYTES);
+            }
+        }
+    }
+    payload.to_string().len() <= MAX_STRING_BYTES
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,8 +164,16 @@ pub fn validate_request(request: &Request) -> Result<(), ErrorObject> {
             "projectPath must be at most 4096 bytes",
         ));
     }
-    if request.payload.to_string().len() > MAX_STRING_BYTES {
-        return Err(ErrorObject::invalid("payload is too large"));
+    if !validate_payload(
+        &request.payload,
+        matches!(
+            request.operation.as_str(),
+            "message.create" | "message.respond" | "artifact.submit" | "artifact.version.create"
+        ),
+    ) {
+        return Err(ErrorObject::invalid(
+            "payload exceeds the collaboration request limit",
+        ));
     }
     Ok(())
 }
@@ -153,6 +182,19 @@ pub fn validate_request(request: &Request) -> Result<(), ErrorObject> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn body_budget_is_not_a_metadata_or_frame_budget() {
+        let large = "文".repeat(MAX_STRING_BYTES / 3 + 1);
+        assert!(validate_payload(&json!({"content":large}), true));
+        assert!(!validate_payload(&json!({"content":large}), false));
+        assert!(!validate_payload(
+            &json!({"content":"ok","evidence":large}),
+            true
+        ));
+        assert_eq!(MAX_LINE_BYTES, 1024 * 1024);
+        assert_eq!(MAX_RESPONSE_BYTES, 4 * 1024 * 1024);
+    }
 
     #[test]
     fn request_round_trip() {

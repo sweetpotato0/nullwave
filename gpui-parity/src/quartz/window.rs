@@ -603,7 +603,7 @@ impl Popup {
 #[derive(Default)]
 pub(super) struct Beam {
     layer: Option<Retained<CALayer>>,
-    geometry: Option<(f32, f32, f32, usize)>,
+    geometry: Option<(f32, f32, f32, usize, usize)>,
 }
 impl Drop for Beam {
     fn drop(&mut self) {
@@ -629,16 +629,6 @@ impl Beam {
             return;
         }
         let height = f32::from(window.viewport_size().height);
-        let key = (
-            sidebar,
-            height,
-            window.scale_factor(),
-            crate::app::theme_index(),
-        );
-        if self.geometry == Some(key) {
-            return;
-        }
-        self.clear();
         let Ok(RawWindowHandle::AppKit(handle)) =
             HasWindowHandle::window_handle(window).map(|h| h.as_raw())
         else {
@@ -649,6 +639,17 @@ impl Beam {
         let Some(parent) = view.layer() else {
             return;
         };
+        let key = (
+            sidebar,
+            height,
+            window.scale_factor(),
+            crate::app::theme_index(),
+            view as *const NSView as usize,
+        );
+        if self.geometry == Some(key) {
+            return;
+        }
+        self.clear();
         let signal = chrome::ExecutionSignal::new(sidebar.into(), height.into());
         let width = signal.wave.size.width;
         let y = signal.wave.origin.y;
@@ -673,15 +674,16 @@ impl Beam {
             CGSize::new(w, 34.),
             [
                 color(0, 0.),
-                color(ACCENT, 0.10),
-                color(ACCENT, 0.42),
-                color(0xffffff, 0.96),
+                color(ACCENT, 0.36),
+                color(ACCENT, 0.82),
+                color(0xffffff, 1.),
             ],
-            [0., 0.2, 0.78, 1.],
+            [0., 0.22, 0.72, 1.],
             None,
         );
         beam.setBounds(rect(0., 0., w, 34.));
-        beam.setPosition(NSPoint::new(-w, 17.));
+        beam.setPosition(NSPoint::new(-w * 0.5, 17.));
+        chrome::layer_shadow(&beam, ACCENT, 0.82, 12., 0.);
         let path = CGMutablePath::new();
         // SAFETY: null matrices request the identity transform.
         unsafe {
@@ -708,7 +710,7 @@ impl Beam {
                 kCAMediaTimingFunctionLinear,
             )));
         }
-        animation.setDuration(1.35);
+        animation.setDuration(0.82);
         animation.setRepeatCount(f32::INFINITY);
         beam.addAnimation_forKey(&animation, Some(ns_string!("signal-beam")));
         CATransaction::commit();

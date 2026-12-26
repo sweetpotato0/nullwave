@@ -124,6 +124,7 @@ impl NullwaveApp {
         .detach();
     }
     pub(super) fn finish_drag(&mut self) {
+        self.end_composer_drag();
         match self.drag.take() {
             Some(super::Drag::Sidebar) if self.data.is_some() => {
                 store::set_index_width(self.side_width)

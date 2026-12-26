@@ -197,9 +197,9 @@ impl NullwaveApp {
                 started: history.metadata.get("createdAt").and_then(Value::as_f64),
                 ..Default::default()
             };
-            if let Ok(logs) =
-                store::rollout_usage(&[(root, vec![history])], &|| check.load(Ordering::Acquire))
-                && let Some(log) = logs.into_iter().find(|row| row.id == query)
+            if let Ok(logs) = store::rollout_usage_latest(&[(root, vec![history])], &|| {
+                check.load(Ordering::Acquire)
+            }) && let Some(log) = logs.into_iter().find(|row| row.id == query)
             {
                 usage.model = log.latest_model.or(usage.model);
                 usage.effort = log.latest_effort;

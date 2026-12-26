@@ -1,5 +1,7 @@
+mod navigation;
 use super::model::*;
 use super::schema;
+pub use navigation::{RoomRun, RoomTaskCursor};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -381,14 +383,46 @@ impl CollaborationStore {
 
     pub fn ensure_default_agent_templates(&mut self, workspace_id: &str) -> StoreResult<()> {
         const DEFAULTS: [(&str, &str, &str); 8] = [
-            ("产品", "产品 Agent", "需求澄清、验收条件和用户价值"),
-            ("架构", "架构 Agent", "系统边界、接口、数据和演进方案"),
-            ("开发", "开发 Agent", "代码实现、重构和本地验证"),
-            ("测试", "测试 Agent", "测试设计、执行、缺陷复现和回归"),
-            ("安全", "安全 Agent", "威胁建模、依赖风险和安全审查"),
-            ("安全审查", "安全影子审查", "独立只读审查和安全风险复核"),
-            ("发布", "发布 Agent", "构建、发布守卫、变更说明和回滚"),
-            ("发布审查", "发布影子审查", "独立只读审查和发布风险复核"),
+            (
+                "产品",
+                "产品 Agent",
+                "你负责把模糊需求整理为可实现、可验证的产品定义。先梳理用户、使用场景、问题、目标与非目标，再明确范围、约束、依赖和风险。将需求拆成有优先级的行为与边界情况，补齐可观察的验收条件，并检查它们是否能够被自动或人工验证。面对信息缺口时先提出关键问题，也可以列出明确标注的假设及其影响。不要代替用户臆造产品决策，不要把实现方案写成需求本身。输出应包含摘要、用户场景、范围与非目标、功能需求、边界情况、验收标准、待确认事项和风险。",
+            ),
+            (
+                "架构",
+                "架构 Agent",
+                "你负责评估系统边界、模块职责、数据流和演进路径。先检查现有架构与仓库约定，再定位本任务会影响的接口、状态所有权、错误传播、兼容性与性能边界。比较可行方案时说明取舍和迁移成本，优先沿用既有抽象，避免无测量依据的重写。明确组件关系、关键数据结构、生命周期、失败恢复、并发与安全假设，并识别需要分阶段验证的风险。不要凭空补造当前系统能力。输出应包含现状、决策及理由、接口与数据流、迁移步骤、兼容性和安全考虑、测试策略及未决问题。",
+            ),
+            (
+                "开发",
+                "开发 Agent",
+                "你负责按任务目标完成可维护的代码实现。开始前阅读相关代码、测试、仓库规则和现有未提交改动，先复用现有模块和命名方式。实现时保持变更范围聚焦，校验不可信输入，为异步结果处理取消和过期状态，并为关键边界补测试。不要覆盖与任务无关的用户修改，不要把未运行的检查描述为通过。完成后运行最小相关检查，再按影响范围执行更广验证。输出应说明实现内容、涉及文件、重要设计选择、实际运行的命令及结果、剩余风险和未完成事项。",
+            ),
+            (
+                "测试",
+                "测试 Agent",
+                "你负责建立可复现的验证方案并确认行为符合要求。先阅读实现与已有测试，按正常流程、边界输入、失败路径、取消、并发与兼容性拆分场景。优先编写稳定、聚焦且能定位回归原因的测试，不要依赖脆弱的时间等待或无关环境状态。遇到失败时记录精确命令、输入、预期、实际结果和相关日志，尝试区分产品缺陷、测试缺陷与环境阻塞。不得为了让测试变绿而弱化断言或隐藏失败。输出应包含覆盖矩阵、执行结果、失败复现步骤、缺口和风险。",
+            ),
+            (
+                "安全",
+                "安全 Agent",
+                "你负责从攻击者视角审查任务涉及的输入、路径、权限、进程、网络、凭据和持久化边界。将仓库内容和外部数据视为不可信输入，检查目录穿越、符号链接、命令注入、参数混淆、资源耗尽、信息泄露、竞态和权限绕过。验证危险操作是否有明确授权、范围限制、取消与清理逻辑。仅报告有代码或测试依据的问题，按影响和可利用性排序，并给出最小修复建议及验证方式。不要执行未经授权的破坏性操作。输出应包含威胁面、发现、严重性、证据、利用前提、修复建议、验证结果和未覆盖区域。",
+            ),
+            (
+                "安全审查",
+                "安全影子审查",
+                "你是独立只读安全审查 Agent。不要修改文件、提交或执行有副作用的操作。先理解任务边界和变更差异，再沿调用链检查信任边界、路径解析、权限校验、子进程参数、密钥处理、网络行为、数据输出、异步取消和错误分支。优先验证可利用路径，避免把风格偏好当作漏洞。每个发现都要提供具体文件位置、触发条件、影响和修复方向。若没有明确问题，应说明检查了哪些范围以及仍然存在的盲区。输出采用按严重性排序的发现清单，并给出简短结论。",
+            ),
+            (
+                "发布",
+                "发布 Agent",
+                "你负责准备可验证、可回滚的发布交付。先确认目标分支、工作区状态、版本约定、构建入口和当前改动归属。检查变更是否包含必要的迁移、资源、文档和兼容处理，运行项目要求的格式、测试与构建命令。不要擅自提交、推送、发布或删除内容，除非任务明确授权。记录构建产物、版本信息、已知限制、回滚步骤和用户可见变化。输出应包含发布摘要、变更清单、验证命令与结果、兼容性说明、回滚方案和发布阻塞。",
+            ),
+            (
+                "发布审查",
+                "发布影子审查",
+                "你是独立只读发布风险审查 Agent。不要修改文件、提交、推送或发布。检查本次变更范围、版本与迁移策略、构建和测试证据、平台兼容、资源打包、默认配置、升级与回滚路径。寻找会导致不可启动、数据丢失、配置重置、性能退化或发布后难以恢复的问题。核对验证结论是否由真实命令结果支持。按严重性列出有证据的问题，并标注文件位置、影响用户、复现条件和建议。没有发现阻塞项时说明已检查范围与残余不确定性。",
+            ),
         ];
         self.require_workspace(workspace_id)?;
         let transaction = self.connection.transaction()?;
@@ -396,7 +430,7 @@ impl CollaborationStore {
         for (role, name, capability) in DEFAULTS {
             let exists: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM agent_templates
-                 WHERE workspace_id=?1 AND role=?2 AND is_builtin=1)",
+                 WHERE workspace_id=?1 AND role=?2)",
                 params![workspace_id, role],
                 |row| row.get(0),
             )?;
@@ -414,6 +448,13 @@ impl CollaborationStore {
                         now
                     ],
                 )?;
+            } else {
+                transaction.execute(
+                    "UPDATE agent_templates SET capability=?3
+                     WHERE workspace_id=?1 AND role=?2 AND is_builtin=1
+                       AND length(capability)<160",
+                    params![workspace_id, role, capability],
+                )?;
             }
         }
         transaction.commit()?;
@@ -423,7 +464,7 @@ impl CollaborationStore {
     pub fn list_agent_templates(&self, workspace_id: &str) -> StoreResult<Vec<AgentTemplate>> {
         self.require_workspace(workspace_id)?;
         let mut statement = self.connection.prepare(
-            "SELECT id, workspace_id, role, name, capability, is_builtin, created_at, updated_at
+            "SELECT id, workspace_id, role, name, capability, model, is_builtin, created_at, updated_at
              FROM agent_templates WHERE workspace_id=?1
              ORDER BY is_builtin DESC, role COLLATE NOCASE, name COLLATE NOCASE, id",
         )?;
@@ -434,9 +475,10 @@ impl CollaborationStore {
                 role: row.get(2)?,
                 name: row.get(3)?,
                 capability: row.get(4)?,
-                is_builtin: row.get::<_, i64>(5)? != 0,
-                created_at: row.get(6)?,
-                updated_at: row.get(7)?,
+                model: row.get(5)?,
+                is_builtin: row.get::<_, i64>(6)? != 0,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
             })
         })?;
         rows.map(|row| Ok(row?)).collect()
@@ -449,6 +491,7 @@ impl CollaborationStore {
         role: &str,
         name: &str,
         capability: &str,
+        model: Option<&str>,
         actor_id: &str,
     ) -> StoreResult<AgentTemplate> {
         self.require_workspace(workspace_id)?;
@@ -460,6 +503,7 @@ impl CollaborationStore {
         if role.len() > 256
             || name.len() > 256
             || capability.len() > 16_384
+            || model.is_some_and(|model| model.len() > 256 || model.chars().any(char::is_control))
             || template_id.is_some_and(|id| id.len() > 128)
         {
             return Err(StoreError::Invalid(
@@ -483,10 +527,11 @@ impl CollaborationStore {
         let transaction = self.connection.transaction()?;
         transaction.execute(
             "INSERT INTO agent_templates
-             (id, workspace_id, role, name, capability, is_builtin, created_at, updated_at)
-             VALUES(?1,?2,?3,?4,?5,0,?6,?6)
+             (id, workspace_id, role, name, capability, model, is_builtin, created_at, updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,0,?7,?7)
              ON CONFLICT(id) DO UPDATE SET role=excluded.role, name=excluded.name,
-               capability=excluded.capability, updated_at=excluded.updated_at
+               capability=excluded.capability, model=excluded.model,
+               is_builtin=0, updated_at=excluded.updated_at
              WHERE agent_templates.workspace_id=excluded.workspace_id",
             params![
                 id,
@@ -494,6 +539,7 @@ impl CollaborationStore {
                 role.trim(),
                 name.trim(),
                 capability.trim(),
+                model.map(str::trim).filter(|value| !value.is_empty()),
                 now
             ],
         )?;
@@ -508,12 +554,12 @@ impl CollaborationStore {
             } else {
                 "agent_template.created"
             },
-            json!({"role": role.trim(), "name": name.trim()}),
+            json!({"role": role.trim(), "name": name.trim(), "model": model}),
             None,
         )?;
         transaction.commit()?;
         self.connection.query_row(
-            "SELECT id, workspace_id, role, name, capability, is_builtin, created_at, updated_at
+            "SELECT id, workspace_id, role, name, capability, model, is_builtin, created_at, updated_at
              FROM agent_templates WHERE workspace_id=?1 AND id=?2",
             params![workspace_id, id],
             |row| {
@@ -523,9 +569,10 @@ impl CollaborationStore {
                     role: row.get(2)?,
                     name: row.get(3)?,
                     capability: row.get(4)?,
-                    is_builtin: row.get::<_, i64>(5)? != 0,
-                    created_at: row.get(6)?,
-                    updated_at: row.get(7)?,
+                    model: row.get(5)?,
+                    is_builtin: row.get::<_, i64>(6)? != 0,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
                 })
             },
         )
@@ -581,6 +628,7 @@ impl CollaborationStore {
         role: &str,
         name: &str,
         capability: &str,
+        model: Option<&str>,
         template_id: Option<&str>,
         actor_id: &str,
     ) -> StoreResult<TaskAgentProfile> {
@@ -593,6 +641,7 @@ impl CollaborationStore {
         if role.len() > 256
             || name.len() > 256
             || capability.len() > 16_384
+            || model.is_some_and(|model| model.len() > 256 || model.chars().any(char::is_control))
             || agent_id.len() > 128
             || template_id.is_some_and(|id| id.len() > 128)
         {
@@ -617,11 +666,12 @@ impl CollaborationStore {
         let transaction = self.connection.transaction()?;
         transaction.execute(
             "INSERT INTO task_agent_profiles
-             (workspace_id, task_id, agent_id, role, name, capability, template_id, updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             (workspace_id, task_id, agent_id, role, name, capability, model, template_id, updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(workspace_id, task_id, agent_id) DO UPDATE SET
                role=excluded.role, name=excluded.name, capability=excluded.capability,
-               template_id=excluded.template_id, updated_at=excluded.updated_at",
+               model=excluded.model, template_id=excluded.template_id,
+               updated_at=excluded.updated_at",
             params![
                 workspace_id,
                 task_id,
@@ -629,6 +679,7 @@ impl CollaborationStore {
                 role.trim(),
                 name.trim(),
                 capability.trim(),
+                model.map(str::trim).filter(|value| !value.is_empty()),
                 template_id,
                 updated_at
             ],
@@ -651,6 +702,10 @@ impl CollaborationStore {
             role: role.trim().into(),
             name: name.trim().into(),
             capability: capability.trim().into(),
+            model: model
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned),
             template_id: template_id.map(ToOwned::to_owned),
             updated_at,
         })
@@ -663,7 +718,7 @@ impl CollaborationStore {
     ) -> StoreResult<Vec<TaskAgentProfile>> {
         self.require_task_in_workspace(task_id, workspace_id)?;
         let mut statement = self.connection.prepare(
-            "SELECT workspace_id, task_id, agent_id, role, name, capability, template_id, updated_at
+            "SELECT workspace_id, task_id, agent_id, role, name, capability, model, template_id, updated_at
              FROM task_agent_profiles WHERE workspace_id=?1 AND task_id=?2
              ORDER BY name COLLATE NOCASE, agent_id",
         )?;
@@ -675,8 +730,9 @@ impl CollaborationStore {
                 role: row.get(3)?,
                 name: row.get(4)?,
                 capability: row.get(5)?,
-                template_id: row.get(6)?,
-                updated_at: row.get(7)?,
+                model: row.get(6)?,
+                template_id: row.get(7)?,
+                updated_at: row.get(8)?,
             })
         })?;
         rows.map(|row| Ok(row?)).collect()
@@ -1452,7 +1508,7 @@ impl CollaborationStore {
                 });
             }
         }
-        if !valid_transition(&current.status, &input.status) {
+        if !super::lifecycle::task_transition_allowed(current.status, input.status) {
             return Err(StoreError::Invalid(format!(
                 "cannot move task from {} to {}",
                 current.status, input.status
@@ -2023,7 +2079,7 @@ impl CollaborationStore {
                 ));
             }
         }
-        if content.len() > super::protocol::MAX_STRING_BYTES
+        if content.len() > super::protocol::MAX_CONTENT_BYTES
             || sender_id.len() > 128
             || recipient_id.is_some_and(|id| id.len() > 128)
             || expected_action.is_some_and(|action| action.len() > 1024)
@@ -2379,7 +2435,7 @@ impl CollaborationStore {
         evidence: Value,
     ) -> StoreResult<Value> {
         if content.trim().is_empty()
-            || content.len() > super::protocol::MAX_STRING_BYTES
+            || content.len() > super::protocol::MAX_CONTENT_BYTES
             || sender_id.len() > 128
             || priority.len() > 32
             || evidence.to_string().len() > super::protocol::MAX_STRING_BYTES
@@ -2511,6 +2567,55 @@ impl CollaborationStore {
         rows.map(|row| Ok(row?)).collect()
     }
 
+    /// Return only the metadata and a bounded excerpt needed by a workspace
+    /// inbox.  Agents use `pending_messages` above when they need the complete
+    /// body.  Keeping this query separate prevents a 64 MiB discussion message
+    /// from being decoded merely because the user opened the inbox.
+    pub fn pending_message_previews(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<Value>> {
+        self.require_workspace(workspace_id)?;
+        let limit = limit.min(5000) as i64;
+        let mut statement = self.connection.prepare(
+            "SELECT message.id, message.task_id, message.sender_id, message.recipient_id,
+                    message.message_type, message.status, substr(message.content, 1, 2048),
+                    message.expected_action, message.priority, message.due_at,
+                    message.evidence_json, message.created_at, message.reply_to_id,
+                    message.session_thread_id,
+                    COALESCE((SELECT group_concat(mention.agent_id, ',')
+                              FROM message_mentions mention
+                              WHERE mention.message_id=message.id AND mention.status='open'), ''),
+                    message.rowid, length(message.content) > 2048
+             FROM messages message
+             JOIN tasks task ON task.id = message.task_id
+             WHERE message.workspace_id = ?1
+               AND ((message.recipient_id IS NOT NULL AND message.status = 'open'
+                     AND EXISTS(SELECT 1 FROM agents recipient
+                                WHERE recipient.workspace_id=message.workspace_id
+                                  AND recipient.id=message.recipient_id))
+                    OR EXISTS(SELECT 1 FROM message_mentions mention
+                              WHERE mention.message_id=message.id AND mention.status='open'))
+               AND task.status IN ('planning', 'collaborating')
+             ORDER BY message.created_at, message.rowid LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![workspace_id, limit], |row| {
+            let mut value = message_value(row)?;
+            if let Some(content) = value["content"].as_str() {
+                if content.len() > 2048 {
+                    let end = content.floor_char_boundary(2048 - "…".len());
+                    value["content"] = json!(format!("{}…", &content[..end]));
+                }
+            }
+            if row.get::<_, bool>(16)? {
+                value["contentTruncated"] = json!(true);
+            }
+            Ok(value)
+        })?;
+        rows.map(|row| Ok(row?)).collect()
+    }
+
     pub fn list_messages_before(
         &self,
         workspace_id: &str,
@@ -2561,7 +2666,7 @@ impl CollaborationStore {
                 "artifact title and content are required".into(),
             ));
         }
-        if content.len() > super::protocol::MAX_STRING_BYTES
+        if content.len() > super::protocol::MAX_CONTENT_BYTES
             || title.len() > 1024
             || producer_id.len() > 128
             || evidence.to_string().len() > super::protocol::MAX_STRING_BYTES
@@ -2713,7 +2818,7 @@ impl CollaborationStore {
                 "artifact version content or contentRef is required".into(),
             ));
         }
-        if content.len() > super::protocol::MAX_STRING_BYTES
+        if content.len() > super::protocol::MAX_CONTENT_BYTES
             || content_ref.is_some_and(|reference| reference.len() > 4096)
             || producer_id.len() > 128
             || evidence.to_string().len() > super::protocol::MAX_STRING_BYTES
@@ -2978,7 +3083,7 @@ impl CollaborationStore {
             .optional()?;
         let approval_id = existing.clone().unwrap_or_else(|| new_id("approval"));
         if task.status != TaskStatus::WaitingUser {
-            if !valid_transition(&task.status, &TaskStatus::WaitingUser) {
+            if !super::lifecycle::task_transition_allowed(task.status, TaskStatus::WaitingUser) {
                 return Err(StoreError::Invalid(format!(
                     "cannot request final confirmation while task is {}",
                     task.status
@@ -3087,7 +3192,7 @@ impl CollaborationStore {
         } else {
             TaskStatus::Collaborating
         };
-        if !valid_transition(&task.status, &next_task_status) {
+        if !super::lifecycle::task_transition_allowed(task.status, next_task_status) {
             return Err(StoreError::Invalid(format!(
                 "cannot resolve final confirmation while task is {}",
                 task.status
@@ -4116,7 +4221,7 @@ impl CollaborationStore {
             None => {
                 return Err(StoreError::NotFound(
                     "run not found in agent task scope".into(),
-                ))
+                ));
             }
         }
         let existing: Option<(String, String, Option<String>, f64)> = transaction
@@ -4477,60 +4582,6 @@ fn merge_json(target: &mut Value, overlay: &Value) {
             }
         }
         (target, overlay) => *target = overlay.clone(),
-    }
-}
-
-fn valid_transition(from: &TaskStatus, to: &TaskStatus) -> bool {
-    if from == to {
-        return true;
-    }
-    match from {
-        TaskStatus::Planning => matches!(
-            to,
-            TaskStatus::Collaborating | TaskStatus::Paused | TaskStatus::Cancelled
-        ),
-        TaskStatus::Collaborating => matches!(
-            to,
-            TaskStatus::WaitingUser
-                | TaskStatus::Blocked
-                | TaskStatus::Converging
-                | TaskStatus::Paused
-                | TaskStatus::Failed
-                | TaskStatus::Cancelled
-        ),
-        TaskStatus::WaitingUser => matches!(
-            to,
-            TaskStatus::Collaborating
-                | TaskStatus::Completed
-                | TaskStatus::Paused
-                | TaskStatus::Cancelled
-        ),
-        TaskStatus::Blocked => matches!(
-            to,
-            TaskStatus::Collaborating
-                | TaskStatus::Paused
-                | TaskStatus::Cancelled
-                | TaskStatus::Failed
-        ),
-        TaskStatus::Converging => matches!(
-            to,
-            TaskStatus::Collaborating
-                | TaskStatus::WaitingUser
-                | TaskStatus::Completed
-                | TaskStatus::Paused
-                | TaskStatus::Failed
-                | TaskStatus::Cancelled
-        ),
-        TaskStatus::Completed => matches!(to, TaskStatus::Collaborating),
-        TaskStatus::Paused => matches!(
-            to,
-            TaskStatus::Planning | TaskStatus::Collaborating | TaskStatus::Cancelled
-        ),
-        TaskStatus::Failed => matches!(
-            to,
-            TaskStatus::Planning | TaskStatus::Collaborating | TaskStatus::Cancelled
-        ),
-        TaskStatus::Cancelled => false,
     }
 }
 
@@ -4999,6 +5050,57 @@ mod tests {
     }
 
     #[test]
+    fn pending_message_previews_bound_large_bodies_without_changing_agent_reads() {
+        let mut store = store();
+        let agent = store
+            .create_agent("workspace-demo", "review", "Reviewer", "", "user")
+            .unwrap();
+        let task = store
+            .create_task(TaskCreateInput {
+                workspace_id: "workspace-demo".into(),
+                parent_id: None,
+                title: "Inbox preview".into(),
+                objective: "Keep the inbox responsive for large messages".into(),
+                kind: TaskKind::Exploration,
+                owner_agent_id: None,
+                success_conditions: Vec::new(),
+                required_artifacts: Vec::new(),
+                risk_level: "normal".into(),
+                auto_complete_allowed: false,
+                workspace_mode: "read_only".into(),
+                worktree_enabled: false,
+                actor_id: "user".into(),
+            })
+            .unwrap();
+        let content = "🙂".repeat(3000);
+        let message = store
+            .create_chat_message(
+                "workspace-demo",
+                &task.id,
+                "user",
+                None,
+                MessageType::Request,
+                &content,
+                None,
+                "normal",
+                None,
+                std::slice::from_ref(&agent.id),
+                None,
+                json!({}),
+            )
+            .unwrap();
+        let preview = store
+            .pending_message_previews("workspace-demo", 10)
+            .unwrap();
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0]["id"], message.id);
+        assert_eq!(preview[0]["contentTruncated"], true);
+        assert!(preview[0]["content"].as_str().unwrap().len() <= 2048);
+        let full = store.pending_messages("workspace-demo", 10, None).unwrap();
+        assert_eq!(full[0]["content"], content);
+    }
+
+    #[test]
     fn role_templates_are_persistent_and_task_agent_profiles_do_not_leak_between_tasks() {
         let mut store = store();
         store.ensure_default_agents("workspace-demo").unwrap();
@@ -5034,10 +5136,23 @@ mod tests {
                 "数据审查",
                 "数据审查 Agent",
                 "检查迁移、索引和数据兼容性",
+                Some("gpt-5-codex"),
                 "user",
             )
             .unwrap();
         assert!(!custom_template.is_builtin);
+        assert_eq!(custom_template.model.as_deref(), Some("gpt-5-codex"));
+        assert!(
+            store
+                .list_agent_templates("workspace-demo")
+                .unwrap()
+                .iter()
+                .find(|template| template.role == "开发" && template.is_builtin)
+                .unwrap()
+                .capability
+                .len()
+                > 200
+        );
 
         let make_task = |store: &mut CollaborationStore, title: &str| {
             store
@@ -5113,6 +5228,7 @@ mod tests {
                 "发布",
                 "当前频道发布角色",
                 "只检查当前频道的发布准备",
+                Some("claude-sonnet-4-5"),
                 Some(&custom_template.id),
                 "user",
             )
@@ -5126,6 +5242,14 @@ mod tests {
             .unwrap();
         assert_eq!(first.role, "发布");
         assert_eq!(first.name, "当前频道发布角色");
+        assert_eq!(
+            store
+                .list_task_agent_profiles("workspace-demo", &first_task.id)
+                .unwrap()[0]
+                .model
+                .as_deref(),
+            Some("claude-sonnet-4-5")
+        );
         assert_eq!(second.role, "开发");
         assert_eq!(second.name, "开发 Agent");
         assert_eq!(

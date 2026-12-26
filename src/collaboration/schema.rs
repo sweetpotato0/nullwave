@@ -1,7 +1,7 @@
 use rusqlite::{params, Connection, Result};
 use serde_json::{json, Value};
 
-pub const CURRENT_VERSION: i64 = 13;
+pub const CURRENT_VERSION: i64 = 14;
 
 pub fn migrate(connection: &Connection) -> Result<()> {
     connection.execute_batch(
@@ -446,6 +446,18 @@ pub fn migrate(connection: &Connection) -> Result<()> {
                    ON agents(workspace_id, scope_task_id, status);
                  UPDATE schema_meta SET value = '13' WHERE key = 'version';",
             )
+        })?;
+    }
+    if version < 14 {
+        migration_transaction(connection, || {
+            if !has_column(connection, "agent_templates", "model")? {
+                connection.execute_batch("ALTER TABLE agent_templates ADD COLUMN model TEXT;")?;
+            }
+            if !has_column(connection, "task_agent_profiles", "model")? {
+                connection
+                    .execute_batch("ALTER TABLE task_agent_profiles ADD COLUMN model TEXT;")?;
+            }
+            connection.execute_batch("UPDATE schema_meta SET value = '14' WHERE key = 'version';")
         })?;
     }
     if version > CURRENT_VERSION {

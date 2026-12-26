@@ -4,8 +4,39 @@ use gpui::{
 };
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
+mod surface;
 
+#[derive(Default)]
+pub(super) struct InputState {
+    // Byte offsets within the uncommitted text. The underlying selection stays
+    // intact until the input method commits or cancels the replacement.
+    marked_selection: Range<usize>,
+    reversed: bool,
+    layout: std::rc::Rc<std::cell::RefCell<Option<surface::Layout>>>,
+    scroll: gpui::ScrollHandle,
+    dragging: bool,
+    vertical_x: Option<Pixels>,
+    hidden: bool,
+    timer: Option<gpui::Task<()>>,
+}
+
+fn from_utf16(text: &str, range: Range<usize>) -> Range<usize> {
+    let start = utf8(text, range.start);
+    let end = if range.start < range.end {
+        utf8(text, range.end)
+    } else {
+        start
+    };
+    start..end
+}
+fn to_utf16(text: &str, range: Range<usize>) -> Range<usize> {
+    let start = text[..range.start].encode_utf16().count();
+    start..start + text[range].encode_utf16().count()
+}
 fn utf8(text: &str, offset: usize) -> usize {
+    if offset >= text.len() {
+        return text.len();
+    }
     let mut units = 0;
     for (i, ch) in text.char_indices() {
         units += ch.len_utf16();
@@ -14,6 +45,36 @@ fn utf8(text: &str, offset: usize) -> usize {
         }
     }
     text.len()
+}
+// Return the replacement span and text for a Markdown list continuation.
+fn list_break(text: &str, at: usize) -> Option<(Range<usize>, String)> {
+    static ITEM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^([ \t]*)(?:([-*+])|([0-9]{1,9})([.)、）]))([ \t]*)(\[[ xX]\][ \t]+)?")
+            .unwrap()
+    });
+    let start = text[..at].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let end = text[at..].find(['\n', '\r']).map_or(text.len(), |i| at + i);
+    let line = &text[start..end];
+    let item = ITEM.captures(line)?;
+    let separator = item.get(4).map_or("", |m| m.as_str());
+    if item[5].is_empty() && !matches!(separator, "、" | "）") {
+        return None;
+    }
+    let body = item[0].len();
+    if line[body..].trim().is_empty() && at >= start + item[0].trim_end().len() {
+        return Some((start..end, String::new()));
+    }
+    if at < start + body {
+        return None;
+    }
+    let marker = match item.get(2) {
+        Some(bullet) => bullet.as_str().to_owned(),
+        None => format!("{}{separator}", item[3].parse::<u32>().ok()? + 1),
+    };
+    let task = item
+        .get(6)
+        .map_or(String::new(), |m| format!("[ ]{}", &m.as_str()[3..]));
+    Some((at..at, format!("\n{}{marker}{}{task}", &item[1], &item[5])))
 }
 fn shortcut(k: &gpui::Keystroke) -> Option<Action> {
     let m = k.modifiers;
@@ -79,12 +140,14 @@ impl NullwaveApp {
                 .as_ref()
                 .and_then(|f| f.task.model.as_deref())
                 .unwrap_or_default(),
+            Field::RoomSearch => &self.room.query,
             Field::RoomTitle => &self.room_title,
             Field::RoomObjective => &self.room_objective,
             Field::RoomSuccess => &self.room_success,
             Field::RoomAgentRole => &self.room_agent_role,
             Field::RoomAgentName => &self.room_agent_name,
             Field::RoomAgentCapability => &self.room_agent_capability,
+            Field::RoomAgentModel => &self.room_agent_model,
             Field::RoomMessage => &self.room_message,
             Field::RoomReviewComment => &self.room_review_comment,
             Field::GitLensQuery => self
@@ -144,12 +207,14 @@ impl NullwaveApp {
                     .model
                     .get_or_insert_default(),
             ),
+            Field::RoomSearch => Some(&mut self.room.query),
             Field::RoomTitle => Some(&mut self.room_title),
             Field::RoomObjective => Some(&mut self.room_objective),
             Field::RoomSuccess => Some(&mut self.room_success),
             Field::RoomAgentRole => Some(&mut self.room_agent_role),
             Field::RoomAgentName => Some(&mut self.room_agent_name),
             Field::RoomAgentCapability => Some(&mut self.room_agent_capability),
+            Field::RoomAgentModel => Some(&mut self.room_agent_model),
             Field::RoomMessage => Some(&mut self.room_message),
             Field::RoomReviewComment => Some(&mut self.room_review_comment),
             Field::GitLensQuery => Some(&mut self.project_mut()?.browser.lens.query),
@@ -170,6 +235,28 @@ impl NullwaveApp {
         let text = self.buffer(self.field);
         let end = text.floor_char_boundary(self.selection.end);
         text.floor_char_boundary(self.selection.start.min(end))..end
+    }
+    fn visible_input(&self) -> std::borrow::Cow<'_, str> {
+        let mut text = std::borrow::Cow::Borrowed(self.buffer(self.field));
+        if !self.marked.is_empty() {
+            text.to_mut().replace_range(self.selected(), &self.marked);
+        }
+        text
+    }
+    pub(super) fn select_input(&mut self, anchor: usize, head: usize) {
+        self.selection = anchor.min(head)..anchor.max(head);
+        self.input_state.reversed = head < anchor;
+        self.input_state.vertical_x = None;
+        self.input_state.hidden = false;
+        self.input_state.timer = None;
+    }
+    fn input_endpoints(&self) -> (usize, usize) {
+        let r = self.selected();
+        if self.input_state.reversed {
+            (r.end, r.start)
+        } else {
+            (r.start, r.end)
+        }
     }
     pub(super) fn input_target(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let entity = cx.entity();
@@ -245,14 +332,22 @@ impl NullwaveApp {
             .when(
                 !matches!(
                     field,
-                    Field::SchedulePrompt | Field::RoomMessage | Field::Composer | Field::Handoff
+                    Field::SchedulePrompt
+                        | Field::RoomMessage
+                        | Field::RoomAgentCapability
+                        | Field::Composer
+                        | Field::Handoff
                 ),
                 |d| d.items_center().overflow_hidden(),
             )
             .when(
                 matches!(
                     field,
-                    Field::SchedulePrompt | Field::RoomMessage | Field::Composer | Field::Handoff
+                    Field::SchedulePrompt
+                        | Field::RoomMessage
+                        | Field::RoomAgentCapability
+                        | Field::Composer
+                        | Field::Handoff
                 ),
                 |d| {
                     d.overflow_y_scroll()
@@ -266,6 +361,14 @@ impl NullwaveApp {
                 MouseButton::Left,
                 cx.listener(move |app, _, w, cx| {
                     app.commit_collaboration_budget(cx);
+                    if field == Field::RoomSearch && app.room.quick_open_candidates.is_none() {
+                        app.room.quick_open_candidates = Some(
+                            app.collaboration
+                                .iter()
+                                .map(|task| task.id.clone())
+                                .collect(),
+                        );
+                    }
                     app.focus(field);
                     w.focus(&app.focus, cx);
                     cx.notify();
@@ -278,6 +381,7 @@ impl NullwaveApp {
                             field,
                             Field::SchedulePrompt
                                 | Field::RoomMessage
+                                | Field::RoomAgentCapability
                                 | Field::Composer
                                 | Field::Handoff
                         ),
@@ -288,6 +392,7 @@ impl NullwaveApp {
                             field,
                             Field::SchedulePrompt
                                 | Field::RoomMessage
+                                | Field::RoomAgentCapability
                                 | Field::Composer
                                 | Field::Handoff
                         ),
@@ -296,6 +401,41 @@ impl NullwaveApp {
                     .child(gpui::StyledText::new(text).with_highlights(styles)),
             )
             .when(selected, |d| d.child(self.input_target(cx)))
+    }
+    pub(super) fn append_composer_hint(&mut self, prefix: &'static str, cx: &mut Context<Self>) {
+        if !self.marked.is_empty()
+            || self.project().is_none_or(|p| {
+                p.files || (p.selected.is_some() && !p.chat().is_some_and(Chat::writable))
+            })
+        {
+            return;
+        }
+        self.focus(Field::Composer);
+        let r = self.selected();
+        let text = self.buffer(Field::Composer);
+        let separator = if prefix == "/" { "\n" } else { " " };
+        let needs_gap = |c: char| {
+            if prefix == "/" {
+                c != '\n'
+            } else {
+                !c.is_whitespace()
+            }
+        };
+        let mut insertion = String::new();
+        if text[..r.start].ends_with(needs_gap) {
+            insertion.push_str(separator);
+        }
+        insertion.push_str(prefix);
+        let cursor = r.start + insertion.len();
+        let gap_after = text[r.end..].starts_with(needs_gap);
+        if gap_after {
+            insertion.push_str(separator);
+        }
+        self.insert(&insertion, None, false, cx);
+        if gap_after {
+            self.select_input(cursor, cursor);
+            self.complete(cx);
+        }
     }
     fn insert(
         &mut self,
@@ -317,13 +457,15 @@ impl NullwaveApp {
                     return;
                 }
                 12
+            } else if self.field == Field::Composer {
+                usize::MAX
+            } else if self.field == Field::RoomMessage {
+                workbench_core::collaboration::protocol::MAX_CONTENT_BYTES
             } else if matches!(
                 self.field,
-                Field::Composer
-                    | Field::Handoff
+                Field::Handoff
                     | Field::SchedulePrompt
                     | Field::RoomObjective
-                    | Field::RoomMessage
                     | Field::WeChatMessage
             ) {
                 65536
@@ -333,9 +475,16 @@ impl NullwaveApp {
                     | Field::RoomAgentRole
                     | Field::RoomAgentName
                     | Field::RoomAgentCapability
+                    | Field::RoomAgentModel
                     | Field::RoomReviewComment
             ) {
-                8192
+                if self.field == Field::RoomAgentCapability {
+                    16_384
+                } else if self.field == Field::RoomAgentModel {
+                    256
+                } else {
+                    8192
+                }
             } else {
                 1024
             };
@@ -366,7 +515,7 @@ impl NullwaveApp {
             }
             let cursor = r.start + text.len();
             buf.replace_range(r, text);
-            self.selection = cursor..cursor;
+            self.select_input(cursor, cursor);
             if self.field == Field::ProjectName {
                 self.new_project.message = None;
             }
@@ -461,6 +610,102 @@ impl NullwaveApp {
             self.archive_delete = None;
         } else if key == "escape" && self.panel == Some(Panel::Usage) && self.usage.menu.is_some() {
             self.usage.menu = None;
+        } else if key == "escape"
+            && self.panel == Some(Panel::Room)
+            && (self.room_form
+                || self.room_invite_form
+                || self.room_agent_menu
+                || self.room_mention_picker_open
+                || self.room.dock_open
+                || self.field == Field::RoomSearch
+                || self.room_section != RoomSection::Tasks)
+        {
+            if self.room_form {
+                self.room_form = false;
+            } else if self.room_invite_form {
+                self.room_invite_form = false;
+            } else if self.room_mention_picker_open {
+                self.room_mention_picker_open = false;
+            } else if self.room_agent_menu {
+                self.room_agent_menu = false;
+            } else if self.room.dock_open {
+                self.room.dock_open = false;
+            } else if self.field == Field::RoomSearch {
+                self.room.query.clear();
+                self.room.quick_open_candidates = None;
+            } else {
+                self.room_navigate(RoomSection::Tasks, cx);
+            }
+            self.focus(Field::None);
+        } else if self.panel == Some(Panel::Room)
+            && self.field == Field::None
+            && self.room.dock_open
+            && matches!(key, "up" | "down" | "enter")
+        {
+            if key == "enter" {
+                if let Some(id) = self.room.dock_cursor.clone()
+                    && let Some(run) = self
+                        .collaboration_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.dock.iter().find(|run| run.id == id))
+                        .cloned()
+                {
+                    self.room_show_run(&run, cx);
+                }
+            } else if let Some(id) = self.collaboration_snapshot.as_ref().and_then(|snapshot| {
+                room::move_dock_cursor(
+                    &snapshot.dock,
+                    &self.room.dismissed_runs,
+                    self.room.dock_cursor.as_deref(),
+                    if key == "up" { -1 } else { 1 },
+                )
+            }) {
+                self.room.dock_cursor = Some(id);
+                cx.notify();
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        } else if self.panel == Some(Panel::Room)
+            && self.field == Field::None
+            && matches!(key, "up" | "down" | "enter")
+        {
+            if key == "enter" {
+                if let Some(id) = self.room.task_cursor.clone() {
+                    self.room_show_task(&id, cx);
+                }
+            } else if let Some(id) =
+                if let Some(candidates) = self.room.quick_open_candidates.as_deref() {
+                    room::move_task_cursor_with_candidates(
+                        &self.collaboration,
+                        &self.room.collapsed,
+                        &self.room.query,
+                        self.room.filter,
+                        self.room
+                            .task_cursor
+                            .as_deref()
+                            .or(self.room_task_id.as_deref()),
+                        if key == "up" { -1 } else { 1 },
+                        Some(candidates),
+                    )
+                } else {
+                    room::move_task_cursor(
+                        &self.collaboration,
+                        &self.room.collapsed,
+                        &self.room.query,
+                        self.room.filter,
+                        self.room
+                            .task_cursor
+                            .as_deref()
+                            .or(self.room_task_id.as_deref()),
+                        if key == "up" { -1 } else { 1 },
+                    )
+                }
+            {
+                self.room.task_cursor = Some(id);
+                cx.notify();
+            }
+            window.prevent_default();
+            cx.stop_propagation();
         } else if key == "escape" && self.panel.is_some() {
             self.usage = Default::default();
             self.panel = None;
@@ -490,7 +735,7 @@ impl NullwaveApp {
                 - palette::FOOTER;
             let offset = list.reveal(-f32::from(self.command_scroll.offset().y), height);
             self.command_scroll.set_offset(point(px(0.), px(-offset)));
-        } else if !m.platform && !m.shift && self.picker_key(key, cx) {
+        } else if !m.platform && !m.shift && !m.alt && !m.control && self.picker_key(key, cx) {
         } else if key == "escape"
             && self.field == Field::Composer
             && self.chat().is_some_and(|c| c.busy)
@@ -545,20 +790,46 @@ impl NullwaveApp {
                     if m.shift
                         || (store::flag("oneComposerCommandReturn", false) && !m.platform) =>
                 {
-                    self.insert("\n", None, false, cx)
+                    let r = self.selected();
+                    if r.is_empty()
+                        && let Some((span, text)) = list_break(self.buffer(self.field), r.start)
+                    {
+                        self.selection = span;
+                        self.insert(&text, None, false, cx)
+                    } else {
+                        self.insert("\n", None, false, cx)
+                    }
                 }
                 Field::ScheduleName => self.focus(Field::SchedulePrompt),
                 Field::SchedulePrompt => self.insert("\n", None, false, cx),
+                Field::RoomSearch => {
+                    if let Some(id) = self
+                        .collaboration
+                        .iter()
+                        .find(|t| {
+                            self.room.filter.matches(&t.status)
+                                && t.title
+                                    .to_lowercase()
+                                    .contains(&self.room.query.trim().to_lowercase())
+                        })
+                        .map(|t| t.id.clone())
+                    {
+                        self.room_show_task(&id, cx);
+                    }
+                }
                 Field::RoomTitle => self.focus(Field::RoomObjective),
                 Field::RoomObjective if m.shift => self.insert("\n", None, false, cx),
                 Field::RoomObjective => self.act(Action::RoomCreate, cx),
                 Field::RoomMessage if m.shift => self.insert("\n", None, false, cx),
                 Field::RoomMessage => self.act(Action::RoomSend, cx),
+                Field::RoomAgentCapability if m.shift => self.insert("\n", None, false, cx),
                 Field::GitLensQuery => self.focus(Field::None),
                 Field::GitLensHead => self.act(Action::GitLensCompareRun, cx),
                 Field::RoomSuccess => self.act(Action::RoomCreate, cx),
                 Field::RoomAgentRole => self.focus(Field::RoomAgentName),
                 Field::RoomAgentName => self.focus(Field::RoomAgentCapability),
+                Field::RoomAgentCapability => self.focus(Field::RoomAgentModel),
+                Field::RoomAgentModel => self.focus(Field::None),
                 Field::SessionTitle => self.save_session_name(cx),
                 Field::Composer => self.send(cx),
                 Field::Find => self.search(cx),
@@ -580,7 +851,10 @@ impl NullwaveApp {
             };
             let next = || r.end + value[r.end..].graphemes(true).next().map_or(0, str::len);
             match key {
-                "a" if m.platform => self.selection = 0..value.len(),
+                "a" if m.platform => {
+                    self.select_input(0, value.len());
+                    self.picker = Default::default();
+                }
                 "c" | "x" if m.platform => {
                     if self.field != Field::WeChatCode {
                         cx.write_to_clipboard(ClipboardItem::new_string(value[r].to_owned()));
@@ -589,25 +863,9 @@ impl NullwaveApp {
                         self.insert("", None, false, cx)
                     }
                 }
-                "left" | "right" => {
-                    let i = if key == "left" {
-                        if m.platform {
-                            0
-                        } else if !r.is_empty() {
-                            r.start
-                        } else {
-                            prev()
-                        }
-                    } else if m.platform {
-                        value.len()
-                    } else if !r.is_empty() {
-                        r.end
-                    } else {
-                        next()
-                    };
-                    self.selection = i..i;
-                    if self.field == Field::Composer {
-                        self.complete(cx)
+                "left" | "right" | "up" | "down" | "home" | "end" => {
+                    if !self.move_input(k, cx) {
+                        return;
                     }
                 }
                 "backspace" | "delete" => {
@@ -626,6 +884,7 @@ impl NullwaveApp {
         window.prevent_default();
         cx.stop_propagation();
         window.notify_text_input_changed(&self.focus);
+        window.notify_text_selection_changed(&self.focus);
         cx.notify();
     }
     pub(super) fn commit_collaboration_budget(&mut self, cx: &mut Context<Self>) {
@@ -658,17 +917,13 @@ impl EntityInputHandler for NullwaveApp {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let mut s = self.buffer(self.field).to_owned();
-        if !self.marked.is_empty() {
-            s.replace_range(self.selected(), &self.marked)
-        }
-        let a = utf8(&s, r.start);
-        let b = utf8(&s, r.end);
-        *adjusted = Some(s[..a].encode_utf16().count()..s[..b].encode_utf16().count());
+        let s = self.visible_input();
+        let bytes = from_utf16(&s, r);
+        *adjusted = Some(to_utf16(&s, bytes.clone()));
         if self.field == Field::WeChatCode {
-            return Some("•".repeat(b.saturating_sub(a)));
+            return Some("•".repeat(s[bytes].chars().count()));
         }
-        s.get(a..b).map(str::to_owned)
+        Some(s[bytes].to_owned())
     }
     fn selected_text_range(
         &mut self,
@@ -676,28 +931,65 @@ impl EntityInputHandler for NullwaveApp {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let r = self.selected();
-        let text = self.buffer(self.field);
-        let a = text[..r.start].encode_utf16().count();
-        let range = if self.marked.is_empty() {
-            a..text[..r.end].encode_utf16().count()
-        } else {
-            let end = a + self.marked.encode_utf16().count();
-            end..end
-        };
+        let mut range = to_utf16(self.buffer(self.field), self.selected());
+        if !self.marked.is_empty() {
+            let local = to_utf16(&self.marked, self.input_state.marked_selection.clone());
+            range = range.start + local.start..range.start + local.end;
+        }
         Some(UTF16Selection {
             range,
-            reversed: false,
+            reversed: self.input_state.reversed && self.marked.is_empty(),
         })
     }
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        let text = self.buffer(self.field);
+        let mut len = text.encode_utf16().count();
+        if !self.marked.is_empty() {
+            len -= text[self.selected()].encode_utf16().count();
+            len += self.marked.encode_utf16().count();
+        }
+        Some(len)
+    }
+    fn set_selected_text_range(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mark) = self.marked_text_range(window, cx)
+            && range.start >= mark.start
+            && range.end <= mark.end
+        {
+            self.input_state.marked_selection = from_utf16(
+                &self.marked,
+                range.start - mark.start..range.end - mark.start,
+            );
+        } else {
+            self.marked.clear();
+            let bytes = from_utf16(self.buffer(self.field), range);
+            self.select_input(bytes.start, bytes.end);
+            if self.field == Field::Composer {
+                self.complete(cx);
+            }
+        }
+        window.notify_text_selection_changed(&self.focus);
+        cx.notify();
+    }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if self.marked.is_empty() {
+            return None;
+        }
         let i = self.buffer(self.field)[..self.selected().start]
             .encode_utf16()
             .count();
-        (!self.marked.is_empty()).then(|| i..i + self.marked.encode_utf16().count())
+        Some(i..i + self.marked.encode_utf16().count())
     }
-    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.marked.clear();
+        if self.field == Field::Composer {
+            self.complete(cx);
+        }
+        w.notify_text_input_changed(&self.focus);
         cx.notify()
     }
     fn replace_text_in_range(
@@ -716,35 +1008,61 @@ impl EntityInputHandler for NullwaveApp {
     }
     fn replace_and_mark_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
+        replacement: Option<Range<usize>>,
         text: &str,
-        _: Option<Range<usize>>,
+        selected: Option<Range<usize>>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.gallery.is_some() {
             return;
         }
+        if self.marked.is_empty()
+            && let Some(range) = replacement
+        {
+            let bytes = from_utf16(self.buffer(self.field), range);
+            self.select_input(bytes.start, bytes.end);
+        }
         self.marked = text[..text.floor_char_boundary(4096)].to_owned();
+        let end = self.marked.len();
+        self.input_state.marked_selection = selected
+            .map(|range| from_utf16(&self.marked, range))
+            .unwrap_or(end..end);
+        if self.field == Field::Composer {
+            if self.marked.is_empty() {
+                self.complete(cx);
+            } else {
+                self.picker = Default::default();
+            }
+        }
         w.notify_text_input_changed(&self.focus);
         cx.notify()
     }
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         b: Bounds<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(b)
+        let layout = self.input_state.layout.borrow();
+        let Some(layout) = layout.as_ref() else {
+            return Some(b);
+        };
+        let bytes = from_utf16(&self.visible_input(), range);
+        layout.rect(bytes)
     }
     fn character_index_for_point(
         &mut self,
-        _: Point<Pixels>,
+        point: Point<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        None
+        let layout = self.input_state.layout.borrow();
+        let layout = layout.as_ref()?;
+        let text = self.visible_input();
+        let index = text.floor_char_boundary(layout.hit(point));
+        Some(text[..index].encode_utf16().count())
     }
 }
 #[test]
@@ -752,4 +1070,24 @@ fn ime_splits_only_at_utf8_boundaries() {
     assert_eq!(utf8("中🦀文", 2), 3);
     assert_eq!(utf8("中🦀文", 3), 7);
     assert_eq!(utf8("中🦀文", 100), 10);
+}
+
+#[test]
+fn composer_list_continuation_handles_caret_and_suffix() {
+    for (left, right, expected) in [
+        ("  9. 第一", "段", "  9. 第一\n  10. 段"),
+        ("- [X]  做完", "", "- [X]  做完\n- [ ]  "),
+        ("\t+ ", "内容", "\t+ \n\t+ 内容"),
+        ("前文\n  - [ ] ", "  \n后文", "前文\n\n后文"),
+        ("1、", "第一项", "1、\n2、第一项"),
+        ("第一项\r\n2）第二项", "", "第一项\r\n2）第二项\n3）"),
+    ] {
+        let mut value = format!("{left}{right}");
+        let (remove, insert) = list_break(&value, left.len()).unwrap();
+        value.replace_range(remove, &insert);
+        assert_eq!(value, expected);
+    }
+    for plain in ["2026.12.25", "-42", "--flag", "*强调*", "正文"] {
+        assert!(list_break(plain, plain.len()).is_none());
+    }
 }

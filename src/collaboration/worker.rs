@@ -404,6 +404,7 @@ fn dispatch(
                     role: String::new(),
                     name: String::new(),
                     capability: String::new(),
+                    model: None,
                     is_builtin: false,
                     created_at: String::new(),
                     updated_at: String::new(),
@@ -418,6 +419,7 @@ fn dispatch(
                 value_str(&request.payload, "capability")
             }
             .unwrap_or(template.capability.as_str());
+            let model = value_str(&request.payload, "model").or(template.model.as_deref());
             let agent = if let Some(task_id) = value_str(&request.payload, "taskId") {
                 let agent = store.create_task_agent(
                     &workspace_id,
@@ -434,6 +436,7 @@ fn dispatch(
                     role,
                     name,
                     capability,
+                    model,
                     template_id,
                     &actor_id,
                 )?;
@@ -469,6 +472,7 @@ fn dispatch(
                 required_string(&request.payload, "role")?,
                 required_string(&request.payload, "name")?,
                 value_str(&request.payload, "capability").unwrap_or(""),
+                value_str(&request.payload, "model"),
                 "user",
             )?))
         }
@@ -535,6 +539,7 @@ fn dispatch(
                 required_string(&request.payload, "role")?,
                 required_string(&request.payload, "name")?,
                 value_str(&request.payload, "capability").unwrap_or(""),
+                value_str(&request.payload, "model"),
                 value_str(&request.payload, "templateId"),
                 "user",
             )?))

@@ -680,6 +680,360 @@ pub(crate) fn session_clicks() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn composer_clicks() -> Result<()> {
+    use gpui::EntityInputHandler;
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let window = cx.open_window(size(px(1340.), px(824.)), fixture)?;
+    let handle = window.into();
+    let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let draw = |cx: &mut HeadlessAppContext| {
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, c| w.draw(c).clear(c))
+    };
+    let key = |cx: &mut HeadlessAppContext, key: &'static str| {
+        cx.update_window(handle, |_, w, c| {
+            w.dispatch_event(
+                gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input(),
+                c,
+            );
+            w.draw(c).clear(c);
+        })
+    };
+    let set = |cx: &mut HeadlessAppContext, text: &str| {
+        cx.update(|c| {
+            window.update(c, |a, w, cx| {
+                a.focus(Field::Composer);
+                a.chat_mut().unwrap().skills = Some(vec![]);
+                a.selection = 0..usize::MAX;
+                a.replace_text_in_range(None, text, w, cx);
+            })
+        })?;
+        draw(cx)
+    };
+    let draft = |cx: &mut HeadlessAppContext| {
+        cx.update(|c| window.read(c).map(|a| a.chat().unwrap().draft.clone()))
+    };
+    let mut failed = Vec::new();
+    set(&mut cx, "  9. 第一项")?;
+    key(&mut cx, "shift-enter")?;
+    if draft(&mut cx)? != "  9. 第一项\n  10. " {
+        failed.push("ordered list");
+    }
+    key(&mut cx, "shift-enter")?;
+    if draft(&mut cx)? != "  9. 第一项\n" {
+        failed.push("empty item");
+    }
+    for (line, next) in [
+        ("- [x] 完成", "\n- [ ] "),
+        ("  * 子项", "\n  * "),
+        ("1、中文编号", "\n2、"),
+        ("第一段正文", "\n"),
+        ("2026.12.25", "\n"),
+    ] {
+        set(&mut cx, line)?;
+        key(&mut cx, "shift-enter")?;
+        if draft(&mut cx)? != format!("{line}{next}") {
+            failed.push(line);
+        }
+    }
+    set(&mut cx, "正文")?;
+    cx.update(|c| window.update(c, |a, _, cx| a.append_composer_hint("/", cx)))?;
+    if draft(&mut cx)? != "正文\n/" {
+        failed.push("slash shortcut");
+    }
+    set(&mut cx, "/nonexistent")?;
+    if cx.update(|c| window.update(c, |a, _, cx| a.picker_key("enter", cx)))? {
+        failed.push("empty picker consumed return");
+    }
+    set(&mut cx, "保留前文\n/status")?;
+    key(&mut cx, "tab")?;
+    if draft(&mut cx)? != "保留前文\n" {
+        failed.push("slash deleted draft");
+    }
+    set(&mut cx, "中🦀文")?;
+    cx.update(|c| {
+        window.update(c, |a, w, cx| {
+            a.set_selected_text_range(1..3, w, cx);
+            if a.selected() != (3..7) {
+                failed.push("UTF-16 selection");
+            }
+            a.replace_and_mark_text_in_range(None, "ni", Some(1..1), w, cx);
+            if a.selected_text_range(false, w, cx).unwrap().range != (2..2) {
+                failed.push("IME selection");
+            }
+            a.replace_text_in_range(None, "你", w, cx);
+        })
+    })?;
+    if draft(&mut cx)? != "中你文" {
+        failed.push("IME commit");
+    }
+    set(&mut cx, "前🦀后")?;
+    cx.update(|c| {
+        window.update(c, |a, w, cx| {
+            a.replace_and_mark_text_in_range(Some(1..3), "n", Some(1..1), w, cx);
+            a.replace_and_mark_text_in_range(None, "ni", Some(1..2), w, cx);
+            if a.marked_text_range(w, cx) != Some(1..3)
+                || a.text_length_utf16(w, cx) != Some(4)
+                || a.text_for_range(0..4, &mut None, w, cx).as_deref() != Some("前ni后")
+                || a.chat().unwrap().draft != "前🦀后"
+            {
+                failed.push("IME update");
+            }
+            a.replace_and_mark_text_in_range(None, "", Some(0..0), w, cx);
+            if a.marked_text_range(w, cx).is_some() || a.chat().unwrap().draft != "前🦀后" {
+                failed.push("IME cancellation");
+            }
+        })
+    })?;
+    set(&mut cx, "a🦀b")?;
+    key(&mut cx, "shift-left")?;
+    key(&mut cx, "shift-left")?;
+    if cx.update(|c| window.read(c).unwrap().selected()) != (1..6) {
+        failed.push("shift-left");
+    }
+    set(&mut cx, "first\nsecond\nend")?;
+    key(&mut cx, "up")?;
+    if cx.update(|c| window.read(c).unwrap().selected()) != (9..9) {
+        failed.push("up");
+    }
+    key(&mut cx, "cmd-left")?;
+    if cx.update(|c| window.read(c).unwrap().selected()) != (6..6) {
+        failed.push("line start");
+    }
+    set(&mut cx, "第一行\nsecond line\n末行")?;
+    cx.capture_screenshot(handle)?
+        .save(output.join("composer-lines.png"))?;
+    let caret = |cx: &mut HeadlessAppContext, i| {
+        cx.update(|c| {
+            window.update(c, |a, w, cx| {
+                a.bounds_for_range(i..i, Bounds::default(), w, cx).unwrap()
+            })
+        })
+    };
+    let start = caret(&mut cx, 4)?;
+    let end = caret(&mut cx, 10)?;
+    if start.top() <= caret(&mut cx, 0)?.top() || end.left() <= start.left() {
+        failed.push("multiline bounds");
+    } else {
+        let at = |b: Bounds<gpui::Pixels>| (f32::from(b.left()), f32::from(b.center().y));
+        let (x, y) = at(start);
+        cx.update_window(handle, |_, w, c| click(w, c, x, y))?;
+        if cx.update(|c| window.read(c).unwrap().selected()) != (10..10) {
+            failed.push("click");
+        }
+        cx.update_window(handle, |_, w, c| drag(w, c, at(end), at(start)))?;
+        key(&mut cx, "cmd-c")?;
+        if cx
+            .update(|c| c.read_from_clipboard().and_then(|v| v.text()))
+            .as_deref()
+            != Some("second")
+        {
+            failed.push("reverse drag copy");
+        }
+        cx.update_window(handle, |_, w, c| mouse_click(w, c, x + 10., y, false, 2))?;
+        if cx.update(|c| window.read(c).unwrap().selected()) != (10..16) {
+            failed.push("double click");
+        }
+    }
+    set(&mut cx, &"字".repeat(24000))?;
+    if draft(&mut cx)?.len() != 72000 {
+        failed.push("paste");
+    }
+    set(&mut cx, "测试\n/")?;
+    cx.capture_screenshot(handle)?
+        .save(output.join("composer-picker.png"))?;
+    // Exercise the mounted list, including its hit target. A populated model
+    // alone does not guarantee a visible uniform_list in a flex column.
+    let suggestions = |cx: &mut HeadlessAppContext| {
+        cx.update(|c| {
+            let picker = &window.read(c).unwrap().picker;
+            picker.scroll.0.borrow().base_handle.bounds()
+        })
+    };
+    let click_first = |cx: &mut HeadlessAppContext| -> Result<()> {
+        let b = suggestions(cx);
+        ensure!(
+            b.size.height >= px(26.)
+                && b.size.width >= px(80.)
+                && b.top() > px(0.)
+                && b.bottom() < px(824.),
+            "composer mounted row outside viewport: {b:?}"
+        );
+        cx.update_window(handle, |_, w, c| {
+            click(w, c, f32::from(b.left()) + 48., f32::from(b.top()) + 13.)
+        })?;
+        Ok(())
+    };
+    ensure!(
+        suggestions(&mut cx).size.height >= px(150.),
+        "slash menu collapsed"
+    );
+    key(&mut cx, "down")?;
+    if cx.update(|c| window.read(c).unwrap().picker.selected) != 1 {
+        failed.push("command navigation");
+    }
+    key(&mut cx, "escape")?;
+    if draft(&mut cx)? != "测试\n/" || cx.update(|c| window.read(c).unwrap().picker.token.is_some())
+    {
+        failed.push("dismiss command list");
+    }
+    set(&mut cx, "前文\n/status")?;
+    click_first(&mut cx)?;
+    if draft(&mut cx)? != "前文\n"
+        || cx.update(|c| window.read(c).unwrap().field != Field::Composer)
+    {
+        failed.push("click command");
+    }
+    draw(&mut cx)?;
+    if caret(&mut cx, 3)?.top() <= caret(&mut cx, 0)?.top() {
+        failed.push("trailing blank line");
+    }
+    set(&mut cx, "abcdef")?;
+    let middle = caret(&mut cx, 3)?;
+    for y in [middle.top() - px(8.), middle.bottom() + px(8.)] {
+        cx.update(|c| window.update(c, |a, _, _| a.focus(Field::None)))?;
+        draw(&mut cx)?;
+        cx.update_window(handle, |_, w, c| {
+            click(w, c, f32::from(middle.left()), f32::from(y))
+        })?;
+        if !cx.update(|c| {
+            window.update(c, |a, w, _| {
+                a.field == Field::Composer && a.focus.is_focused(w) && a.selected() == (3..3)
+            })
+        })? {
+            failed.push("click inside padding");
+        }
+    }
+    set(&mut cx, "")?;
+    let blank = caret(&mut cx, 0)?;
+    cx.update(|c| window.update(c, |a, _, _| a.focus(Field::None)))?;
+    draw(&mut cx)?;
+    cx.update_window(handle, |_, w, c| {
+        click(
+            w,
+            c,
+            f32::from(blank.left()) + 180.,
+            f32::from(blank.center().y),
+        )
+    })?;
+    if !cx.update(|c| {
+        window.update(c, |a, w, _| {
+            a.field == Field::Composer && a.focus.is_focused(w) && a.selected() == (0..0)
+        })
+    })? {
+        failed.push("placeholder focus");
+    }
+    let project = tempfile::tempdir()?;
+    std::fs::create_dir(project.path().join("说明"))?;
+    std::fs::write(project.path().join("说明/文档 副本.md"), "test")?;
+    std::fs::write(project.path().join("old.txt"), "old")?;
+    cx.update(|c| {
+        window.update(c, |a, _, _| {
+            let p = a.project_mut().unwrap();
+            let id = p.selected.unwrap();
+            p.slot_mut(id).unwrap().execution_root = Some(project.path().to_owned());
+        })
+    })?;
+    let settle_search = |cx: &mut HeadlessAppContext| -> Result<()> {
+        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(110));
+        draw(cx)?;
+        Ok(())
+    };
+    set(&mut cx, "@old")?;
+    set(&mut cx, "请看 @说明")?;
+    settle_search(&mut cx)?;
+    let rows = cx.update(|c| {
+        window
+            .read(c)
+            .unwrap()
+            .picker
+            .rows
+            .iter()
+            .map(|r| r.name.clone())
+            .collect::<Vec<_>>()
+    });
+    ensure!(rows == ["说明/文档 副本.md"], "wrong file results {rows:?}");
+    cx.capture_screenshot(handle)?
+        .save(output.join("composer-files.png"))?;
+    click_first(&mut cx)?;
+    if draft(&mut cx)? != "请看 @\"说明/文档 副本.md\" "
+        || cx.update(|c| window.read(c).unwrap().picker.token.is_some())
+    {
+        failed.push("click file with spaces");
+    }
+    set(&mut cx, "参见 @old，继续")?;
+    cx.update(|c| window.update(c, |a, w, cx| a.set_selected_text_range(7..7, w, cx)))?;
+    settle_search(&mut cx)?;
+    ensure!(
+        cx.update(|c| window
+            .read(c)
+            .unwrap()
+            .picker
+            .files
+            .iter()
+            .any(|p| p == "old.txt")),
+        "caret did not open file menu"
+    );
+    key(&mut cx, "tab")?;
+    if draft(&mut cx)? != "参见 @old.txt，继续" {
+        failed.push("file punctuation");
+    }
+    set(&mut cx, "@old")?;
+    cx.update(|c| {
+        window.update(c, |a, w, cx| {
+            a.replace_and_mark_text_in_range(None, "wen", Some(3..3), w, cx)
+        })
+    })?;
+    settle_search(&mut cx)?;
+    if cx.update(|c| window.read(c).unwrap().picker.token.is_some()) {
+        failed.push("file picker during IME");
+    }
+    cx.update(|c| {
+        window.update(c, |a, w, cx| {
+            a.replace_and_mark_text_in_range(None, "", Some(0..0), w, cx)
+        })
+    })?;
+    settle_search(&mut cx)?;
+    if cx.update(|c| window.read(c).unwrap().picker.rows.is_empty()) {
+        failed.push("file picker after IME cancel");
+    }
+    set(&mut cx, "@说明")?;
+    cx.update(|c| {
+        window.update(c, |a, _, cx| {
+            let slot = Slot::new(Kind::Chat(Chat {
+                draft: "另一个会话".into(),
+                ..Default::default()
+            }));
+            let id = slot.id;
+            a.project_mut().unwrap().slots.push(slot);
+            a.activate(id, cx);
+        })
+    })?;
+    settle_search(&mut cx)?;
+    if !cx.update(|c| {
+        let a = window.read(c).unwrap();
+        let end = "另一个会话".len();
+        a.picker.token.is_none()
+            && a.selected() == (end..end)
+            && a.chat().unwrap().draft == "另一个会话"
+    }) {
+        failed.push("stale file results after session switch");
+    }
+    ensure!(failed.is_empty(), "Composer regressions: {failed:?}");
+    println!("Composer keyboard, mouse, completion and IME checks passed");
+    Ok(())
+}
+
 pub(crate) fn selection_clicks() -> Result<()> {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_platform::current_platform(true).text_system(),

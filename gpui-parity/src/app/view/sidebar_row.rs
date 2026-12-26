@@ -107,6 +107,14 @@ pub(super) fn group_header(
     .justify_start()
     .px(px(7.))
     .gap(px(6.))
+    .rounded(px(8.))
+    .bg(linear_gradient(
+        90.,
+        linear_color_stop(rgb(blend(theme_panel(), accent, 0.045)), 0.),
+        linear_color_stop(rgb(blend(theme_panel(), theme_raised(), 0.72)), 1.),
+    ))
+    .border_1()
+    .border_color(rgb(theme_edge()))
     .drag_over::<Target>(move |s, _, _, _| s.bg(theme_tint(accent, 62)))
     .on_drop(cx.listener(move |app, dragged: &Target, _, cx| {
         app.notice = sidebar::drop_into_group(&mut app.projects, dragged, project, id)
@@ -351,6 +359,13 @@ impl SessionRow<'_> {
         .justify_start()
         .gap(px(9.))
         .rounded(px(7.))
+        .when(!active, |d| {
+            d.hover(|s| {
+                s.bg(theme_tint(theme_text(), 12))
+                    .border_1()
+                    .border_color(theme_tint(theme_edge(), 150))
+            })
+        })
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |app, e: &gpui::MouseDownEvent, _, cx| {

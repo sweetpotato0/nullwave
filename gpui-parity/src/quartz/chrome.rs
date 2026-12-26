@@ -27,7 +27,7 @@ pub(super) fn draw(ctx: &CGContext, size: CGSize) {
         0.,
     );
     top(ctx, width, true, true, Default::default(), None, false);
-    sidebar(ctx, height, 244., 0, true, 100, false, false, false);
+    sidebar(ctx, height, 244., 0, true, 100, false, false);
     activity(ctx, height, 244., 0, false);
     strip(ctx, height - 34., true);
 }
@@ -483,7 +483,6 @@ pub(super) fn sidebar(
     scale: u16,
     modal: bool,
     live_fields: bool,
-    collaboration_active: bool,
 ) {
     let (regular, medium, semi) = unsafe {
         (
@@ -502,12 +501,6 @@ pub(super) fn sidebar(
         draw_insights(ctx, compact, Some(i), opacity);
         ctx.restore();
     }
-    collaboration_navigation(
-        ctx,
-        w,
-        f64::from(artwork::collaboration_navigation_top(compact)),
-        collaboration_active,
-    );
     ctx.save();
     if compact {
         ctx.translate(0., -43.);
@@ -519,22 +512,22 @@ pub(super) fn sidebar(
         13.,
         semi,
         ACCENT,
-        rect(10.5, 269., 16., 16.),
+        rect(10.5, 245., 16., 16.),
         Mask::Image,
     );
-    text(ctx, "项目索引", 13., semi, TEXT, rect(35., 269., 52., 16.));
+    text(ctx, "项目索引", 13., semi, TEXT, rect(35., 245., 52., 16.));
     mono(
         ctx,
         &projects.to_string(),
         10.,
         regular,
         MUTED,
-        rect(95., 270.5, 28., 13.),
+        rect(95., 246.5, 28., 13.),
     );
     ctx.save();
     ctx.translate(shift, 0.);
     #[cfg(feature = "swiftui-symbols")]
-    bridge_symbol(ctx, "folder.badge.plus", 14., 0, MUTED, 219.5, 277.);
+    bridge_symbol(ctx, "folder.badge.plus", 14., 0, MUTED, 219.5, 253.);
     #[cfg(not(feature = "swiftui-symbols"))]
     draw_symbol(
         ctx,
@@ -542,22 +535,22 @@ pub(super) fn sidebar(
         14.,
         medium,
         MUTED,
-        rect(210.5, 269.5, 20., 15.),
+        rect(210.5, 245.5, 20., 15.),
         Mask::Glyph,
     );
     ctx.restore();
-    rounded(ctx, rect(10., 297., w - 20., 28.), 5., BASE, 0.86, false);
+    rounded(ctx, rect(10., 273., w - 20., 28.), 5., BASE, 0.86, false);
     draw_symbol(
         ctx,
         "line.3.horizontal.decrease",
         11.,
         regular,
         MUTED,
-        rect(20.5, 307.5, 11., 6.5),
+        rect(20.5, 283.5, 11., 6.5),
         Mask::Image,
     );
     if hint && !live_fields {
-        native_field(ctx, rect(38., 304.5, w - 55., 13.), true, modal);
+        native_field(ctx, rect(38., 280.5, w - 55., 13.), true, modal);
     }
     let layer = CALayer::new();
     layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
@@ -567,7 +560,7 @@ pub(super) fn sidebar(
     layer.setBorderColor(Some(
         &NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a).CGColor(),
     ));
-    render_layer(ctx, &layer, rect(10., 297., w - 20., 28.));
+    render_layer(ctx, &layer, rect(10., 273., w - 20., 28.));
     if projects == 0 {
         text(
             ctx,
@@ -660,36 +653,6 @@ pub(super) fn sidebar(
         shape(ctx, bounds, ink, 0.25, 0.8, false, opacity);
     }
     ctx.restore();
-}
-
-fn collaboration_navigation(ctx: &CGContext, width: f64, y: f64, active: bool) {
-    let frame = rect(10., y, width - 20., 24.);
-    let background = if active { 0.20 } else { 0.08 };
-    let [r, g, b, a] = color(ACCENT, background);
-    ctx.set_rgb_fill_color(r, g, b, a);
-    ctx.add_path(&round_path(
-        box_at(
-            frame.origin.x,
-            frame.origin.y,
-            frame.size.width,
-            frame.size.height,
-        ),
-        7.,
-    ));
-    ctx.fill_path();
-    let [r, g, b, a] = color(ACCENT, if active { 0.52 } else { 0.15 });
-    ctx.set_rgb_stroke_color(r, g, b, a);
-    ctx.set_line_width(0.7);
-    ctx.add_path(&round_path(
-        box_at(
-            frame.origin.x,
-            frame.origin.y,
-            frame.size.width,
-            frame.size.height,
-        ),
-        7.,
-    ));
-    ctx.stroke_path();
 }
 
 // SwiftUI weights the interpolation by the endpoint opacities. Sample the
@@ -819,7 +782,7 @@ impl ExecutionSignal {
         let width = (sidebar - 64.).max(34.);
         let track = rect(52., y, width, 34.);
         let wave = rect(60., y, width - 16., 34.);
-        let beam_width = (wave.size.width * 0.30).max(48.).min(wave.size.width);
+        let beam_width = (wave.size.width * 0.44).max(54.).min(wave.size.width);
         Self {
             track,
             wave,
@@ -957,7 +920,7 @@ pub(super) fn activity(ctx: &CGContext, height: f64, width: f64, running: usize,
 }
 #[test]
 fn signal_and_beam_align_across_sidebar_widths() {
-    for (width, wave, beam) in [(176., 96., 48.), (244., 164., 49.2), (540., 460., 138.)] {
+    for (width, wave, beam) in [(176., 96., 54.), (244., 164., 72.16), (540., 460., 202.4)] {
         for (height, y) in [(627., 170.), (628., 213.), (824., 213.)] {
             let s = ExecutionSignal::new(width, height);
             assert_eq!(s.track, rect(52., y, width - 64., 34.));
@@ -1069,20 +1032,24 @@ pub(super) fn draw_insights(ctx: &CGContext, compact: bool, only: Option<usize>,
                 d - inset * 2.,
             )
         };
-        gradient(
-            ctx,
-            circle(5.),
+        let stops = if crate::app::theme_is_light() {
+            [
+                color(ink, 0.09),
+                color(PANEL, 1.),
+                color(RAISED, 1.),
+                color(PANEL, 1.),
+                color(BASE, 1.),
+            ]
+        } else {
             [
                 color(ink, 0.13),
                 mid,
                 color(RAISED, 1.),
                 [0.0620367378, 0.07374931127, 0.09308674186, 1.],
                 color(BASE, 1.),
-            ],
-            (0., 0.),
-            (1., 1.),
-            opacity,
-        );
+            ]
+        };
+        gradient(ctx, circle(5.), stops, (0., 0.), (1., 1.), opacity);
         shape(ctx, circle(5.), ink, 0.34, 1., true, opacity);
         shadowed_image(ctx, circle(0.), ink, 0.06, 4., opacity, |ctx| {
             ring(ctx, x, y, d, ink)

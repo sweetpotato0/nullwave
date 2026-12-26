@@ -244,10 +244,6 @@ impl NullwaveApp {
                 " "
             };
             let text = format!("{gap}{token} ");
-            if c.draft.len() + text.len() > 65536 {
-                self.notice = "草稿超过 64 KiB".into();
-                return;
-            }
             c.draft.push_str(&text);
             p.files = false;
             p.browser.cancel();
