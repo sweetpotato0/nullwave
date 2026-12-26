@@ -28,6 +28,200 @@ struct JsonParser<'a> {
     depth: usize,
 }
 
+// Rollout JSONL also contains large message and tool-output records. Check
+// the structured event kind without materializing those records as a tree.
+// Searching the raw line for "token_count" is insufficient because prompts
+// and tool output can contain that word too.
+fn skip_json_string<'a>(input: &'a [u8], offset: &mut usize) -> Option<&'a [u8]> {
+    if input.get(*offset) != Some(&b'"') {
+        return None;
+    }
+    *offset += 1;
+    let start = *offset;
+    let mut end = start;
+    while let Some(&byte) = input.get(*offset) {
+        *offset += 1;
+        match byte {
+            b'"' => return Some(&input[start..end]),
+            b'\\' => {
+                let escape = *input.get(*offset)?;
+                *offset += 1;
+                if escape == b'u' {
+                    let digits = input.get(*offset..offset.checked_add(4)?)?;
+                    if !digits.iter().all(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                    *offset += 4;
+                } else if !matches!(
+                    escape,
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
+                ) {
+                    return None;
+                }
+                end = *offset;
+            }
+            byte if byte < 0x20 => return None,
+            _ => end = *offset,
+        }
+    }
+    None
+}
+
+fn skip_json_space(input: &[u8], offset: &mut usize) {
+    while matches!(input.get(*offset), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+        *offset += 1;
+    }
+}
+
+fn skip_json_value(input: &[u8], offset: &mut usize, depth: usize) -> bool {
+    if depth >= 64 {
+        return false;
+    }
+    skip_json_space(input, offset);
+    match input.get(*offset) {
+        Some(b'"') => skip_json_string(input, offset).is_some(),
+        Some(b'{' | b'[') => {
+            let object = input[*offset] == b'{';
+            *offset += 1;
+            skip_json_space(input, offset);
+            let close = if object { b'}' } else { b']' };
+            if input.get(*offset) == Some(&close) {
+                *offset += 1;
+                return true;
+            }
+            loop {
+                if object {
+                    if skip_json_string(input, offset).is_none() {
+                        return false;
+                    }
+                    skip_json_space(input, offset);
+                    if input.get(*offset) != Some(&b':') {
+                        return false;
+                    }
+                    *offset += 1;
+                }
+                if !skip_json_value(input, offset, depth + 1) {
+                    return false;
+                }
+                skip_json_space(input, offset);
+                match input.get(*offset) {
+                    Some(byte) if *byte == close => {
+                        *offset += 1;
+                        return true;
+                    }
+                    Some(b',') => {
+                        *offset += 1;
+                        skip_json_space(input, offset);
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        Some(_) => {
+            let start = *offset;
+            while !matches!(
+                input.get(*offset),
+                None | Some(b' ' | b'\n' | b'\r' | b'\t' | b',' | b']' | b'}')
+            ) {
+                *offset += 1;
+            }
+            *offset > start
+        }
+        None => false,
+    }
+}
+
+fn event_type<'a>(input: &'a [u8], offset: &mut usize) -> Option<&'a [u8]> {
+    skip_json_space(input, offset);
+    if input.get(*offset) != Some(&b'{') {
+        return None;
+    }
+    *offset += 1;
+    loop {
+        skip_json_space(input, offset);
+        if input.get(*offset) == Some(&b'}') {
+            return None;
+        }
+        let key = skip_json_string(input, offset)?;
+        skip_json_space(input, offset);
+        if input.get(*offset) != Some(&b':') {
+            return None;
+        }
+        *offset += 1;
+        skip_json_space(input, offset);
+        if key == b"type" {
+            return skip_json_string(input, offset);
+        }
+        if !skip_json_value(input, offset, 1) {
+            return None;
+        }
+        skip_json_space(input, offset);
+        match input.get(*offset) {
+            Some(b',') => *offset += 1,
+            Some(b'}') => return None,
+            _ => return None,
+        }
+    }
+}
+
+fn is_rollout_event(line: &[u8]) -> bool {
+    let mut offset = 0;
+    skip_json_space(line, &mut offset);
+    if line.get(offset) != Some(&b'{') {
+        return false;
+    }
+    offset += 1;
+    let mut kind = None;
+    let mut payload_kind = None;
+    loop {
+        skip_json_space(line, &mut offset);
+        if line.get(offset) == Some(&b'}') {
+            break;
+        }
+        let Some(key) = skip_json_string(line, &mut offset) else {
+            return false;
+        };
+        skip_json_space(line, &mut offset);
+        if line.get(offset) != Some(&b':') {
+            return false;
+        }
+        offset += 1;
+        if key == b"type" {
+            kind = skip_json_string(line, &mut offset);
+            let Some(found) = kind else {
+                return false;
+            };
+            if matches!(found, b"session_meta" | b"turn_context") {
+                return true;
+            }
+            if found != b"event_msg" {
+                return false;
+            }
+        } else if key == b"payload" {
+            let mut payload_offset = offset;
+            payload_kind = event_type(line, &mut payload_offset);
+            if !skip_json_value(line, &mut offset, 1) {
+                return false;
+            }
+        } else if !skip_json_value(line, &mut offset, 1) {
+            return false;
+        }
+
+        if kind == Some(b"event_msg") {
+            if let Some(payload_kind) = payload_kind {
+                return matches!(payload_kind, b"task_started" | b"token_count");
+            }
+        }
+        skip_json_space(line, &mut offset);
+        match line.get(offset) {
+            Some(b',') => offset += 1,
+            Some(b'}') => break,
+            _ => return false,
+        }
+    }
+    false
+}
+
 impl<'a> JsonParser<'a> {
     fn new(input: &'a [u8]) -> Self {
         Self {
@@ -532,15 +726,7 @@ fn parse_thread(
         if too_long || line.is_empty() {
             continue;
         }
-        if ![
-            b"token_count".as_slice(),
-            b"turn_context".as_slice(),
-            b"task_started".as_slice(),
-            b"session_meta".as_slice(),
-        ]
-        .iter()
-        .any(|marker| line.windows(marker.len()).any(|window| window == *marker))
-        {
+        if !is_rollout_event(&line) {
             continue;
         }
         let Some(root) = JsonParser::new(&line).parse() else {
@@ -983,6 +1169,34 @@ mod tests {
             integer(object(object(&value, "payload").unwrap(), "n")),
             Some(3)
         );
+    }
+
+    #[test]
+    fn rollout_prefilter_uses_structured_types_and_skips_unrelated_payloads() {
+        assert!(is_rollout_event(
+            br#"{"timestamp":"2026-01-01T00:00:00Z","type":"turn_context","payload":{"model":"gpt-5"}}"#
+        ));
+        assert!(is_rollout_event(
+            br#"{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{}}}"#
+        ));
+        assert!(is_rollout_event(
+            br#"{"payload":{"type":"task_started"},"type":"event_msg"}"#
+        ));
+
+        let mut unrelated = br#"{"payload":{"text":""#.to_vec();
+        unrelated.extend(std::iter::repeat_n(b'x', 128 * 1024));
+        unrelated.extend_from_slice(
+            br#" token_count total_token_usage ","items":[{"deep":[1,true,null]}]},"type":"response_item"}"#,
+        );
+        assert!(!is_rollout_event(&unrelated));
+
+        assert!(!is_rollout_event(
+            br#"{"type":"event_msg","payload":{"type":"response_item","text":"token_count"}}"#
+        ));
+        assert!(!is_rollout_event(
+            br#"{"type":"response_item","payload":{"type":"token_count"}}"#
+        ));
+        assert!(!is_rollout_event(br#"{"not_type":"token_count"}"#));
     }
 
     #[test]

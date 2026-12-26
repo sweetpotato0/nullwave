@@ -539,6 +539,7 @@ enum UsageGroup {
     #[default]
     Model,
     Project,
+    Agent,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum SettingsSection {

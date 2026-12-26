@@ -1,6 +1,6 @@
 use super::panels::compact_count;
 use super::*;
-use crate::app::usage::{Bucket, Menu, Stats};
+use crate::app::usage::{Bucket, Group, Menu, Stats};
 use gpui::{canvas, fill, linear_color_stop, linear_gradient, relative};
 use jiff::{Timestamp, ToSpan, tz::TimeZone};
 use std::{cell::Cell, path::Path, rc::Rc};
@@ -127,10 +127,13 @@ impl NullwaveApp {
         cx: &Context<Self>,
     ) -> Div {
         let project = kind == Menu::Project;
+        let is_model = kind == Menu::Model;
         let all = if project {
             "全部项目"
-        } else {
+        } else if is_model {
             "全部模型"
+        } else {
+            "全部 Agent"
         };
         let selected = if project {
             self.usage
@@ -138,8 +141,10 @@ impl NullwaveApp {
                 .project
                 .as_ref()
                 .map(|p| self.usage_project(p))
-        } else {
+        } else if is_model {
             self.usage.filter.model.clone()
+        } else {
+            self.usage.filter.agent.clone()
         };
         let mut container = div().relative().flex_none().child(
             control(all, cx, move |app, _| {
@@ -154,20 +159,31 @@ impl NullwaveApp {
             .child(self.symbol("chevron.down", 9, theme_accent(), 10., window)),
         );
         if self.usage.menu == Some(kind) {
-            let mut options = vec![(all.to_owned(), None, None)];
+            let mut options = vec![(all.to_owned(), None, None, None)];
             if project {
-                options.extend(
-                    self.projects
-                        .iter()
-                        .map(|p| (self.usage_project(&p.root), Some(p.root.clone()), None)),
-                );
-            } else {
+                options.extend(self.projects.iter().map(|p| {
+                    (
+                        self.usage_project(&p.root),
+                        Some(p.root.clone()),
+                        None,
+                        None,
+                    )
+                }));
+            } else if is_model {
                 options.extend(
                     self.usage
                         .stats
                         .models
                         .iter()
-                        .map(|m| (m.clone(), None, Some(m.clone()))),
+                        .map(|m| (m.clone(), None, Some(m.clone()), None)),
+                );
+            } else {
+                options.extend(
+                    self.usage
+                        .stats
+                        .agents
+                        .iter()
+                        .map(|agent| (agent.clone(), None, None, Some(agent.clone()))),
                 );
             }
             let mut list = col()
@@ -186,18 +202,23 @@ impl NullwaveApp {
                     app.usage.menu = None;
                     cx.notify();
                 }));
-            for (id, (name, root, model)) in options.into_iter().enumerate() {
+            for (id, (name, root, model, agent)) in options.into_iter().enumerate() {
                 let active = if project {
                     root == self.usage.filter.project
-                } else {
+                } else if is_model {
                     model == self.usage.filter.model
+                } else {
+                    agent == self.usage.filter.agent
                 };
                 list = list.child(
                     action(("usage-option", id), name.clone(), cx, move |app, _, cx| {
                         if project {
                             app.usage.filter.project = root.clone();
+                        } else if is_model {
+                            app.usage.filter.model = model.clone();
+                        } else {
+                            app.usage.filter.agent = agent.clone();
                         }
-                        app.usage.filter.model = model.clone();
                         app.filter_usage(cx);
                     })
                     .h(px(25.))
@@ -261,7 +282,10 @@ impl NullwaveApp {
             );
         }
         let narrow = width
-            < if self.usage.filter.model.is_some() || self.usage.filter.project.is_some() {
+            < if self.usage.filter.model.is_some()
+                || self.usage.filter.project.is_some()
+                || self.usage.filter.agent.is_some()
+            {
                 615.
             } else {
                 432.
@@ -269,7 +293,8 @@ impl NullwaveApp {
         let menus = row()
             .gap(px(6.))
             .child(self.usage_menu(Menu::Project, narrow, window, cx))
-            .child(self.usage_menu(Menu::Model, narrow, window, cx));
+            .child(self.usage_menu(Menu::Model, narrow, window, cx))
+            .child(self.usage_menu(Menu::Agent, narrow, window, cx));
         let controls = if narrow {
             col().gap(px(8.)).items_start()
         } else {
@@ -288,7 +313,19 @@ impl NullwaveApp {
                 "arrow.up.right.circle.fill",
                 "请求次数",
                 count(m.count),
-                "本周期已记录请求".to_string(),
+                if stats.unmetered_agents.is_empty() {
+                    "本周期已记录请求".to_string()
+                } else {
+                    format!(
+                        "{} 的请求明细不可用",
+                        stats
+                            .unmetered_agents
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    )
+                },
                 theme_accent(),
             ),
             (
@@ -299,7 +336,11 @@ impl NullwaveApp {
                 } else {
                     "—".into()
                 },
-                "输入、缓存与输出总量".into(),
+                if stats.unmetered_agents.is_empty() {
+                    "输入、缓存与输出总量".into()
+                } else {
+                    "仅汇总提供 Token 明细的来源".into()
+                },
                 VIOLET,
             ),
             (
@@ -573,8 +614,11 @@ impl NullwaveApp {
         cx: &Context<Self>,
     ) -> Div {
         let project = self.usage.group == UsageGroup::Project;
+        let agent = self.usage.group == UsageGroup::Agent;
         let rows = if project {
             &stats.by_project
+        } else if agent {
+            &stats.by_agent
         } else {
             &stats.by_model
         };
@@ -586,11 +630,14 @@ impl NullwaveApp {
             .child(
                 row()
                     .gap(px(2.))
-                    .child(segment("按模型", !project, cx, |a| {
+                    .child(segment("按模型", !project && !agent, cx, |a| {
                         a.usage.group = UsageGroup::Model
                     }))
                     .child(segment("按项目", project, cx, |a| {
                         a.usage.group = UsageGroup::Project
+                    }))
+                    .child(segment("按 Agent", agent, cx, |a| {
+                        a.usage.group = UsageGroup::Agent
                     }))
                     .child(div().flex_1())
                     .child(
@@ -603,7 +650,14 @@ impl NullwaveApp {
         if rows.is_empty() {
             return result.child(sub("当前筛选暂无记录"));
         }
-        let peak = rows[0].data.meter.count.max(1);
+        let score = |item: &Group| {
+            if agent && stats.unmetered_agents.contains(&item.name) {
+                item.data.sessions as u64
+            } else {
+                item.data.meter.count
+            }
+        };
+        let peak = rows.iter().map(score).max().unwrap_or(1).max(1);
         for item in rows.iter().take(if all { rows.len() } else { 4 }) {
             let meter = item.data.meter;
             let name = if project {
@@ -611,6 +665,10 @@ impl NullwaveApp {
             } else {
                 item.name.clone()
             };
+            let value = score(item);
+            let unavailable = meter.count == 0
+                && item.data.sessions > 0
+                && (agent && stats.unmetered_agents.contains(&item.name));
             result = result.child(
                 col()
                     .gap(px(7.))
@@ -619,7 +677,13 @@ impl NullwaveApp {
                         row()
                             .gap(px(6.))
                             .child(self.symbol(
-                                if project { "folder" } else { "sparkles" },
+                                if project {
+                                    "folder"
+                                } else if agent {
+                                    "cpu"
+                                } else {
+                                    "sparkles"
+                                },
                                 11,
                                 theme_text(),
                                 14.,
@@ -632,11 +696,15 @@ impl NullwaveApp {
                             ),
                     )
                     .child(label(
-                        format!(
-                            "{} Tokens  ·  {} 个会话",
-                            compact_count(meter.total),
-                            item.data.sessions
-                        ),
+                        if unavailable {
+                            format!("{} 个活跃会话 · 请求/Token 明细不可用", item.data.sessions)
+                        } else {
+                            format!(
+                                "{} Tokens  ·  {} 个会话",
+                                compact_count(meter.total),
+                                item.data.sessions
+                            )
+                        },
                         9.,
                         theme_muted(),
                     ))
@@ -645,7 +713,7 @@ impl NullwaveApp {
                             div()
                                 .h_full()
                                 .rounded_full()
-                                .w(relative(meter.count as f32 / peak as f32))
+                                .w(relative(value as f32 / peak as f32))
                                 .bg(linear_gradient(
                                     90.,
                                     linear_color_stop(rgb(theme_accent()), 0.),
@@ -857,6 +925,12 @@ impl NullwaveApp {
                     .child(label("刷新", 11., theme_text())),
             );
         let overview = self.usage.filter.period == UsagePeriod::Overview;
+        let unmetered_note = stats
+            .unmetered_agents
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("、");
         let start = if overview {
             "All".to_owned()
         } else {
@@ -870,6 +944,9 @@ impl NullwaveApp {
             .child(dot(if stats.partial { AMBER } else { MINT }, 5.))
             .child(sub(format!("{start} – {}", stats.range.last)))
             .when(stats.partial, |d| d.child(sub("部分记录")))
+            .when(!unmetered_note.is_empty(), |d| {
+                d.child(sub(format!("{} 仅提供会话活动", unmetered_note)))
+            })
             .child(div().flex_1())
             .when(self.usage.loading, |d| {
                 d.child(

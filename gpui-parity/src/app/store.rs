@@ -6,11 +6,16 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{Cursor, Read, Write},
+    io::{BufRead, BufReader, Cursor, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     str::FromStr,
+};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD},
 };
 #[cfg(test)]
 use workbench_core::collaboration::model::Usage;
@@ -320,6 +325,706 @@ pub fn rollout_usage_latest(
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<RolloutUsageEntry>> {
     rollout_usage_mode(projects, cancel, true)
+}
+
+const CLAUDE_LINE_LIMIT: usize = 2 * 1024 * 1024;
+
+fn claude_projects_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|value| PathBuf::from(value).join(".claude")))?;
+    home.is_absolute().then(|| home.join("projects"))
+}
+
+fn claude_project_key(project: &Path) -> Option<String> {
+    let path = project.canonicalize().ok()?;
+    let path = path.to_str()?;
+    Some(path.replace('/', "-"))
+}
+
+fn read_bounded_jsonl_line(
+    reader: &mut BufReader<File>,
+    line: &mut Vec<u8>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<bool>> {
+    line.clear();
+    let mut too_long = false;
+    loop {
+        if cancel() {
+            anyhow::bail!("已取消");
+        }
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok((!line.is_empty()).then_some(!too_long));
+        }
+        if let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+            if !too_long {
+                if line.len().saturating_add(end) <= CLAUDE_LINE_LIMIT {
+                    line.extend_from_slice(&buffer[..end]);
+                } else {
+                    too_long = true;
+                }
+            }
+            reader.consume(end + 1);
+            return Ok(Some(!too_long));
+        }
+        if !too_long {
+            if line.len().saturating_add(buffer.len()) <= CLAUDE_LINE_LIMIT {
+                line.extend_from_slice(buffer);
+            } else {
+                too_long = true;
+            }
+        }
+        let consumed = buffer.len();
+        reader.consume(consumed);
+    }
+}
+
+fn claude_entry(path: &Path, cancel: &dyn Fn() -> bool) -> Result<Option<RolloutUsageEntry>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let metadata = path.symlink_metadata()?;
+    ensure!(metadata.file_type().is_file(), "Claude 会话必须是普通文件");
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "Claude 会话必须是普通文件");
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::with_capacity(64 * 1024);
+    let mut responses = BTreeMap::<String, RolloutUsageSample>::new();
+    let mut model_dates = BTreeMap::<String, f64>::new();
+    loop {
+        let Some(valid) = read_bounded_jsonl_line(&mut reader, &mut line, cancel)? else {
+            break;
+        };
+        if !valid || line.is_empty() {
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if row.get("type").and_then(Value::as_str) != Some("assistant")
+            || row.get("isSidechain").and_then(Value::as_bool) == Some(true)
+            || row.get("isMeta").and_then(Value::as_bool) == Some(true)
+            || row
+                .get("parent_tool_use_id")
+                .is_some_and(|value| !value.is_null())
+        {
+            continue;
+        }
+        let Some(message) = row.get("message").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(id) = message.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(model) = message
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|model| !model.is_empty() && *model != "<synthetic>")
+        else {
+            continue;
+        };
+        let Some(usage) = message.get("usage").and_then(Value::as_object) else {
+            continue;
+        };
+        let nonnegative = |name: &str| {
+            usage
+                .get(name)
+                .and_then(Value::as_i64)
+                .filter(|value| (0..=1_000_000_000_000_000).contains(value))
+        };
+        let regular = nonnegative("input_tokens").unwrap_or(0);
+        let cached = nonnegative("cache_read_input_tokens").unwrap_or(0);
+        let written = nonnegative("cache_creation_input_tokens").unwrap_or(0);
+        let output = nonnegative("output_tokens").unwrap_or(0);
+        let total = regular
+            .saturating_add(cached)
+            .saturating_add(written)
+            .saturating_add(output);
+        if total == 0 {
+            continue;
+        }
+        let Some(date) = row
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|stamp| stamp.parse::<jiff::Timestamp>().ok())
+            .map(|stamp| stamp.as_second() as f64)
+        else {
+            continue;
+        };
+        model_dates
+            .entry(model.into())
+            .and_modify(|current| *current = current.max(date))
+            .or_insert(date);
+        let sample = RolloutUsageSample {
+            date,
+            model: model.into(),
+            total,
+            input: Some(regular + cached + written),
+            cached: Some(cached),
+            written: Some(written),
+            output: Some(output),
+        };
+        responses
+            .entry(id.into())
+            .and_modify(|old| {
+                if old.model == sample.model {
+                    old.total = old.total.max(sample.total);
+                    old.input = old.input.zip(sample.input).map(|(a, b)| a.max(b));
+                    old.cached = old.cached.zip(sample.cached).map(|(a, b)| a.max(b));
+                    old.written = old.written.zip(sample.written).map(|(a, b)| a.max(b));
+                    old.output = old.output.zip(sample.output).map(|(a, b)| a.max(b));
+                    old.date = old.date.max(sample.date);
+                }
+            })
+            .or_insert(sample);
+        ensure!(responses.len() <= 4096, "Claude 会话中的请求过多");
+    }
+    if responses.is_empty() {
+        return Ok(None);
+    }
+    let mut usage: Vec<_> = responses.into_values().collect();
+    usage.sort_by(|left, right| left.date.total_cmp(&right.date));
+    let activity = usage
+        .iter()
+        .map(|sample| RolloutActivityRow {
+            date: sample.date,
+            model: sample.model.clone(),
+            turn: format!("claude-request-{}", sample.date),
+        })
+        .collect();
+    Ok(Some(RolloutUsageEntry {
+        id: format!(
+            "claude:{}",
+            path.file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+        ),
+        activity,
+        usage,
+        quota_stamp: None,
+        quota: Vec::new(),
+        latest_model: model_dates
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(model, _)| model),
+        latest_effort: None,
+        latest_total: None,
+        context_window: None,
+        last_usage: None,
+        total_usage: None,
+        has_gap: false,
+    }))
+}
+
+/// Read Claude Code's local request records for projects in the current shelf.
+/// Claude repeats API usage in several transcript rows, so requests are keyed
+/// by the server message ID and duplicate counters are merged by maximum.
+pub fn claude_usage(
+    projects: &[(PathBuf, Vec<History>)],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<(PathBuf, RolloutUsageEntry)>> {
+    let Some(root) = claude_projects_dir() else {
+        return Ok(Vec::new());
+    };
+    let Ok(metadata) = root.symlink_metadata() else {
+        return Ok(Vec::new());
+    };
+    if !metadata.file_type().is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    for (project, _) in projects {
+        ensure!(!cancel(), "已取消");
+        let Some(key) = claude_project_key(project) else {
+            continue;
+        };
+        let directory = root.join(key);
+        let Ok(metadata) = directory.symlink_metadata() else {
+            continue;
+        };
+        if !metadata.file_type().is_dir() {
+            continue;
+        }
+        for (index, file) in std::fs::read_dir(&directory)?.enumerate() {
+            ensure!(index < 4096, "Claude 项目中的会话文件过多");
+            ensure!(!cancel(), "已取消");
+            let file = file?;
+            let name = file.file_name();
+            if Path::new(&name).extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+                || !file.file_type()?.is_file()
+            {
+                continue;
+            }
+            match claude_entry(&file.path(), cancel) {
+                Ok(Some(entry)) => entries.push((project.clone(), entry)),
+                Ok(None) => {}
+                Err(error) if error.to_string() == "已取消" => return Err(error),
+                Err(_) => {}
+            }
+            ensure!(entries.len() <= 4096, "Claude 会话总数超出限制");
+        }
+    }
+    Ok(entries)
+}
+
+fn activity_entry(id: String, date: f64, agent: &str) -> RolloutUsageEntry {
+    RolloutUsageEntry {
+        id,
+        activity: vec![RolloutActivityRow {
+            date,
+            model: "未提供模型".into(),
+            turn: format!("{agent}-activity"),
+        }],
+        usage: Vec::new(),
+        quota_stamp: None,
+        quota: Vec::new(),
+        latest_model: None,
+        latest_effort: None,
+        latest_total: None,
+        context_window: None,
+        last_usage: None,
+        total_usage: None,
+        has_gap: false,
+    }
+}
+
+fn cursor_root() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".cursor/chats"))
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+}
+
+fn read_small_json(path: &Path, limit: u64) -> Result<Value> {
+    let metadata = path.symlink_metadata()?;
+    ensure!(metadata.file_type().is_file(), "Agent 元数据必须是普通文件");
+    ensure!(metadata.len() <= limit, "Agent 元数据超出读取上限");
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "Agent 元数据必须是普通文件");
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= limit, "Agent 元数据超出读取上限");
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Read Cursor's local session metadata. Cursor stores activity timestamps and
+/// the workspace path here, but its local transcript does not expose reliable
+/// per-request token counters.
+pub fn cursor_usage(
+    projects: &[(PathBuf, Vec<History>)],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<(PathBuf, RolloutUsageEntry)>> {
+    let Some(root) = cursor_root() else {
+        return Ok(Vec::new());
+    };
+    let Ok(metadata) = root.symlink_metadata() else {
+        return Ok(Vec::new());
+    };
+    if !metadata.file_type().is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut canonical_projects = Vec::new();
+    for (project, _) in projects {
+        if let Ok(path) = project.canonicalize() {
+            canonical_projects.push((path, project.clone()));
+        }
+    }
+    let mut entries = Vec::new();
+    for (workspace_index, workspace) in std::fs::read_dir(&root)?.enumerate() {
+        ensure!(workspace_index < 4096, "Cursor 工作区数量超出限制");
+        ensure!(!cancel(), "已取消");
+        let workspace = workspace?;
+        if !workspace.file_type()?.is_dir() {
+            continue;
+        }
+        for (session_index, session) in std::fs::read_dir(workspace.path())?.enumerate() {
+            ensure!(session_index < 4096, "Cursor 会话数量超出限制");
+            ensure!(!cancel(), "已取消");
+            let session = session?;
+            if !session.file_type()?.is_dir() {
+                continue;
+            }
+            let meta_path = session.path().join("meta.json");
+            let Ok(meta) = read_small_json(&meta_path, 64 * 1024) else {
+                continue;
+            };
+            if meta.get("hasConversation").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let Some(cwd) = meta.get("cwd").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(cwd) = Path::new(cwd).canonicalize() else {
+                continue;
+            };
+            let Some((_, project)) = canonical_projects.iter().find(|(path, _)| *path == cwd)
+            else {
+                continue;
+            };
+            let Some(date) = meta
+                .get("updatedAtMs")
+                .or_else(|| meta.get("createdAtMs"))
+                .and_then(Value::as_i64)
+                .filter(|stamp| *stamp > 0)
+                .map(|stamp| stamp as f64 / 1000.)
+            else {
+                continue;
+            };
+            let id = session
+                .file_name()
+                .to_str()
+                .map(|id| format!("cursor:{id}"));
+            let Some(id) = id else { continue };
+            entries.push((project.clone(), activity_entry(id, date, "Cursor")));
+            ensure!(entries.len() <= 16384, "Cursor 会话总数超出限制");
+        }
+    }
+    Ok(entries)
+}
+
+fn grok_root() -> Option<PathBuf> {
+    std::env::var_os("GROK_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join(".grok")))
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join("agent-host/sessions"))
+}
+
+/// Read Grok's session manifests. Grok stores conversation bodies in a
+/// private blob format, so this reader only reports project activity and date.
+pub fn grok_usage(
+    projects: &[(PathBuf, Vec<History>)],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<(PathBuf, RolloutUsageEntry)>> {
+    let Some(session_root) = grok_root() else {
+        return Ok(Vec::new());
+    };
+    let Ok(metadata) = session_root.symlink_metadata() else {
+        return Ok(Vec::new());
+    };
+    if !metadata.file_type().is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    for (project, _) in projects {
+        ensure!(!cancel(), "已取消");
+        let Ok(path) = project.canonicalize() else {
+            continue;
+        };
+        let Some(path) = path.to_str() else {
+            continue;
+        };
+        let Some(transcript_root) = session_root
+            .parent()
+            .map(|host| host.join("projects"))
+        else {
+            return Ok(Vec::new());
+        };
+        let transcripts = transcript_root
+            .join(path.trim_start_matches('/').replace('/', "-"))
+            .join("agent-transcripts");
+        let Ok(metadata) = transcripts.symlink_metadata() else {
+            continue;
+        };
+        if !metadata.file_type().is_dir() {
+            continue;
+        }
+        for (index, directory) in std::fs::read_dir(&transcripts)?.enumerate() {
+            ensure!(index < 4096, "Grok 项目中的会话过多");
+            ensure!(!cancel(), "已取消");
+            let directory = directory?;
+            if !directory.file_type()?.is_dir() {
+                continue;
+            }
+            let id = directory.file_name().to_string_lossy().into_owned();
+            let transcript = directory.path().join(format!("{id}.jsonl"));
+            let Ok(transcript_metadata) = transcript.symlink_metadata() else {
+                continue;
+            };
+            if !transcript_metadata.file_type().is_file() || transcript_metadata.len() == 0 {
+                continue;
+            }
+            let db_path = session_root.join(&id).join("session.sqlite");
+            let Ok(db_metadata) = db_path.symlink_metadata() else {
+                continue;
+            };
+            if !db_metadata.file_type().is_file() {
+                continue;
+            }
+            let Ok(db) = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            ) else {
+                continue;
+            };
+            db.busy_timeout(std::time::Duration::from_millis(100))?;
+            let Ok(listing) = db.query_row(
+                "SELECT value FROM ItemTable WHERE key='agentHost:listingProjection'",
+                [],
+                |row| row.get::<_, String>(0),
+            ) else {
+                continue;
+            };
+            let Ok(listing) = serde_json::from_str::<Value>(&listing) else {
+                continue;
+            };
+            let Some(date) = listing
+                .get("updatedAtMs")
+                .or_else(|| listing.get("createdAtMs"))
+                .and_then(Value::as_i64)
+                .filter(|stamp| *stamp > 0)
+                .map(|stamp| stamp as f64 / 1000.)
+            else {
+                continue;
+            };
+            let model = db
+                .query_row(
+                    "SELECT value FROM ItemTable WHERE key='agentHost:turnModel'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|value| serde_json::from_str::<Value>(&value).ok())
+                .and_then(|value| value.get("modelId").and_then(Value::as_str).map(str::to_owned));
+            let mut entry = activity_entry(format!("grok:{id}"), date, "Grok");
+            if let Some(model) = model {
+                entry.activity[0].model = model;
+            }
+            entries.push((project.clone(), entry));
+            ensure!(entries.len() <= 16384, "Grok 会话总数超出限制");
+        }
+    }
+    Ok(entries)
+}
+
+fn codebuddy_root() -> Option<PathBuf> {
+    home_dir().map(|home| {
+        home.join("Library/Application Support/CodeBuddy/User/globalStorage")
+            .join("tencent-cloud.coding-copilot/genie-history")
+    })
+}
+
+/// Read CodeBuddy's small conversation pointers. The conversation body is
+/// remote and not persisted with token accounting in this index.
+pub fn codebuddy_usage(
+    projects: &[(PathBuf, Vec<History>)],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<(PathBuf, RolloutUsageEntry)>> {
+    let Some(root) = codebuddy_root() else {
+        return Ok(Vec::new());
+    };
+    let Ok(metadata) = root.symlink_metadata() else {
+        return Ok(Vec::new());
+    };
+    if !metadata.file_type().is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    for (index, directory) in std::fs::read_dir(root)?.enumerate() {
+        ensure!(index < 4096, "CodeBuddy 工作区数量超出限制");
+        ensure!(!cancel(), "已取消");
+        let directory = directory?;
+        if !directory.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(encoded) = directory.file_name().into_string() else {
+            continue;
+        };
+        let decoded = STANDARD_NO_PAD
+            .decode(encoded.as_bytes())
+            .or_else(|_| STANDARD.decode(encoded.as_bytes()))
+            .or_else(|_| URL_SAFE_NO_PAD.decode(encoded.as_bytes()));
+        let Ok(decoded) = decoded else {
+            continue;
+        };
+        let Ok(path) = String::from_utf8(decoded) else {
+            continue;
+        };
+        let Ok(path) = Path::new(&path).canonicalize() else {
+            continue;
+        };
+        let Some((project, _)) = projects.iter().find(|(project, _)| {
+            project.canonicalize().ok().as_ref() == Some(&path)
+        }) else {
+            continue;
+        };
+        let current = directory.path().join("current.json");
+        let Ok(value) = read_small_json(&current, 64 * 1024) else {
+            continue;
+        };
+        let Some(id) = value.get("conversationId").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(date) = value
+            .get("lastUpdated")
+            .and_then(Value::as_str)
+            .and_then(|stamp| stamp.parse::<jiff::Timestamp>().ok())
+            .map(|stamp| stamp.as_second() as f64)
+        else {
+            continue;
+        };
+        entries.push((
+            project.clone(),
+            activity_entry(format!("codebuddy:{id}"), date, "CodeBuddy"),
+        ));
+    }
+    Ok(entries)
+}
+
+fn antigravity_root() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".gemini/antigravity-cli/conversation_summaries.db"))
+}
+
+/// Read Antigravity's indexed conversation activity. Its local index contains
+/// workspace and step totals, but no verified model token usage.
+pub fn antigravity_usage(
+    projects: &[(PathBuf, Vec<History>)],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<(PathBuf, RolloutUsageEntry)>> {
+    let Some(path) = antigravity_root() else {
+        return Ok(Vec::new());
+    };
+    let Ok(metadata) = path.symlink_metadata() else {
+        return Ok(Vec::new());
+    };
+    if !metadata.file_type().is_file() {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(std::time::Duration::from_millis(100))?;
+    let mut canonical_projects = Vec::new();
+    for (project, _) in projects {
+        if let Ok(path) = project.canonicalize() {
+            canonical_projects.push((path, project.clone()));
+        }
+    }
+    let mut statement = db.prepare(
+        "SELECT conversation_id, CAST(strftime('%s', last_modified_time) AS INTEGER), workspace_uris \
+         FROM conversation_summaries WHERE step_count > 0 ORDER BY last_modified_time DESC LIMIT 16384",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        ensure!(!cancel(), "已取消");
+        let id: String = row.get(0)?;
+        let date: Option<i64> = row.get(1)?;
+        let workspaces: String = row.get(2)?;
+        let Some(date) = date.filter(|date| *date > 0) else {
+            continue;
+        };
+        let Ok(workspaces) = serde_json::from_str::<Vec<String>>(&workspaces) else {
+            continue;
+        };
+        for workspace in workspaces {
+            let Some(uri_path) = workspace.strip_prefix("file://") else {
+                continue;
+            };
+            let Ok(decoded) = percent_encoding::percent_decode_str(uri_path).decode_utf8() else {
+                continue;
+            };
+            let path = Path::new(decoded.as_ref());
+            let Ok(path) = path.canonicalize() else {
+                continue;
+            };
+            if let Some((_, project)) = canonical_projects.iter().find(|(root, _)| *root == path) {
+                entries.push((
+                    project.clone(),
+                    activity_entry(format!("antigravity:{id}"), date as f64, "Antigravity"),
+                ));
+                break;
+            }
+        }
+        ensure!(entries.len() <= 16384, "Antigravity 会话总数超出限制");
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+#[test]
+fn claude_usage_deduplicates_replayed_messages_and_skips_sidechains() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("session.jsonl");
+    let mut file = File::create(&path)?;
+    writeln!(
+        file,
+        "{}",
+        json!({
+            "type":"assistant",
+            "timestamp":"2026-12-26T09:00:00Z",
+            "message":{"id":"message-1","model":"claude-sonnet-4-5","usage":{
+                "input_tokens":100,"cache_read_input_tokens":20,
+                "cache_creation_input_tokens":5,"output_tokens":12
+            }}
+        })
+    )?;
+    writeln!(
+        file,
+        "{}",
+        json!({
+            "type":"assistant",
+            "timestamp":"2026-12-26T09:00:01Z",
+            "message":{"id":"message-1","model":"claude-sonnet-4-5","usage":{
+                "input_tokens":90,"cache_read_input_tokens":20,
+                "cache_creation_input_tokens":5,"output_tokens":10
+            }}
+        })
+    )?;
+    writeln!(
+        file,
+        "{}",
+        json!({
+            "type":"assistant","isSidechain":true,
+            "timestamp":"2026-12-26T09:00:02Z",
+            "message":{"id":"sidechain","model":"claude-sonnet-4-5","usage":{
+                "input_tokens":500,"output_tokens":500
+            }}
+        })
+    )?;
+    writeln!(
+        file,
+        "{}",
+        json!({
+            "type":"assistant",
+            "timestamp":"2026-12-26T09:00:03Z",
+            "message":{"id":"synthetic","model":"<synthetic>","usage":{
+                "input_tokens":500,"output_tokens":500
+            }}
+        })
+    )?;
+    let entry = claude_entry(&path, &|| false)?.unwrap();
+    assert_eq!(entry.usage.len(), 1);
+    assert_eq!(entry.usage[0].total, 137);
+    assert_eq!(entry.usage[0].input, Some(125));
+    assert_eq!(entry.usage[0].cached, Some(20));
+    assert_eq!(entry.usage[0].written, Some(5));
+    assert_eq!(entry.usage[0].output, Some(12));
+    Ok(())
 }
 
 fn rollout_usage_mode(

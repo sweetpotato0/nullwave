@@ -3,18 +3,20 @@
 use super::*;
 use jiff::{Timestamp, ToSpan, Zoned, civil::Date, tz::TimeZone};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use store::{RolloutQuotaWindow, RolloutUsageEntry, RolloutUsageSample};
+use store::{Metadata, RolloutQuotaWindow, RolloutUsageEntry, RolloutUsageSample};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Menu {
     Project,
     Model,
+    Agent,
 }
 #[derive(Clone, Default)]
 pub struct Filter {
     pub period: UsagePeriod,
     pub project: Option<PathBuf>,
     pub model: Option<String>,
+    pub agent: Option<String>,
 }
 #[derive(Default)]
 pub struct Dashboard {
@@ -162,8 +164,11 @@ pub struct Stats {
     pub total: Meter,
     pub buckets: BTreeMap<i32, Bucket>,
     pub models: BTreeSet<String>,
+    pub agents: BTreeSet<String>,
+    pub unmetered_agents: BTreeSet<String>,
     pub by_model: Vec<Group>,
     pub by_project: Vec<Group>,
+    pub by_agent: Vec<Group>,
     pub quota: Option<(f64, Vec<RolloutQuotaWindow>)>,
 }
 struct ProjectRows {
@@ -176,6 +181,7 @@ struct Source {
     projects: Vec<(PathBuf, Vec<History>)>,
     logs: HashMap<String, RolloutUsageEntry>,
     partial: bool,
+    activity_only_agents: BTreeSet<String>,
 }
 type Live = HashMap<(PathBuf, String), Vec<(u64, RolloutUsageSample)>>;
 fn local(seconds: f64, zone: &TimeZone) -> Option<Zoned> {
@@ -220,6 +226,50 @@ impl Source {
             .into_iter()
             .map(|row| (row.id.clone(), row))
             .collect();
+        for (agent, read) in [
+            ("Claude Code", store::claude_usage(&source.projects, cancel)),
+            ("Cursor", store::cursor_usage(&source.projects, cancel)),
+            (
+                "Antigravity",
+                store::antigravity_usage(&source.projects, cancel),
+            ),
+            ("Grok", store::grok_usage(&source.projects, cancel)),
+            (
+                "CodeBuddy",
+                store::codebuddy_usage(&source.projects, cancel),
+            ),
+        ] {
+            match read {
+                Ok(entries) => {
+                    let activity_only = agent != "Claude Code";
+                    for (project, entry) in entries {
+                        let Some((_, rows)) = source
+                            .projects
+                            .iter_mut()
+                            .find(|(root, _)| root == &project)
+                        else {
+                            continue;
+                        };
+                        let mut metadata = Metadata::new();
+                        metadata.insert("agent".into(), json!(agent));
+                        if let Some(model) = &entry.latest_model {
+                            metadata.insert("model".into(), json!(model));
+                        }
+                        rows.push(History {
+                            id: entry.id.clone(),
+                            title: agent.into(),
+                            metadata,
+                        });
+                        if activity_only {
+                            source.activity_only_agents.insert(agent.into());
+                        }
+                        source.logs.insert(entry.id.clone(), entry);
+                    }
+                }
+                Err(error) if error.to_string() == "已取消" => return Err(error),
+                Err(_) => source.partial = true,
+            }
+        }
         Ok(source)
     }
     fn aggregate(
@@ -265,6 +315,7 @@ impl Source {
         };
         let mut models = BTreeMap::<String, Bucket>::new();
         let mut projects = BTreeMap::<String, Bucket>::new();
+        let mut agents = BTreeMap::<String, Bucket>::new();
         let mut days = HashSet::new();
         for (root, rows) in visible() {
             let project = root.to_string_lossy().to_string();
@@ -274,6 +325,12 @@ impl Source {
                     return None;
                 }
                 let log = self.logs.get(&row.id);
+                let agent = row
+                    .metadata
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex");
+                stats.agents.insert(agent.into());
                 if let Some(model) = row.metadata.get("model").and_then(Value::as_str) {
                     stats.models.insert(model.into());
                 }
@@ -287,10 +344,18 @@ impl Source {
                 }
                 let mut seen_models = HashSet::new();
                 let mut seen_buckets = HashSet::new();
+                let mut agent_counted = false;
                 let mut known = false;
                 let mut add = |time: Zoned, model: &str, sample: Option<&RolloutUsageSample>| {
-                    if !stats.models.contains(model) {
+                    if !model.is_empty() && !stats.models.contains(model) {
                         stats.models.insert(model.into());
+                    }
+                    if filter
+                        .agent
+                        .as_ref()
+                        .is_some_and(|selected| selected != agent)
+                    {
+                        return false;
                     }
                     if filter.model.as_ref().is_some_and(|m| m != model) {
                         return false;
@@ -300,25 +365,30 @@ impl Source {
                     };
                     days.insert(time.date());
                     let bucket = stats.buckets.entry(index).or_default();
-                    let m = models.entry(model.into()).or_default();
+                    let mut m = (!model.is_empty()).then(|| models.entry(model.into()).or_default());
                     let p = projects.entry(project.clone()).or_default();
+                    let a = agents.entry(agent.into()).or_default();
                     if seen_buckets.is_empty() {
                         p.sessions += 1;
                     }
                     if seen_buckets.insert(index) {
                         bucket.sessions += 1;
                     }
-                    if seen_models.insert(model.to_owned()) {
+                    if let Some(m) = m.as_deref_mut()
+                        && seen_models.insert(model.to_owned())
+                    {
                         m.sessions += 1;
                     }
+                    if !agent_counted {
+                        a.sessions += 1;
+                        agent_counted = true;
+                    }
                     if let Some(sample) = sample {
-                        for meter in [
-                            &mut stats.total,
-                            &mut m.meter,
-                            &mut p.meter,
-                            &mut bucket.meter,
-                        ] {
+                        for meter in [&mut stats.total, &mut p.meter, &mut a.meter, &mut bucket.meter] {
                             meter.add(sample);
+                        }
+                        if let Some(m) = m {
+                            m.meter.add(sample);
                         }
                         known = true;
                     }
@@ -359,6 +429,9 @@ impl Source {
                 }
                 stats.active += usize::from(!seen_buckets.is_empty());
                 stats.known += usize::from(known);
+                if !seen_buckets.is_empty() && self.activity_only_agents.contains(agent) {
+                    stats.unmetered_agents.insert(agent.into());
+                }
             }
         }
         stats.days = days.len();
@@ -372,6 +445,7 @@ impl Source {
         };
         stats.by_model = sorted(models);
         stats.by_project = sorted(projects);
+        stats.by_agent = sorted(agents);
         Some(stats)
     }
 }
@@ -499,7 +573,7 @@ mod tests {
     fn filters_keep_quota_and_count_each_thread_and_cumulative_sample_once() {
         let now: Zoned = "2026-12-23T00:10[Asia/Shanghai]".parse().unwrap();
         let t = now.timestamp().as_second();
-        let source=Source{projects:vec![("/a".into(),vec![serde_json::from_value(json!({"id":"one","title":"1","createdAt":t-978307200-86400*40})).unwrap()]),("/b".into(),vec![serde_json::from_value(json!({"id":"two","title":"2","updatedAt":t-978307200})).unwrap()])],logs:HashMap::from([("one".into(),serde_json::from_value(json!({"id":"one","activity":[{"date":t,"model":"a","turn":"x"}],"usage":[{"date":t-3600,"model":"b","total":200},{"date":t,"model":"a","total":100,"input":80,"cached":40,"written":10,"output":18}],"latestTotal":300,"hasGap":false,"quotaStamp":t-3600,"quota":[{"name":"周","used":50}]})).unwrap())]),partial:false};
+        let source=Source{projects:vec![("/a".into(),vec![serde_json::from_value(json!({"id":"one","title":"1","createdAt":t-978307200-86400*40})).unwrap()]),("/b".into(),vec![serde_json::from_value(json!({"id":"two","title":"2","updatedAt":t-978307200})).unwrap()])],logs:HashMap::from([("one".into(),serde_json::from_value(json!({"id":"one","activity":[{"date":t,"model":"a","turn":"x"}],"usage":[{"date":t-3600,"model":"b","total":200},{"date":t,"model":"a","total":100,"input":80,"cached":40,"written":10,"output":18}],"latestTotal":300,"hasGap":false,"quotaStamp":t-3600,"quota":[{"name":"周","used":50}]})).unwrap())]),partial:false,activity_only_agents:BTreeSet::new()};
         let sample = source.logs["one"].usage[1].clone();
         let live = Live::from([(
             ("/a".into(), "one".into()),
@@ -523,6 +597,7 @@ mod tests {
         let filter = Filter {
             project: Some("/a".into()),
             model: Some("a".into()),
+            agent: None,
             period: UsagePeriod::Today,
         };
         let stats = source.aggregate(&filter, &live, &now, &|| false).unwrap();
@@ -538,5 +613,68 @@ mod tests {
         assert!(!stats.partial);
         assert_eq!(stats.quota.unwrap().1[0].name, "周");
         assert!(source.aggregate(&filter, &live, &now, &|| true).is_none());
+    }
+
+    #[test]
+    fn activity_only_agents_count_sessions_without_fabricating_usage() {
+        let now: Zoned = "2026-12-23T00:10[Asia/Shanghai]".parse().unwrap();
+        let t = now.timestamp().as_second();
+        let activity: RolloutUsageEntry = serde_json::from_value(json!({
+            "id":"cursor:one",
+            "activity":[{"date":t,"model":"未提供模型","turn":"Cursor-activity"}],
+            "usage":[],
+            "quota":[],
+            "hasGap":false
+        }))
+        .unwrap();
+        let source = Source {
+            projects: vec![(
+                "/a".into(),
+                vec![
+                    serde_json::from_value(
+                        json!({"id":"cursor:one","title":"Cursor","agent":"Cursor"}),
+                    )
+                    .unwrap(),
+                    serde_json::from_value(
+                        json!({"id":"cursor:two","title":"Cursor","agent":"Cursor"}),
+                    )
+                    .unwrap(),
+                ],
+            )],
+            logs: HashMap::from([
+                ("cursor:one".into(), activity.clone()),
+                (
+                    "cursor:two".into(),
+                    serde_json::from_value(json!({
+                        "id":"cursor:two",
+                        "activity":[{"date":t,"model":"未提供模型","turn":"Cursor-activity"}],
+                        "usage":[],
+                        "quota":[],
+                        "hasGap":false
+                    }))
+                    .unwrap(),
+                ),
+            ]),
+            partial: false,
+            activity_only_agents: BTreeSet::from(["Cursor".into()]),
+        };
+        let stats = source
+            .aggregate(&Filter::default(), &Live::default(), &now, &|| false)
+            .unwrap();
+        assert_eq!(stats.total.count, 0);
+        assert_eq!(stats.total.total, 0);
+        assert_eq!(stats.active, 2);
+        assert_eq!(stats.by_agent[0].data.sessions, 2);
+        assert_eq!(stats.unmetered_agents, BTreeSet::from(["Cursor".into()]));
+
+        let filter = Filter {
+            agent: Some("Cursor".into()),
+            ..Default::default()
+        };
+        let stats = source
+            .aggregate(&filter, &Live::default(), &now, &|| false)
+            .unwrap();
+        assert_eq!(stats.active, 2);
+        assert_eq!(stats.total.count, 0);
     }
 }
